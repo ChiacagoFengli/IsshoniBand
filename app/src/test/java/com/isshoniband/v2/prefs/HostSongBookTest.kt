@@ -183,4 +183,25 @@ class HostSongBookTest {
         repeat(2) { book.add(current, "仅一次") }
         assertEquals(1, book.snapshot.items.size)
     }
+    @Test fun savedEndpointsFollowBookmarksButDoNotLeakBetweenSongs() {
+        val book = open()
+        book.openFile("practice.mp3")
+        book.mark(3000, "A")
+        book.mark(6000, "B")
+        val (a,b) = book.snapshot.items
+        val range = requireNotNull(book.snapshot.range(a.id, b.id, Grid(), 10_000_000))
+        book.rememberLoop(range)
+        val again = open()
+        again.openFile("another.mp3")
+        assertEquals(null, again.rememberedLoop(Grid(), 0))
+        again.openFile("practice.mp3")
+        assertEquals(range, again.rememberedLoop(Grid(), 0))
+        again.save("演出", Grid())
+        again.edit(again.current(a), "主歌", 3_500)
+        val saved = open()
+        saved.select("演出")
+        assertEquals(3_500_000L, saved.rememberedLoop(Grid(), 0)?.startUs)
+        saved.remove(saved.current(b))
+        assertEquals(null, saved.rememberedLoop(Grid(), 0))
+    }
 }

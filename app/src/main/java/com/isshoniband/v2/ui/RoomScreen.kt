@@ -22,9 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -46,7 +44,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.isshoniband.v2.prefs.AlignmentPreset
 import com.isshoniband.v2.prefs.DevicePreset
 import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.rehearsal.RoomController
@@ -57,13 +54,15 @@ import com.isshoniband.v2.sync.Session
 import com.isshoniband.v2.sync.SessionState
 import kotlinx.coroutines.delay
 import java.util.Locale
+import java.io.File
 
 internal fun fmtTime(us: Double): String {
     val total = (us / 1_000_000.0).toInt().coerceAtLeast(0)
     return String.format(Locale.US, "%d:%02d", total / 60, total % 60)
 }
 
-private enum class RoomPanel { LEAVE, SONG, MIX, TRACK, ALIGNMENT }
+private enum class RoomPanel { LEAVE, SONG, MIX, TRACK, REFERENCE }
+private data class PreviewRequest(val file: File, val auto: Boolean, val returnToSong: Boolean)
 
 private val RoomLandscapeSidePadding = 10.dp
 internal val RoomLandscapeTopPadding = 8.dp
@@ -98,14 +97,15 @@ fun RoomScreen(state: SessionState, context: Context) {
     val close = { panel = null }
     var bookmarkEditor by remember(ctrl) { mutableStateOf<BookmarkDraft?>(null) }
 
+    var preview by remember(ctrl) { mutableStateOf<PreviewRequest?>(null) }
+    val video = ctrl.trackFile?.takeIf { ctrl.hasVideo }
+    var showingScore by remember(ctrl, video) { mutableStateOf(false) }
+
     // 面板关闭时再读一次预设，同样的参数也可能对应不同的名称。
-    val selectedAlignment = remember(store, panel) {
-        val name = store.selectedAlignment()
-        if (name.isBlank()) null else store.alignments().firstOrNull { it.name == name }
-    }
     val selectedDevice = remember(store, panel) { store.activeDevice() }
 
     // 把时钟的读取留在拍点和进度条内部，避免每一帧都重组成员、设置和弹窗。
+    val seek = remember(ctrl, ctrl.trackFile) { RoomScrub() }
     val position = remember(ctrl, plan) { mutableDoubleStateOf(ctrl.timelineNowUs()) }
     LaunchedEffect(ctrl, plan) {
         if (plan.isPlaying) {
@@ -116,7 +116,46 @@ fun RoomScreen(state: SessionState, context: Context) {
         }
     }
 
-    NavigationScaffold(
+    val settings: @Composable () -> Unit = {
+        RoomSettings(
+            ctrl, plan, isHost, selectedDevice,
+            onLocate = {
+                val file = ctrl.trackFile
+                when {
+                    file == null -> panel = RoomPanel.TRACK
+                    else -> preview = PreviewRequest(file, false, false)
+                }
+            },
+            onSong = { panel = RoomPanel.SONG },
+            onMix = { panel = RoomPanel.MIX }
+        )
+    }
+    if (showingScore && video != null) {
+        val exit = { showingScore = false }
+        ScoreViewer(
+            file = video,
+            timelineUs = {
+                val current = ctrl.plan()
+                seek.preview?.toDouble() ?: if (ctrl.ready()) current.videoTimeUs(com.isshoniband.v2.sync.Clock.nowUs() - ctrl.offsetUs())
+                else current.musicFromUs.toDouble()
+            },
+            playing = plan.isPlaying && state.clockReady, offsetUs = ctrl.trackOffsetUs,
+            gestures = SoftwarePrefs.gestures, onExit = exit,
+            playback = ScorePlayback(isHost, position, state.roomEndUs, state.bookmarks, state.practice,
+                seek, { if (Session.plan.value.isPlaying) Session.pause() else Session.play() }, Session::skipBy)
+        ) { closeMenu ->
+            ScoreMenu(closeMenu, exit, isHost, plan.isPlaying, ctrl.videoMuted, ctrl::muteVideo,
+                Session::rewind, { if (plan.isPlaying) Session.pause() else Session.play() }) {
+                StatusBanner(state, plan.isPlaying)
+                BeatDeck(plan, position, ctrl.accentEnabled, ctrl::toggleAccent, landscape = false, isHost = isHost)
+                TrackPanel(ctrl, state, plan, position, transfer, seek, onEditMark = { bookmarkEditor = it }) {
+                    panel = RoomPanel.TRACK
+                }
+                settings()
+                MembersPanel(state)
+            }
+        }
+    } else NavigationScaffold(
         title = { RoomTitle(state) },
         onBack = { panel = RoomPanel.LEAVE },
         backLabel = "离开",
@@ -124,7 +163,7 @@ fun RoomScreen(state: SessionState, context: Context) {
         anchorToRoomDeck = true,
         bottomBar = {
             if (!landscape) {
-                Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 4.dp) {
+                Surface(color = MaterialTheme.colorScheme.surface) {
                     Box(
                         Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp),
                         contentAlignment = Alignment.Center
@@ -154,28 +193,24 @@ fun RoomScreen(state: SessionState, context: Context) {
                 Column(Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (landscape) RoomTitle(state, Modifier.padding(horizontal = 6.dp, vertical = 4.dp))
                     StatusBanner(state, plan.isPlaying)
-                    TrackPanel(ctrl, state, plan, position, transfer, onEditMark = { bookmarkEditor = it }) {
+                    TrackPanel(ctrl, state, plan, position, transfer, seek, onEditMark = { bookmarkEditor = it },
+                        onScore = { showingScore = true }) {
                         panel = RoomPanel.TRACK
                     }
-                    RoomSettings(
-                        ctrl, plan, isHost, selectedAlignment, selectedDevice,
-                        onAlignment = { panel = RoomPanel.ALIGNMENT },
-                        onSong = { panel = RoomPanel.SONG },
-                        onMix = { panel = RoomPanel.MIX }
-                    )
+                    settings()
                     MembersPanel(state)
                 }
             }
             if (split) {
                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     deck(Modifier.weight(1f).fillMaxHeight())
-                    Box(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState())) {
+                    ScrollColumn(Modifier.weight(1f).fillMaxHeight()) {
                         details()
                     }
                 }
             } else {
-                Column(
-                    Modifier.widthIn(max = RoomSingleColumnWidth).fillMaxWidth().verticalScroll(rememberScrollState()),
+                ScrollColumn(
+                    Modifier.widthIn(max = RoomSingleColumnWidth).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     deck(Modifier)
@@ -189,8 +224,28 @@ fun RoomScreen(state: SessionState, context: Context) {
         if (isHost && draft.revision == state.bookmarks.revision &&
             state.bookmarks.items.any { it.id == draft.mark.id }
         ) {
-            BookmarkEditor(draft) { bookmarkEditor = null }
+            BookmarkEditor(draft, plan.grid, state.roomEndUs) { bookmarkEditor = null }
         }
+    }
+
+    preview?.let { request ->
+        val finish = {
+            preview = null
+            if (request.returnToSong) panel = RoomPanel.SONG
+        }
+        if (!plan.isPlaying) {
+            val current = request.file == ctrl.trackFile
+            val saved = remember(request) { if (current) ctrl.savedPoint else store.point(request.file) }
+            BeatPreview(request.file, plan.grid, saved, state.bookmarks.items, request.auto,
+                canEditTempo = isHost, otherReference = !current,
+                onApply = { g, point ->
+                    if (!Session.plan.value.isPlaying && Session.controller.value === ctrl) {
+                        if (current) ctrl.setPoint(point) else store.setPoint(request.file, point)
+                        if (isHost) Session.applyPreview(g)
+                    }
+                    finish()
+                }, onDismiss = finish)
+        } else LaunchedEffect(request) { finish() }
     }
 
     when (panel) {
@@ -208,15 +263,33 @@ fun RoomScreen(state: SessionState, context: Context) {
                 dismissButton = { TextButton(colors = textActionColors(), onClick = close) { Text("取消") } }
             )
         }
-        RoomPanel.SONG -> if (isHost) SongSheet(plan, position, state.roomEndUs, state.bookmarks.presetName, store, close)
-        RoomPanel.MIX -> MySettingsSheet(ctrl, store, close)
-        RoomPanel.ALIGNMENT -> AlignmentSheet(ctrl, store, close)
-        RoomPanel.TRACK -> TrackPicker(
-            onPick = { file ->
-                if (ctrl.loadTrack(file) && isHost) Session.shareTrack(file, file.name)
-                close()
+        RoomPanel.SONG -> if (isHost) SongSheet(
+            plan, state.bookmarks.presetName, store, ctrl.fileName,
+            onPreview = {
+                ctrl.trackFile?.let {
+                    close()
+                    preview = PreviewRequest(it, auto = false, returnToSong = true)
+                }
             },
-            onDismiss = close
+            onReference = { panel = RoomPanel.REFERENCE }, onDismiss = close
+        )
+        RoomPanel.REFERENCE -> TrackPicker(
+            onPick = { file, auto ->
+                close()
+                preview = PreviewRequest(file, auto, returnToSong = true)
+            },
+            onDismiss = { panel = RoomPanel.SONG }, allowPreview = true, reference = true
+        )
+        RoomPanel.MIX -> MySettingsSheet(ctrl, store, close)
+        RoomPanel.TRACK -> TrackPicker(
+            onPick = { file, auto ->
+                close()
+                ctrl.loadTrack(file) {
+                    if (isHost) Session.shareTrack(file, file.name)
+                    if (auto && !Session.plan.value.isPlaying) preview = PreviewRequest(file, true, false)
+                }
+            },
+            onDismiss = close, allowPreview = !plan.isPlaying
         )
         null -> Unit
     }
@@ -274,31 +347,39 @@ private fun RoomSettings(
     ctrl: RoomController,
     plan: RoomPlan,
     isHost: Boolean,
-    selectedAlignment: AlignmentPreset?,
     selectedDevice: DevicePreset?,
-    onAlignment: () -> Unit,
+    onLocate: () -> Unit,
     onSong: () -> Unit,
     onMix: () -> Unit
 ) {
     val grid = plan.grid
     val song = if (!grid.active) "节拍器已关" else {
         val count = if (grid.countInBars == 0) "无预备拍" else "预备 ${grid.countInBars} 小节"
-        String.format(Locale.US, "每小节 %d 拍 · 首拍 %.2f s · %s", grid.beatsPerBar, grid.anchorUs / 1_000_000.0, count)
+        "${grid.tempoLabel} BPM · 每小节 ${grid.beatsPerBar} 拍 · $count"
     }
     fun level(muted: Boolean, volume: Int, gain: Int): String = when {
         muted -> "静音"
         gain > 0 -> "$volume% +$gain dB"
         else -> "$volume%"
     }
-    val music = level(ctrl.musicMuted, ctrl.musicVolume, ctrl.musicGainDb)
+    val music = level(ctrl.trackMuted, ctrl.musicVolume, ctrl.musicGainDb)
     val metro = level(ctrl.metroMuted, ctrl.metroVolume, ctrl.metroGainDb)
-    val alignment = selectedAlignment?.takeIf { it.trackStartOffsetMs == ctrl.trackOffsetMs }
-    val offset = signedMs(ctrl.trackOffsetMs)
+    val point = ctrl.scorePoint
+    val location = when {
+        ctrl.loading -> "正在打开分轨…"
+        !ctrl.loaded -> "仅节拍器，无需定位"
+        ctrl.savedPoint == null -> "默认 · 0:00.000 对应第 1 小节第 1 拍"
+        else -> "${stamp(point.fileUs)} 对应第 ${point.bar} 小节第 ${point.beatIn(grid)} 拍"
+    }
     Panel {
         SettingRow(
-            "音轨对齐", Symbol.Align,
-            detail = if (alignment != null) "$offset · ${alignment.name}" else offset,
-            onClick = onAlignment
+            "乐谱定位", Symbol.Align, detail = location,
+            value = when {
+                !ctrl.loaded -> "选分轨"
+                plan.isPlaying -> "暂停后调整"
+                else -> ""
+            },
+            onClick = if (ctrl.loading || (ctrl.loaded && plan.isPlaying)) null else onLocate
         )
         PanelDivider()
         SettingRow(
@@ -369,7 +450,11 @@ private fun MembersPanel(state: SessionState) {
                         }
                     }
                     Text(
-                        member.trackName.ifBlank { "未选分轨" }, style = MaterialTheme.typography.bodySmall,
+                        when {
+                            member.trackName.isBlank() -> "只听节拍器"
+                            member.located -> "已定位 · ${member.trackName}"
+                            else -> "默认起点 · ${member.trackName}"
+                        }, style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -396,4 +481,3 @@ private fun MembersPanel(state: SessionState) {
         }
     }
 }
-

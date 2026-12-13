@@ -17,9 +17,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -38,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,14 +53,14 @@ import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.sync.Session
 import com.isshoniband.v2.sync.SessionState
 
-private enum class HomePanel { CREATE, NAME, DEVICE, TEST, APPEARANCE }
+private enum class HomePanel { CREATE, NAME, DEVICE, TEST, SOFTWARE, APPEARANCE, TRIAL }
 
 @Composable
 fun HomeScreen(state: SessionState) {
     val context = LocalContext.current.applicationContext
     val prefs = remember { LocalPrefs(context) }
     val store = remember { PresetStore(context) }
-    var panel by remember { mutableStateOf<HomePanel?>(null) }
+    var panel by rememberSaveable { mutableStateOf<HomePanel?>(null) }
     var audioOffset by remember { mutableIntStateOf(prefs.audioOffsetMs) }
     var hapticOffset by remember { mutableIntStateOf(prefs.hapticOffsetMs) }
     var hapticEnabled by remember { mutableStateOf(prefs.hapticEnabled) }
@@ -105,13 +104,9 @@ fun HomeScreen(state: SessionState) {
                     SettingRow("延迟测试", Symbol.Pulse, onClick = { panel = HomePanel.TEST })
                     PanelDivider()
                     SettingRow(
-                        "外观", value = when (mode) {
-                            Appearance.LIGHT -> "浅色"
-                            Appearance.DARK -> "深色"
-                            else -> "跟随系统"
-                        },
+                        "软件设置",
                         leading = { ColorSample(palette, Modifier.size(22.dp)) },
-                        onClick = { panel = HomePanel.APPEARANCE }
+                        onClick = { panel = HomePanel.SOFTWARE }
                     )
                 }
                 Text(
@@ -122,18 +117,18 @@ fun HomeScreen(state: SessionState) {
                 )
             }
         }
-        val page = Modifier
-            .widthIn(max = if (wide) 960.dp else 520.dp)
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = if (maxWidth < 360.dp) 16.dp else 20.dp, vertical = if (short) 12.dp else 20.dp)
-        if (wide) {
-            Row(page, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                Box(Modifier.weight(1f)) { start() }
-                Box(Modifier.weight(1f)) { tools() }
-            }
-        } else {
-            Column(page, verticalArrangement = Arrangement.spacedBy(22.dp)) {
+        ScrollColumn(
+            Modifier.widthIn(max = if (wide) 960.dp else 520.dp).fillMaxWidth(),
+            Modifier.padding(horizontal = if (maxWidth < 360.dp) 16.dp else 20.dp,
+                vertical = if (short) 12.dp else 20.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp)
+        ) {
+            if (wide) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                    Box(Modifier.weight(1f)) { start() }
+                    Box(Modifier.weight(1f)) { tools() }
+                }
+            } else {
                 start()
                 tools()
             }
@@ -187,7 +182,12 @@ fun HomeScreen(state: SessionState) {
             onDismiss = close
         )
         HomePanel.TEST -> LatencyTestDialog(onDismiss = close)
-        HomePanel.APPEARANCE -> AppearanceSheet(mode, onDismiss = close)
+        HomePanel.SOFTWARE -> SoftwareSettings(mode, { panel = HomePanel.APPEARANCE }, { panel = HomePanel.TRIAL }, close)
+        HomePanel.APPEARANCE -> AppearanceSheet(mode, onDismiss = { panel = HomePanel.SOFTWARE })
+        HomePanel.TRIAL -> {
+            val exit = { panel = HomePanel.SOFTWARE }
+            ScoreMenuDemo(exit)
+        }
         null -> Unit
     }
 }
@@ -205,20 +205,23 @@ private fun HomeHeader(name: String, onName: () -> Unit) {
                 style = MaterialTheme.typography.labelMedium, letterSpacing = 0.3.sp
             )
         }
+        val nameHeight = with(LocalDensity.current) { maxOf(38.dp, MaterialTheme.typography.labelMedium.lineHeight.toDp() + 12.dp) }
         Surface(
             onClick = onName, color = colors.surface, shape = CircleShape,
             modifier = Modifier.widthIn(max = 118.dp).semantics { contentDescription = "修改我的名字" }
         ) {
             Row(
-                Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                Modifier.height(nameHeight).padding(start = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 Text(
                     name, modifier = Modifier.weight(1f, fill = false),
                     style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
-                Icon(Icons.Filled.Edit, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                EndDisc(nameHeight, colors.onSurfaceVariant) {
+                    Icon(Icons.Filled.Edit, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
+                }
             }
         }
     }

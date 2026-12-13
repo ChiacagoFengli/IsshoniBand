@@ -14,8 +14,8 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /** 暂停时定位和播放时取样共用相同的房间时间到本机分轨帧的换算。 */
-internal fun trackFrameAt(timelineUs: Double, offsetMs: Int, sampleRate: Int): Double =
-    (timelineUs + offsetMs * 1000.0) * sampleRate / 1_000_000.0
+internal fun trackFrameAt(timelineUs: Double, offsetUs: Long, sampleRate: Int): Double =
+    (timelineUs + offsetUs) * sampleRate / 1_000_000.0
 
 /**
  * 排练播放器：本机唯一的音频输出。分轨音乐 + 节拍器 click 混在同一条 AudioTrack 里。
@@ -53,8 +53,8 @@ class RehearsalPlayer {
     /** 本机延迟补偿（毫秒，≥0）：输出链路比系统报告的还慢多少 */
     @Volatile var audioOffsetMs: Int = 0
 
-    /** 音轨对齐（毫秒）：正 = 本机文件开头比歌曲起点多出这么长（文件里要往后找） */
-    @Volatile var trackOffsetMs: Int = 0
+    /** 乐谱定位（微秒）：正 = 本机文件开头比歌曲起点多出这么长（文件里要往后找） */
+    @Volatile var trackOffsetUs: Long = 0
 
     @Volatile var musicGain: Float = 1f
     @Volatile var accentEnabled = true
@@ -90,11 +90,13 @@ class RehearsalPlayer {
      * 换分轨（null = 取消选择）。采样率不同时会重建输出轨道（约 0.1 秒静音）。
      * 打开失败会抛异常，调用方负责提示。
      */
-    fun setSource(file: File?) {
-        val newSrc = file?.let { TrackSource.open(it) }
+    fun setSource(file: File?) = setPreparedSource(file?.let { TrackSource.open(it) })
+
+    internal fun setPreparedSource(newSrc: TrackSource?, fileOffsetUs: Long = 0L) {
         val old = synchronized(srcLock) {
             val o = source
             source = newSrc
+            trackOffsetUs = fileOffsetUs
             parkedFrame = Long.MIN_VALUE
             o
         }
@@ -190,6 +192,7 @@ class RehearsalPlayer {
         }
         val n = sampleRate / 200                       // 5ms 一块
         val mix = FloatArray(n * 2)
+        val segment = FloatArray(n * 2)
         val out = ShortArray(n * 2)
         val srcBuf = ShortArray((n * 2 + 64) * 2)      // 最多读 n + 微调量 帧，双声道
         val scratch = ShortArray(4096)
@@ -204,6 +207,7 @@ class RehearsalPlayer {
         var lastTsQuery = 0L
         var lastEpoch = Long.MIN_VALUE
         var lastClickK = Long.MIN_VALUE
+        var lastTurn = Long.MIN_VALUE
         var musicWasSilent = true
 
         while (running) {
@@ -239,38 +243,60 @@ class RehearsalPlayer {
             if (tb != null && plan != null && ready && plan.isPlaying) {
                 // 2) 耳朵听到这一帧的本机时刻 → 主机时刻 → 3) 时间轴位置
                 val earLocalUs = presentNs / 1000.0 + audioOffsetMs * 1000.0
-                val t0 = plan.timelineAtHostUs(earLocalUs - tb.offsetUs())
-                val t1 = t0 + n * dtUs
-
-                // 4) 节拍器
+                val firstHostUs = earLocalUs - tb.offsetUs()
+                val window = plan.loop
                 val g = plan.grid
-                if (plan.epoch != lastEpoch) {
-                    lastEpoch = plan.epoch
-                    lastClickK = g.beatIndexAtOrAfter(t0) - 1
-                }
-                if (g.active) {
-                    var k = maxOf(g.beatIndexAtOrAfter(t0 - 20_000.0), lastClickK + 1)
-                    while (true) {
-                        val bt = g.beatTimeUs(k)
-                        if (bt >= t1) break
-                        if (bt >= plan.clicksFromUs) {
-                            val off = ((bt - t0) / dtUs).roundToInt().coerceIn(0, n - 1)
-                            val buf = if (accentEnabled && g.posInBar(k) == 0) synth.accent else synth.normal
-                            if (voices.size >= 4) voices.removeAt(0)
-                            voices.add(Voice(buf, 0, off))
+                var begin = 0
+                while (begin < n) {
+                    val hostUs = firstHostUs + begin * dtUs
+                    val turn = plan.turnAt(hostUs)
+                    val t0 = plan.timelineAtHostUs(hostUs)
+                    // 一块 PCM 可能跨过 B。切成两段，后段从下一轮的预备拍或 A 开始。
+                    val frames = if (window == null) n - begin else
+                        ceil((window.endUs - t0) / dtUs).toInt().coerceIn(1, n - begin)
+                    val t1 = minOf(t0 + frames * dtUs, window?.endUs?.toDouble() ?: Double.MAX_VALUE)
+                    val newPlan = plan.epoch != lastEpoch
+                    val wrapped = !newPlan && window != null && turn != lastTurn
+                    if (newPlan || wrapped) {
+                        lastEpoch = plan.epoch
+                        lastTurn = turn
+                        // 首块可能已晚于目标几帧。只补最近的拍，不追赶更早的历史。
+                        lastClickK = g.beatIndexAtOrAfter(t0 - 20_000.0) - 1
+                    }
+                    if (g.active) {
+                        var k = maxOf(g.beatIndexAtOrAfter(t0 - 20_000.0), lastClickK + 1)
+                        while (true) {
+                            val bt = g.beatTimeUs(k)
+                            if (bt >= t1) break
+                            if (plan.clickAllowed(bt, turn)) {
+                                val off = ((bt - t0) / dtUs).roundToInt().coerceIn(0, frames - 1)
+                                val buf = if (accentEnabled && g.posInBar(k) == 0) synth.accent else synth.normal
+                                if (voices.size >= 4) voices.removeAt(0)
+                                voices.add(Voice(buf, 0, begin + off))
+                            }
+                            lastClickK = k++
                         }
-                        lastClickK = k
-                        k++
                     }
-                }
-
-                // 5) 音乐
-                synchronized(srcLock) {
-                    val src = source
-                    if (src != null) {
-                        val played = renderMusic(src, plan, t0, dtUs, n, mix, srcBuf, scratch, musicWasSilent)
-                        musicWasSilent = !played
+                    synchronized(srcLock) {
+                        val src = source
+                        if (src != null) {
+                            val entryUs = plan.musicEntry(turn)
+                            val from = fileFrameFor(entryUs.toDouble(), src)
+                            if (configureLoop(src, plan)) {
+                                parkedFrame = Long.MIN_VALUE
+                                park(src, fileFrameFor(maxOf(t0, entryUs.toDouble()), src))
+                            } else if (wrapped) {
+                                parkedFrame = Long.MIN_VALUE
+                                if (src.restartWindow(scratch)) parkedFrame = from else park(src, from)
+                            }
+                            val target = if (begin == 0) mix else segment
+                            if (begin != 0) target.fill(0f)
+                            val played = renderMusic(src, plan, entryUs, t0, dtUs, frames, target, srcBuf, scratch, musicWasSilent)
+                            if (begin != 0) target.copyInto(mix, begin * 2, 0, frames * 2)
+                            musicWasSilent = !played
+                        }
                     }
+                    begin += frames
                 }
             } else {
                 lastEpoch = Long.MIN_VALUE
@@ -278,7 +304,10 @@ class RehearsalPlayer {
                 // 停着：把分轨预先定位到下次开始的地方
                 if (plan != null) {
                     synchronized(srcLock) {
-                        source?.let { park(it, fileFrameFor(plan.positionUs.toDouble(), it)) }
+                        source?.let {
+                            if (configureLoop(it, plan)) parkedFrame = Long.MIN_VALUE
+                            park(it, fileFrameFor(plan.positionUs.toDouble(), it))
+                        }
                     }
                 }
             }
@@ -316,8 +345,13 @@ class RehearsalPlayer {
     }
 
     private fun fileFrameFor(timelineUs: Double, src: TrackSource): Long =
-        trackFrameAt(timelineUs, trackOffsetMs, src.sampleRate).roundToLong()
+        trackFrameAt(timelineUs, trackOffsetUs, src.sampleRate).roundToLong()
             .coerceAtLeast(0L)
+
+    private fun configureLoop(src: TrackSource, plan: RoomPlan): Boolean {
+        val w = plan.loop ?: return src.configureWindow(0L, 0L)
+        return src.configureWindow(fileFrameFor(plan.turnStart(1).toDouble(), src), fileFrameFor(w.endUs.toDouble(), src))
+    }
 
     private fun park(src: TrackSource, frame: Long) {
         if (parkedFrame == frame) return
@@ -331,6 +365,7 @@ class RehearsalPlayer {
     private fun renderMusic(
         src: TrackSource,
         plan: RoomPlan,
+        entryUs: Long,
         t0: Double,
         dtUs: Double,
         n: Int,
@@ -345,19 +380,19 @@ class RehearsalPlayer {
         val seekLead = sr * 250L / 1000             // 定位时提前 250ms，等时间轴追上
         val maxWait = sr * 600L / 1000
 
-        // 音乐入口之前（预备拍）静音，提前定位到入口
-        var start = ceil((plan.musicFromUs - t0) / dtUs).toInt().coerceAtLeast(0)
+        // 发布时间早于实际起播，先静音并把文件定位到预备小节的开头
+        var start = ceil((entryUs - t0) / dtUs).toInt().coerceAtLeast(0)
         if (start >= n) {
-            park(src, fileFrameFor(plan.musicFromUs.toDouble(), src))
+            park(src, fileFrameFor(entryUs.toDouble(), src))
             return false
         }
 
         // 输出第 start 帧时，文件里应当在放的帧
-        var desired = trackFrameAt(t0 + start * dtUs, trackOffsetMs, sr)
+        var desired = trackFrameAt(t0 + start * dtUs, trackOffsetUs, sr)
         if (desired < 0) {
             // 本机文件开头比时间轴晚（对齐偏移为负）：先静音，等到文件开头
             val lead = ceil(-desired).toInt()
-            if (start + lead >= n) {
+            if (lead >= n - start) {
                 park(src, 0L)
                 return false
             }
@@ -376,7 +411,7 @@ class RehearsalPlayer {
         if (!src.isReady) {
             // 还在定位：目标太离谱就重新定位
             val p = src.pendingFrame.toDouble()
-            if (p < desired - deadband || p > desired + maxWait) {
+            if (plan.loop == null && (p < desired - deadband || p > desired + maxWait)) {
                 src.requestSeek(desired.roundToLong() + seekLead)
                 parkedFrame = Long.MIN_VALUE
             }

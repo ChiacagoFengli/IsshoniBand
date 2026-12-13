@@ -29,6 +29,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Size
+import com.isshoniband.v2.sync.PracticeLoop
 import androidx.compose.runtime.DoubleState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -74,7 +77,7 @@ internal class TrackTransfer {
                 main.post {
                     progress = -1f
                     if (file == null) error = message ?: "下载失败"
-                    else if (Session.controller.value === ctrl && !ctrl.loaded) ctrl.loadTrack(file)
+                    else if (Session.controller.value === ctrl && !ctrl.loaded && !ctrl.loading) ctrl.loadTrack(file)
                 }
             }
         )
@@ -88,7 +91,9 @@ internal fun TrackPanel(
     plan: RoomPlan,
     position: DoubleState,
     transfer: TrackTransfer,
+    seek: RoomScrub,
     onEditMark: (BookmarkDraft) -> Unit,
+    onScore: (() -> Unit)? = null,
     onPick: () -> Unit
 ) {
     val host = state.role == Role.HOST
@@ -141,6 +146,7 @@ internal fun TrackPanel(
                 }
             }
         }
+        if (ctrl.loading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         if (ctrl.errorText.isNotBlank()) {
             Text(ctrl.errorText, style = MaterialTheme.typography.bodySmall, color = colors.error)
         }
@@ -166,16 +172,50 @@ internal fun TrackPanel(
                 Text(transfer.error, style = MaterialTheme.typography.bodySmall, color = colors.error)
             }
         }
-        RoomTimeline(position, state.roomEndUs, host && !plan.isPlaying, ctrl, state.bookmarks)
-        BookmarkSection(state.bookmarks, host, ctrl.fileName, onEditMark)
+        if (ctrl.hasVideo && onScore != null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalButton(onClick = onScore, border = buttonEdge(secondary = true)) { Text("全屏看谱") }
+                Spacer(Modifier.width(12.dp))
+                Box(Modifier.weight(1f)) { SwitchLine("视频静音", ctrl.videoMuted, onChange = ctrl::muteVideo) }
+            }
+        }
+        if (onScore != null || !ctrl.hasVideo) {
+            RoomTimeline(position, state.roomEndUs, host, ctrl, state.bookmarks, state.practice, seek)
+        }
+        BookmarkSection(state.bookmarks, host, ctrl.fileName, plan.grid, host && state.members.size == 1,
+            state.practice, state.roomEndUs, onEditMark)
     }
 }
 
-/** 时间刻度只表示房间进度。只有处于暂停或停止状态的主机可以拖动。 */
-@OptIn(ExperimentalMaterial3Api::class)
+/** 拖动只更新本机预览。落点由主机统一下发，不按每个像素重建播放计划。 */
+internal class RoomScrub(
+    private val begin: () -> Boolean = {
+        val playing = Session.plan.value.isPlaying
+        if (playing) Session.pause()
+        playing
+    },
+    private val submit: (Long, Boolean) -> Unit = Session::seekTo
+) {
+    var preview by mutableStateOf<Long?>(null)
+        private set
+    private var resume = false
+
+    fun move(fraction: Float, endUs: Long) {
+        if (preview == null) resume = begin()
+        preview = (fraction.coerceIn(0f, 1f).toDouble() * endUs).toLong()
+    }
+
+    fun finish() {
+        val target = preview ?: return
+        preview = null
+        submit(target, resume)
+    }
+}
+
 @Composable
 private fun RoomTimeline(
-    position: DoubleState, endUs: Long, canSeek: Boolean, ctrl: RoomController, bookmarks: RoomBookmarks
+    position: DoubleState, endUs: Long, canSeek: Boolean, ctrl: RoomController, bookmarks: RoomBookmarks,
+    range: PracticeLoop?, seek: RoomScrub
 ) {
     val colors = MaterialTheme.colorScheme
     val now = position.doubleValue.coerceAtLeast(0.0)
@@ -183,27 +223,59 @@ private fun RoomTimeline(
         if (now > 0) SupportingText("已播放 ${fmtTime(now)}", Modifier.padding(top = 8.dp))
         return
     }
-    var preview by remember(canSeek, endUs) { mutableStateOf<Float?>(null) }
-    val progress = preview ?: (now / endUs).toFloat().coerceIn(0f, 1f)
-    val shown = preview?.let { it.toDouble() * endUs } ?: now
+    val shown = seek.preview?.toDouble() ?: now
+    TimelineSlider(shown, endUs, canSeek, bookmarks, range, seek, video = false)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(fmtTime(shown), color = colors.legible(colors.primary), style = MaterialTheme.typography.labelMedium)
+        Text(fmtTime(endUs.toDouble()), color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+    }
+    val myEnd = ctrl.trackDurationUs - ctrl.trackOffsetUs
+    if (ctrl.loaded && shown + ctrl.trackOffsetUs < 0) {
+        SupportingText("本机分轨将在 ${fmtTime(-ctrl.trackOffsetUs.toDouble())} 进入", Modifier.padding(top = 6.dp))
+    } else if (ctrl.loaded && myEnd < endUs - 1_000_000 && now > 0 && now >= myEnd) {
+        SupportingText("本机分轨已放完，等其他人。", Modifier.padding(top = 6.dp))
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun TimelineSlider(
+    shown: Double, endUs: Long, canSeek: Boolean, bookmarks: RoomBookmarks, range: PracticeLoop?,
+    seek: RoomScrub, video: Boolean, modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    val progress = (shown / endUs.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f)
+    val ink = if (video) Color.White else colors.primary
     val outlinePlayed = colors.needsEdge(colors.primary)
     val outlineMark = colors.needsEdge(colors.secondary)
     Slider(
         value = progress,
-        onValueChange = { preview = it },
-        onValueChangeFinished = {
-            val target = preview
-            preview = null
-            if (target != null && canSeek) Session.seekTo((target.toDouble() * endUs).toLong())
-        },
-        enabled = canSeek,
-        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "房间播放进度" },
+        onValueChange = { if (canSeek && endUs > 0L) seek.move(it, endUs) },
+        onValueChangeFinished = seek::finish,
+        enabled = canSeek && endUs > 0L,
+        modifier = modifier.fillMaxWidth().semantics { contentDescription = "房间播放进度" },
         thumb = {
-            Box(Modifier.size(if (canSeek) 16.dp else 8.dp).background(colors.primary, CircleShape).colorEdge(colors.primary, CircleShape))
+            Box(Modifier.size(if (canSeek) 16.dp else 8.dp).background(ink, CircleShape).colorEdge(ink, CircleShape))
         },
         track = {
             Canvas(Modifier.fillMaxWidth().height(20.dp)) {
                 val played = size.width * progress
+                if (range != null && endUs > 0) {
+                    val left = size.width * (range.startUs.toDouble() / endUs).toFloat().coerceIn(0f, 1f)
+                    val right = size.width * (range.endUs.toDouble() / endUs).toFloat().coerceIn(0f, 1f)
+                    drawRect(colors.primary.copy(alpha = if (video) .55f else .21f),
+                        Offset(left, 0f), Size((right - left).coerceAtLeast(1f), size.height))
+                    for (x in listOf(left, right)) {
+                        drawLine(colors.primary, Offset(x, -3.dp.toPx()), Offset(x, size.height + 3.dp.toPx()),
+                            3.dp.toPx(), StrokeCap.Round)
+                    }
+                }
+                if (video) {
+                    drawLine(ink.copy(alpha = .36f), Offset(0f, center.y), Offset(size.width, center.y),
+                        3.dp.toPx(), StrokeCap.Round)
+                    drawLine(ink, Offset(0f, center.y), Offset(played, center.y), 3.dp.toPx(), StrokeCap.Round)
+                    return@Canvas
+                }
                 val ticks = (size.width / 5.dp.toPx()).toInt().coerceAtLeast(2)
                 for (i in 0..ticks) {
                     val x = size.width * i / ticks
@@ -228,12 +300,4 @@ private fun RoomTimeline(
             }
         }
     )
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(fmtTime(shown), color = colors.legible(colors.primary), style = MaterialTheme.typography.labelMedium)
-        Text(fmtTime(endUs.toDouble()), color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
-    }
-    val myEnd = ctrl.trackDurationUs - ctrl.trackOffsetMs * 1000L
-    if (ctrl.loaded && myEnd < endUs - 1_000_000 && now > 0 && now >= myEnd) {
-        SupportingText("本机分轨已放完，等其他人。", Modifier.padding(top = 6.dp))
-    }
 }

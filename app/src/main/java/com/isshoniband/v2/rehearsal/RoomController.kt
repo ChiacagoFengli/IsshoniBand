@@ -8,10 +8,21 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.isshoniband.v2.audio.Gain
+import com.isshoniband.v2.audio.TrackSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.isshoniband.v2.audio.HapticScheduler
 import com.isshoniband.v2.audio.RehearsalPlayer
 import com.isshoniband.v2.prefs.LocalPrefs
 import com.isshoniband.v2.sync.Clock
+import com.isshoniband.v2.sync.Grid
+import com.isshoniband.v2.sync.ScorePoint
+import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.sync.RoomPlan
 import com.isshoniband.v2.sync.Session
 import java.io.File
@@ -21,7 +32,7 @@ import java.io.File
  *
  * - 持有本机唯一的 [RehearsalPlayer]（音乐 + 节拍器）和 [HapticScheduler]（震动）；
  * - 把 Session 的房间计划和时钟偏移交给它们（实现 [RehearsalPlayer.TimeBase]）；
- * - 管理本机参数：音量 / 增益 / 静音、延迟补偿、音轨对齐、震动，改了立即生效并持久化；
+ * - 管理本机参数：音量 / 增益 / 静音、延迟补偿、乐谱定位、震动，改了立即生效并持久化；
  * - 负责把本机分轨信息（名字、在时间轴上的结束位置）上报给房间。
  *
  * 生命周期：进房 [start]，离房 [release]。
@@ -29,10 +40,28 @@ import java.io.File
 class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     private val prefs = LocalPrefs(context)
+    private val store = PresetStore(context)
     val player = RehearsalPlayer()
     val haptics = HapticScheduler(context)
 
     // ---------- 分轨 ----------
+    private val imports = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var loadId = 0
+    var loading by mutableStateOf(false)
+        private set
+    var trackFile by mutableStateOf<File?>(null)
+        private set
+    var hasVideo by mutableStateOf(false)
+        private set
+    var videoMuted by mutableStateOf(false)
+        private set
+    val trackMuted: Boolean get() = musicMuted || (hasVideo && videoMuted)
+
+    fun muteVideo(mute: Boolean) {
+        videoMuted = mute
+        applyAll()
+    }
+
     var fileName by mutableStateOf("")
         private set
     var loaded by mutableStateOf(false)
@@ -44,8 +73,11 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
     // ---------- 本机参数 ----------
     var audioOffsetMs by mutableIntStateOf(prefs.audioOffsetMs)
         private set
-    /** 音轨对齐属于曲目：每次进房归零 */
-    var trackOffsetMs by mutableIntStateOf(0)
+    // null 表示使用默认的 0 秒 = 第 1 小节第 1 拍，直接可以播放。
+    var savedPoint by mutableStateOf<ScorePoint?>(null)
+        private set
+    val scorePoint get() = savedPoint ?: ScorePoint()
+    var trackOffsetUs by mutableLongStateOf(0L)
         private set
     var musicVolume by mutableIntStateOf(prefs.audioVolume)
         private set
@@ -94,6 +126,8 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     /** 释放要等线程退出（最多约 1 秒），放后台做，不卡界面 */
     fun release() {
+        imports.cancel()
+        loadId++
         player.timeBase = null
         haptics.timeBase = null
         Thread({
@@ -104,8 +138,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     private fun applyAll() {
         player.audioOffsetMs = audioOffsetMs
-        player.trackOffsetMs = trackOffsetMs
-        player.musicGain = Gain.linear(musicVolume, musicGainDb, musicMuted)
+        player.musicGain = Gain.linear(musicVolume, musicGainDb, trackMuted)
         // 节拍器静音只压音量，震动照样按拍走
         player.accentEnabled = accentEnabled
         haptics.accentEnabled = accentEnabled
@@ -117,21 +150,51 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     // ---------- 分轨 ----------
 
-    fun loadTrack(file: File): Boolean = try {
-        player.setSource(file)
-        fileName = file.name
-        loaded = true
-        trackDurationUs = player.sourceDurationUs
+    /** 先在后台打开并解出第一块。快速换歌、清除或离房后丢弃迟到的结果。 */
+    fun loadTrack(file: File, onReady: () -> Unit = {}) {
+        val id = ++loadId
+        loading = true
         errorText = ""
-        reportTrack()
-        true
-    } catch (e: Exception) {
-        Log.w("IsshoniRoom", "加载失败", e)
-        errorText = "无法打开这个文件：${e.message ?: e.javaClass.simpleName}"
-        false
+        imports.launch {
+            var pending: TrackSource? = null
+            try {
+                withContext(Dispatchers.IO) { pending = TrackSource.open(file) }
+                if (loadId != id || Session.controller.value !== this@RoomController) return@launch
+                val source = checkNotNull(pending)
+                val point = store.point(file)
+                player.setPreparedSource(source, point?.offsetUs(plan().grid) ?: 0L)
+                pending = null
+                trackFile = file
+                fileName = file.name
+                loaded = true
+                trackDurationUs = source.durationUs
+                hasVideo = source.canShowVideo
+                videoMuted = false
+                savedPoint = point
+                updateTiming(plan().grid)
+                applyAll()
+                errorText = if (source.videoUnavailable) "本机无法显示这个视频，仍可播放音轨。" else ""
+                onReady()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("IsshoniRoom", "加载失败", e)
+                if (loadId == id) errorText = e.message ?: "无法打开这个文件"
+            } finally {
+                pending?.release()
+                if (id == loadId) loading = false
+            }
+        }
     }
 
     fun clearTrack() {
+        loadId++
+        loading = false
+        trackFile = null
+        hasVideo = false
+        videoMuted = false
+        errorText = ""
+        applyAll()
         try {
             player.setSource(null)
         } catch (_: Exception) {
@@ -139,13 +202,28 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         fileName = ""
         loaded = false
         trackDurationUs = 0L
-        reportTrack()
+        savedPoint = null
+        updateTiming(plan().grid)
     }
 
-    /** 本机分轨在房间时间轴上的结束位置 = 文件时长 − 对齐偏移 */
-    private fun reportTrack() {
-        val endUs = if (loaded) (trackDurationUs - trackOffsetMs * 1000L).coerceAtLeast(0L) else 0L
-        Session.reportTrack(fileName, endUs)
+    fun setPoint(point: ScorePoint?) {
+        val file = trackFile ?: return
+        if (plan().isPlaying || loading) return
+        store.setPoint(file, point)
+        savedPoint = point
+        updateTiming(plan().grid)
+    }
+
+    fun updateTiming(grid: Grid) {
+        val point = scorePoint
+        trackOffsetUs = point.offsetUs(grid)
+        player.trackOffsetUs = trackOffsetUs
+        reportTrack(grid)
+    }
+
+    private fun reportTrack(grid: Grid = plan().grid) {
+        val endUs = if (loaded) scorePoint.endUs(trackDurationUs, grid) else 0L
+        Session.reportTrack(fileName, endUs, savedPoint != null)
     }
 
     // ---------- 本机参数 ----------
@@ -154,13 +232,6 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         audioOffsetMs = v.coerceIn(0, 2500)
         prefs.audioOffsetMs = audioOffsetMs
         applyAll()
-    }
-
-    fun updateTrackOffset(v: Int) {
-        trackOffsetMs = v.coerceIn(-60_000, 60_000)
-        prefs.trackStartOffsetMs = trackOffsetMs.coerceIn(-15_000, 15_000)
-        applyAll()
-        reportTrack()
     }
 
     fun updateMusicVolume(v: Int) {

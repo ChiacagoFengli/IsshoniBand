@@ -11,10 +11,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
@@ -40,24 +38,25 @@ import com.isshoniband.v2.sync.SessionState
 
 @Composable
 fun JoinScreen(state: SessionState) {
+    val joining = state.role == com.isshoniband.v2.sync.Role.CLIENT
     var manualIp by remember { mutableStateOf("") }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val refresh: @Composable () -> Unit = {
-        IconButton(onClick = Session::refreshRooms) {
+        IconButton(enabled = !joining, onClick = Session::refreshRooms) {
             Icon(Icons.Filled.Refresh, contentDescription = "重新搜索", tint = MaterialTheme.colorScheme.run { legible(primary) })
         }
     }
 
     val address = RoomAddress.parse(manualIp)
     fun connect() {
-        if (address != null) Session.joinRoom("手动连接", address.host, address.port)
+        if (!joining && address != null) Session.joinRoom("手动连接", address.host, address.port)
     }
 
     NavigationScaffold(title = { Text("加入排练房") }, onBack = Session::goHome, action = refresh) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-            Column(
-                Modifier.widthIn(max = 880.dp).fillMaxSize()
-                    .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 22.dp),
+            ScrollColumn(
+                Modifier.widthIn(max = 880.dp).fillMaxSize(),
+                Modifier.padding(horizontal = 16.dp).padding(bottom = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 SheetColumns(
@@ -69,7 +68,9 @@ fun JoinScreen(state: SessionState) {
                             SectionLabel("同一 Wi-Fi 下的房间", Modifier.weight(1f))
                             if (landscape) refresh()
                         }
-                        if (state.discovered.isEmpty()) {
+                        if (joining) {
+                            SupportingText("正在连接 ${state.lastIp}:${state.lastPort}…")
+                        } else if (state.discovered.isEmpty()) {
                             EmptyState(
                                 Symbol.Radio, "正在搜索排练房…",
                                 "请确认主机已创建房间，大家连的是同一个 Wi-Fi。"
@@ -78,9 +79,14 @@ fun JoinScreen(state: SessionState) {
                             Panel {
                                 state.discovered.forEachIndexed { index, room ->
                                     if (index > 0) PanelDivider()
-                                    SettingRow(room.name, Symbol.Radio, detail = "${room.host}:${room.port}") {
-                                        Session.joinRoom(room.name, room.host, room.port)
-                                    }
+                                    val version = room.appVersion.ifBlank { "旧版或未知版本" }
+                                    SettingRow(room.name, Symbol.Radio,
+                                        detail = "${room.host}:${room.port} · $version",
+                                        value = if (room.canJoin) "" else "版本不兼容",
+                                        onClick = if (room.canJoin) ({
+                                            Session.joinRoom(room.name, room.host, room.port)
+                                        }) else null
+                                    )
                                 }
                             }
                         }
@@ -92,7 +98,7 @@ fun JoinScreen(state: SessionState) {
                             Spacer(Modifier.height(12.dp))
                             OutlinedTextField(
                                 colors = fieldColors(),
-                                value = manualIp, onValueChange = { manualIp = it },
+                                enabled = !joining, value = manualIp, onValueChange = { manualIp = it },
                                 modifier = Modifier.fillMaxWidth(), singleLine = true,
                                 label = { Text("房间地址") }, placeholder = { Text("192.168.1.10:9090") },
                                 isError = manualIp.isNotBlank() && address == null,
@@ -100,8 +106,8 @@ fun JoinScreen(state: SessionState) {
                                 keyboardActions = KeyboardActions(onGo = { connect() })
                             )
                             Spacer(Modifier.height(12.dp))
-                            Button(border = buttonEdge(), onClick = ::connect, enabled = address != null, modifier = Modifier.fillMaxWidth()) {
-                                Text("连接")
+                            Button(border = buttonEdge(), onClick = ::connect, enabled = !joining && address != null, modifier = Modifier.fillMaxWidth()) {
+                                Text(if (joining) "连接中…" else "连接")
                             }
                         }
                     }

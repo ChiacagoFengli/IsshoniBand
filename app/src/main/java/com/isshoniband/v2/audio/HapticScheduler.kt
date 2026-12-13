@@ -73,6 +73,7 @@ class HapticScheduler(context: Context) {
         }
         var lastEpoch = Long.MIN_VALUE
         var lastK = Long.MIN_VALUE
+        var lastTurn = Long.MIN_VALUE
         while (running) {
             val tb = timeBase
             val plan = tb?.plan()
@@ -88,14 +89,25 @@ class HapticScheduler(context: Context) {
             val hapticUs = offsetMs * 1000.0
             val nowUs = Clock.nowUs().toDouble()
             // 此刻对应的「震动时间轴」位置：目标时刻 = 拍点听到的时刻 + 补偿
-            val tNow = plan.timelineAtHostUs(nowUs - offsetUs - hapticUs)
-            if (plan.epoch != lastEpoch) {
+            val hostUs = nowUs - offsetUs - hapticUs
+            val tNow = plan.timelineAtHostUs(hostUs)
+            var turn = plan.turnAt(hostUs)
+            if (plan.epoch != lastEpoch || lastTurn != turn) {
+                lastTurn = turn
                 lastEpoch = plan.epoch
                 lastK = g.beatIndexAtOrAfter(tNow - 3_000.0) - 1
             }
             var k = maxOf(lastK + 1, g.beatIndexAtOrAfter(tNow - 3_000.0))
-            if (g.beatTimeUs(k) < plan.clicksFromUs) k = g.beatIndexAtOrAfter(plan.clicksFromUs.toDouble())
-            val targetUs = plan.hostUsAtTimeline(g.beatTimeUs(k)) + offsetUs + hapticUs
+            if (g.beatTimeUs(k) < plan.clickEntry(turn)) k = g.beatIndexAtOrAfter(plan.clickEntry(turn).toDouble())
+            if (plan.loop != null && g.beatTimeUs(k) >= plan.loop.endUs) {
+                turn++
+                k = g.beatIndexAtOrAfter(plan.clickEntry(turn).toDouble())
+                if (!plan.clickAllowed(g.beatTimeUs(k), turn)) {
+                    if (!sleepMs(20)) return
+                    continue
+                }
+            }
+            val targetUs = plan.hostUsAtTimeline(g.beatTimeUs(k), turn) + offsetUs + hapticUs
             val waitUs = targetUs - Clock.nowUs()
             if (waitUs > 25_000) {
                 // 离得还远：小睡后重新算（计划可能变了）
@@ -108,7 +120,8 @@ class HapticScheduler(context: Context) {
             }
             if (!running) return
             // 等待期间计划被换掉了（暂停 / 改首拍）：这一拍作废，重新来
-            if (timeBase?.plan()?.epoch != plan.epoch) continue
+            if (!enabled || timeBase?.plan()?.epoch != plan.epoch) continue
+            lastTurn = turn
             fire(accentEnabled && g.posInBar(k) == 0)
             lastK = k
         }

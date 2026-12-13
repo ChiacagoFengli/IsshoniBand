@@ -23,7 +23,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -60,16 +61,19 @@ private data class BeatReading(val active: Int, val caption: String)
 private fun readBeat(plan: RoomPlan, now: Double): BeatReading {
     val grid = plan.grid
     val beat = grid.beatIndexAtOrBefore(now)
-    val started = plan.isPlaying && now >= plan.positionUs
-    val hits = started && plan.clickAllowed(grid.beatTimeUs(beat))
+    val turn = if (plan.loop == null) 0L else plan.turnAt(com.isshoniband.v2.sync.Clock.nowUs().toDouble())
+    val music = plan.nominalEntry(turn)
+    val started = plan.isPlaying && now >= plan.turnStart(turn)
+    val hits = started && plan.clickAllowed(grid.beatTimeUs(beat), turn)
     val active = if (hits) grid.posInBar(beat) else -1
     val caption = when {
         plan.state == PlanState.STOPPED -> "已停止"
         plan.state == PlanState.PAUSED -> "已暂停"
         !started -> "准备起拍"
         !grid.active -> "节拍器已关"
-        now < plan.musicFromUs -> {
-            val left = ceil((plan.musicFromUs - now) / grid.beatUs).toInt().coerceAtLeast(1)
+        now < music || (hits && beat < 0 && grid.countInBars > 0 && plan.loop == null) -> {
+            val entry = if (now < music) music else grid.anchorUs
+            val left = ceil((entry - now - 1.0) / grid.beatUs).toInt().coerceAtLeast(1)
             "预备 · $left 拍"
         }
         beat < 0 -> "前奏"
@@ -133,7 +137,7 @@ internal fun BeatDeck(
                 if (landscape) caption()
                 if (pinned) Spacer(Modifier.weight(0.6f))
                 TempoRow(
-                    bpm = plan.grid.bpm, active = plan.grid.active,
+                    bpm = plan.grid.tempoLabel, active = plan.grid.active,
                     accentEnabled = accentEnabled, onToggle = onToggleAccent, compact = compact
                 )
                 if (pinned) Spacer(Modifier.weight(1f)) else Spacer(Modifier.height(14.dp))
@@ -155,28 +159,34 @@ internal fun BeatDeck(
 }
 
 @Composable
-private fun TempoRow(bpm: Int, active: Boolean, accentEnabled: Boolean, onToggle: () -> Unit, compact: Boolean) {
+private fun TempoRow(bpm: String, active: Boolean, accentEnabled: Boolean, onToggle: () -> Unit, compact: Boolean) {
     val colors = MaterialTheme.colorScheme
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val density = LocalDensity.current
-        val shortLabel = maxWidth < 244.dp * density.fontScale.coerceAtLeast(1f)
-        val number = with(density) {
-            minOf(maxWidth * 0.174f, if (compact) 38.dp else 60.dp).toSp()
-        }
+        val minimumWidth = if (bpm.length > 3) 300.dp else 244.dp
+        val shortLabel = maxWidth < minimumWidth * density.fontScale.coerceAtLeast(1f)
+        val diameter = with(density) { maxOf(36.dp, MaterialTheme.typography.labelMedium.lineHeight.toDp() + 12.dp) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    bpm.toString(), fontSize = number, lineHeight = number * 1.12f,
-                    fontWeight = FontWeight.Bold, letterSpacing = number * -0.045f,
-                    color = if (active) colors.onSurface else colors.onSurfaceVariant,
-                    modifier = Modifier.alignByBaseline(), maxLines = 1
-                )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    "BPM", color = colors.onSurfaceVariant, fontWeight = FontWeight.SemiBold,
-                    fontSize = if (compact || shortLabel) 11.sp else 14.sp,
-                    modifier = Modifier.alignByBaseline(), maxLines = 1
-                )
+            BoxWithConstraints(Modifier.weight(1f).padding(end = 4.dp)) {
+                val unit = with(density) { minOf(maxWidth * 0.105f, if (compact || shortLabel) 11.dp else 14.dp) }
+                val number = with(density) {
+                    minOf((maxWidth - unit * 2.6f - 4.dp) / (0.62f * bpm.length),
+                        if (compact) 38.dp else 60.dp).coerceAtLeast(1.dp).toSp()
+                }
+                Row {
+                    Text(
+                        bpm, fontSize = number, lineHeight = number * 1.12f,
+                        fontWeight = FontWeight.Bold, letterSpacing = number * -0.045f,
+                        color = if (active) colors.onSurface else colors.onSurfaceVariant,
+                        modifier = Modifier.alignByBaseline(), maxLines = 1
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "BPM", color = colors.onSurfaceVariant, fontWeight = FontWeight.SemiBold,
+                        fontSize = with(density) { unit.toSp() },
+                        modifier = Modifier.alignByBaseline(), maxLines = 1
+                    )
+                }
             }
             val tint = if (accentEnabled) colors.onSecondary else colors.onSurface
             val press = remember { MutableInteractionSource() }
@@ -197,16 +207,18 @@ private fun TempoRow(bpm: Int, active: Boolean, accentEnabled: Boolean, onToggle
                         .then(if (accentEnabled) Modifier.colorEdge(colors.secondary, CircleShape) else Modifier)
                         .clip(CircleShape)
                         .indication(press, ripple(color = tint))
-                        .padding(horizontal = if (shortLabel) 9.dp else 13.dp, vertical = 9.dp)
+                        .height(diameter).padding(end = 12.dp)
                         .clearAndSetSemantics {},
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    if (accentEnabled) {
-                        Icon(Icons.Filled.Check, null, Modifier.size(16.dp), tint = tint)
-                    } else {
-                        Canvas(Modifier.size(16.dp)) {
-                            drawCircle(colors.onSurfaceVariant, radius = size.width * 0.36f, style = Stroke(1.5.dp.toPx()))
+                    EndDisc(diameter, tint) {
+                        if (accentEnabled) {
+                            Icon(Icons.Filled.Check, null, Modifier.size(16.dp), tint = tint)
+                        } else {
+                            Canvas(Modifier.size(16.dp)) {
+                                drawCircle(colors.onSurfaceVariant, radius = size.width * 0.36f, style = Stroke(1.5.dp.toPx()))
+                            }
                         }
                     }
                     Text(
@@ -273,7 +285,11 @@ internal fun BeatPads(count: Int, active: Int, accentEnabled: Boolean, maxDiamet
 }
 
 @Composable
-internal fun TransportControls(isHost: Boolean, playing: Boolean, compact: Boolean) {
+internal fun TransportControls(
+    isHost: Boolean, playing: Boolean, compact: Boolean,
+    onStop: () -> Unit = Session::rewind,
+    onPlayPause: () -> Unit = { if (playing) Session.pause() else Session.play() }
+) {
     val colors = MaterialTheme.colorScheme
     val primary = colors.primary
     val onPrimary = colors.onPrimary
@@ -294,40 +310,70 @@ internal fun TransportControls(isHost: Boolean, playing: Boolean, compact: Boole
         }
         return
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
-        val button = Modifier.weight(1f).height(height)
-        Surface(
-            onClick = Session::stop, modifier = button, shape = CircleShape,
-            color = neutral, contentColor = onNeutral
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(Modifier.size(15.dp).background(onNeutral, RoundedCornerShape(3.dp)))
-                Text("停止", style = MaterialTheme.typography.titleSmall, maxLines = 1)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val gap = if (compact) 8.dp else 12.dp
+        val width = (maxWidth - gap) / 2
+        val diameter = if (width < 118.dp) 48.dp else height
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+            val button = Modifier.weight(1f).height(diameter)
+            TransportButton(button, diameter, neutral, onNeutral, "回到开头", onStop) {
+                Canvas(Modifier.size(20.dp, 18.dp)) {
+                    val bar = size.width * .15f
+                    drawRect(onNeutral, size = androidx.compose.ui.geometry.Size(bar, size.height))
+                    drawPath(Path().apply {
+                        moveTo(size.width * .25f, center.y)
+                        lineTo(size.width, 0f)
+                        lineTo(size.width, size.height)
+                        close()
+                    }, onNeutral)
+                }
             }
-        }
-        Surface(
-            onClick = { if (playing) Session.pause() else Session.play() },
-            modifier = button.colorEdge(primary, CircleShape), shape = CircleShape, color = primary, contentColor = onPrimary
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically
+            TransportButton(
+                button.colorEdge(primary, CircleShape), diameter, primary, onPrimary,
+                if (playing) "暂停" else "播放", onPlayPause
             ) {
                 if (playing) {
-                    Row(Modifier.size(24.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         repeat(2) {
                             Box(Modifier.size(5.dp, 17.dp).background(onPrimary, RoundedCornerShape(1.dp)))
                         }
                     }
                 } else {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(24.dp))
+                    Canvas(Modifier.size(16.dp, 18.dp)) {
+                        drawPath(Path().apply {
+                            moveTo(0f, 0f)
+                            lineTo(size.width, center.y)
+                            lineTo(0f, size.height)
+                            close()
+                        }, onPrimary)
+                    }
                 }
-                Text(if (playing) "暂停" else "播放", style = MaterialTheme.typography.titleSmall, maxLines = 1)
             }
         }
     }
+}
+
+@Composable
+private fun TransportButton(
+    modifier: Modifier, diameter: Dp, fill: Color, ink: Color,
+    label: String, onClick: () -> Unit, glyph: @Composable () -> Unit
+) {
+    Surface(onClick = onClick, modifier = modifier, shape = CircleShape, color = fill, contentColor = ink) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            EndDisc(diameter, ink, glyph)
+            BoxWithConstraints(Modifier.weight(1f).padding(end = 8.dp), contentAlignment = Alignment.Center) {
+                val shown = if (label.length > 2 && maxWidth < 48.dp) "起点" else label
+                val font = with(LocalDensity.current) { minOf(15.sp.toDp(), maxWidth / (shown.length + 0.2f)).coerceAtLeast(1.dp).toSp() }
+                Text(shown, style = MaterialTheme.typography.titleSmall, fontSize = font,
+                    lineHeight = font * 1.3f, maxLines = 1)
+            }
+        }
+    }
+}
+
+// 固定端部正方形与胶囊等高，文字宽度和按压状态不参与圆心计算。
+@Composable
+internal fun EndDisc(diameter: Dp, ink: Color, glyph: @Composable () -> Unit) {
+    Box(Modifier.size(diameter).padding(4.dp).background(ink.copy(alpha = 0.10f), CircleShape),
+        contentAlignment = Alignment.Center) { glyph() }
 }

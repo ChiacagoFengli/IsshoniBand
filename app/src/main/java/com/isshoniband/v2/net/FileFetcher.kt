@@ -2,6 +2,7 @@ package com.isshoniband.v2.net
 
 import android.content.Context
 import android.util.Log
+import com.isshoniband.v2.audio.AudioDecoder
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -21,14 +22,18 @@ class FileFetcher(private val context: Context) {
     ) {
         Thread({
             var socket: Socket? = null
+            var pending: File? = null
             try {
+                require(name.isNotBlank() && name !in setOf(".", "..") && !name.endsWith(".part") &&
+                    name.none { it == '/' || it == '\\' || it.isISOControl() }) { "分轨文件名无效" }
                 val s = Socket()
                 s.connect(InetSocketAddress(host, FileServer.PORT), 4000)
                 s.tcpNoDelay = true
+                s.soTimeout = 15_000
                 socket = s
 
                 s.getOutputStream().apply {
-                    write("GET $name\n".toByteArray())
+                    write("$FILE_REQUEST$name\n".toByteArray())
                     flush()
                 }
 
@@ -45,15 +50,20 @@ class FileFetcher(private val context: Context) {
                 }
 
                 val dir = File(context.filesDir, "tracks").apply { mkdirs() }
-                val target = File(dir, name)
-                val temp = File(dir, "$name.part")
+                val base = File(dir, name)
+                val suffix = if (base.extension.isBlank()) "" else ".${base.extension}"
+                var target = base
+                var index = 2
+                while (target.exists()) target = File(dir, "${base.nameWithoutExtension} (${index++})$suffix")
+                val temp = File.createTempFile("fetch-", ".part", dir)
+                pending = temp
 
                 val buffer = ByteArray(64 * 1024)
                 var received = 0L
 
                 FileOutputStream(temp).use { fos ->
                     while (received < size) {
-                        val n = input.read(buffer)
+                        val n = input.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt())
                         if (n <= 0) break
                         fos.write(buffer, 0, n)
                         received += n
@@ -68,12 +78,8 @@ class FileFetcher(private val context: Context) {
                     return@Thread
                 }
 
-                if (target.exists()) target.delete()
-                if (!temp.renameTo(target)) {
-                    temp.delete()
-                    onDone(null, "保存失败")
-                    return@Thread
-                }
+                AudioDecoder.validate(temp)
+                java.nio.file.Files.move(temp.toPath(), target.toPath())
 
                 Log.i(TAG, "下载完成 $name（$size 字节）")
                 onDone(target, null)
@@ -81,6 +87,7 @@ class FileFetcher(private val context: Context) {
                 Log.w(TAG, "下载失败：${e.message}")
                 onDone(null, e.message ?: "下载失败")
             } finally {
+                pending?.delete()
                 try {
                     socket?.close()
                 } catch (_: Exception) {

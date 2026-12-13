@@ -16,13 +16,12 @@ import com.isshoniband.v2.sync.Role
 /**
  * 前台服务：让 App 切到后台时不被系统直接杀掉。
  *
- * 华为的 iAware 调度在 App 一离开前台就会 force stop，连接必断。
- * 挂一个 mediaPlayback 类型的前台服务后，进程优先级提高，能持续保活。
+ * 主机和成员在房间内都需要继续同步。仅保持 CPU 运行，主动锁屏由用户控制。
  */
 class SessionService : Service() {
 
     private var roomAudio: com.isshoniband.v2.rehearsal.RoomController? = null
-    private var hostLock: PowerManager.WakeLock? = null
+    private var roomLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -37,24 +36,22 @@ class SessionService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (role == Role.HOST && hostLock == null) {
-            hostLock = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IsshoniBand:host").apply { acquire() }
-        } else if (role != Role.HOST) {
-            releaseHostLock()
+        if (roomLock == null) {
+            roomLock = getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "IsshoniBand:room").apply { acquire() }
         }
         Session.startRoomAudio(applicationContext)
         roomAudio = Session.controller.value
         return START_NOT_STICKY
     }
 
-    private fun releaseHostLock() {
-        hostLock?.let { if (it.isHeld) it.release() }
-        hostLock = null
+    private fun releaseRoomLock() {
+        roomLock?.let { if (it.isHeld) it.release() }
+        roomLock = null
     }
 
     override fun onDestroy() {
-        releaseHostLock()
+        releaseRoomLock()
         if (roomAudio != null && roomAudio === Session.controller.value) Session.releaseRoomAudio()
         super.onDestroy()
     }

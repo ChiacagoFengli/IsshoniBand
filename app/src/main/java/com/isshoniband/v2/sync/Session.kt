@@ -70,7 +70,9 @@ data class SessionState(
     val lastIp: String = "",
     val lastPort: Int = 0,
     val selfId: String = "",
-    val bookmarks: RoomBookmarks = RoomBookmarks()
+    val bookmarks: RoomBookmarks = RoomBookmarks(),
+    // 仅本机可见。区间外试听时保留，只有实际循环的播放计划才带 loop。
+    val practice: PracticeLoop? = null
 ) {
     /** 房间时间轴长度：所有人分轨结束位置里最晚的那个 */
     val roomEndUs: Long get() = members.maxOfOrNull { it.endUs } ?: 0L
@@ -124,11 +126,13 @@ object Session {
     /** 客户端最后一次上报的分轨信息，重连 / 对时就绪后要重新报 */
     @Volatile private var lastTrackName = ""
     @Volatile private var lastEndUs = 0L
+    @Volatile private var lastLocated = false
 
     fun init(context: Context) {
         if (appContext == null) {
             val app = context.applicationContext
             appContext = app
+            PresetStore(app).migratePoints(File(app.filesDir, "tracks"))
             discovery = Discovery(app)
             val saved = LocalPrefs(app).deviceName
             if (saved.isNotBlank()) {
@@ -167,6 +171,7 @@ object Session {
     }
 
     fun goHome() {
+        if (_state.value.role == Role.CLIENT) leaveRoom()
         discovery?.stopDiscovery()
         _state.update { it.copy(screen = SessionState.SCREEN_HOME, error = "") }
     }
@@ -184,11 +189,8 @@ object Session {
         discovery?.startDiscovery(
             onRoom = { room ->
                 _state.update { st ->
-                    if (st.discovered.any { it.host == room.host && it.port == room.port }) {
-                        st
-                    } else {
-                        st.copy(discovered = st.discovered + room)
-                    }
+                    val others = st.discovered.filterNot { it.host == room.host && it.port == room.port }
+                    st.copy(discovered = others + room)
                 }
             },
             onLost = { name ->
@@ -202,7 +204,14 @@ object Session {
     /** 主机共享当前分轨，供其他人拉取 */
     fun shareTrack(file: File?, name: String) {
         if (!isHost()) return
+        endLoop()
+        val changed = file != null && fileServer?.sharedFile != file
         editSongs { openFile(file?.name.orEmpty()) }
+        if (file != null && !_plan.value.isPlaying) {
+            if (changed && _plan.value.positionUs != 0L) rewind()
+            songs?.savedGrid?.let { setGrid(it.copy(active = _plan.value.grid.active)) }
+            editSongs { regrid(_plan.value.grid) }
+        }
         fileServer?.sharedFile = file
         fileServer?.sharedName = name
         Log.i(TAG, "共享分轨=$name")
@@ -236,7 +245,7 @@ object Session {
                         )
                     }
 
-                    MsgType.TRACK -> host?.updateTrack(fromId, msg.trackName, msg.endUs, msg.ready)
+                    MsgType.TRACK -> host?.updateTrack(fromId, msg.trackName, msg.endUs, msg.ready, msg.located)
                 }
             }
 
@@ -249,6 +258,8 @@ object Session {
         songs = appContext?.let { PresetStore(it).openSongBook() }
         _state.update { it.copy(bookmarks = songs?.snapshot ?: RoomBookmarks()) }
         newHost.initialMessages = {
+            // 客户端已加入服务端名单，在发送第一条计划前退出单人循环。
+            if (host === newHost) exitSoloPractice()
             listOf(
                 Msg(type = MsgType.PLAN, from = "host", plan = _plan.value),
                 Msg(type = MsgType.BOOKMARKS, from = "host", bookmarks = _state.value.bookmarks)
@@ -290,13 +301,15 @@ object Session {
     }
 
     fun joinRoom(roomName: String, ip: String, port: Int) {
+        if (_state.value.role != Role.NONE) return
+        discovery?.stopDiscovery()
         leaveRoom()
         leaving = false
         newScopes()
         setPlan(RoomPlan())
         _state.update {
             it.copy(
-                screen = SessionState.SCREEN_ROOM,
+                screen = SessionState.SCREEN_JOIN,
                 role = Role.CLIENT,
                 roomName = roomName,
                 connected = false,
@@ -306,10 +319,6 @@ object Session {
                 lastIp = ip,
                 lastPort = port
             )
-        }
-        appContext?.let {
-            startRoomAudio(it)
-            SessionService.start(it, "已加入 · $roomName")
         }
         scope?.launch { connectLoop(ip, port, firstAttempt = true) }
     }
@@ -349,7 +358,18 @@ object Session {
             if (client !== link || leaving || handled.get()) return
             if (ok) {
                 // 主机可能已经重开过房间（epoch 从头算），重连后的第一份计划无条件接受
-                _state.update { it.copy(connected = true, reconnecting = false, status = "已连接，对时中…", error = "") }
+                withContext(Dispatchers.Main.immediate) {
+                    if (client !== link || leaving || handled.get()) return@withContext
+                    if (_state.value.screen == SessionState.SCREEN_JOIN) {
+                        appContext?.let {
+                            startRoomAudio(it)
+                            SessionService.start(it, "已加入 · ${_state.value.roomName}")
+                        }
+                    }
+                    _state.update { it.copy(screen = SessionState.SCREEN_ROOM, connected = true,
+                        reconnecting = false, status = "已连接，对时中…", error = "") }
+                }
+                if (client !== link || leaving || handled.get()) return
                 startClientClock(link)
                 return
             }
@@ -394,6 +414,7 @@ object Session {
         clockSync.reset()
         lastTrackName = ""
         lastEndUs = 0L
+        lastLocated = false
         setPlan(RoomPlan())
         _state.update { SessionState(selfName = it.selfName) }
     }
@@ -412,19 +433,34 @@ object Session {
         val next = book.snapshot
         if (next === before) return
         _state.update { it.copy(bookmarks = next) }
+        refreshPractice()
         netScope?.launch {
             server.broadcast(Msg(type = MsgType.BOOKMARKS, from = "host", bookmarks = next))
         }
     }
 
-    fun selectSong(name: String) = editSongs {
-        val plan = _plan.value
-        if (plan.isPlaying) return@editSongs
-        val preset = select(name) ?: return@editSongs
-        setGrid(plan.grid.copy(
-            anchorUs = preset.anchorUs, bpm = preset.bpm,
-            beatsPerBar = preset.beatsPerBar, countInBars = preset.countInBars
-        ))
+    @Synchronized
+    private fun refreshPractice() {
+        val old = _state.value.practice ?: return
+        val range = songs?.rememberedLoop(_plan.value.grid, lastEndUs)
+        if (range == null || !isSolo()) return endLoop()
+        if (range == old) return
+        if (_plan.value.loop != null && _plan.value.isPlaying) pause()
+        _state.update { it.copy(practice = range) }
+    }
+
+    fun selectSong(name: String) {
+        if (!isHost() || _plan.value.isPlaying) return
+        endLoop()
+        var target: Grid? = null
+        editSongs { target = select(name)?.grid(_plan.value.grid.active) }
+        target?.let { setGrid(it); editSongs { regrid(_plan.value.grid) } }
+    }
+
+    fun applyPreview(grid: Grid) {
+        if (!isHost() || _plan.value.isPlaying) return
+        setGrid(grid)
+        editSongs { applyPreview(_plan.value.grid) }
     }
 
     fun saveSong(name: String) = editSongs { save(name, _plan.value.grid) }
@@ -435,8 +471,8 @@ object Session {
         add(snapshot.capture(_plan.value, Clock.nowUs()))
     }
 
-    internal fun editBookmark(draft: BookmarkDraft, name: String, positionMs: Long) =
-        editSongs { edit(draft, name, positionMs) }
+    internal fun editBookmark(draft: BookmarkDraft, name: String, positionMs: Long, bar: Int?, beat: Int?) =
+        editSongs { edit(draft, name, positionMs, bar, beat) }
 
     internal fun deleteBookmark(draft: BookmarkDraft) = editSongs { remove(draft) }
 
@@ -446,24 +482,64 @@ object Session {
         publish(PlanMath.planBookmark(_plan.value, mark, epochCounter.incrementAndGet()))
     }
 
+    private fun isSolo(): Boolean = isHost() && _state.value.members.size == 1 && host?.membersSnapshot()?.size == 1
+
+    @Synchronized
+    fun useSavedLoop(): Boolean {
+        val range = songs?.rememberedLoop(_plan.value.grid, lastEndUs) ?: return false
+        return configureLoop(range.a, range.b)
+    }
+
+    @Synchronized
+    fun configureLoop(aId: String, bId: String): Boolean {
+        if (!isSolo()) return false
+        val book = songs ?: return false
+        val cur = _plan.value
+        val range = book.snapshot.range(aId, bId, cur.grid, lastEndUs) ?: return false
+        book.rememberLoop(range)
+        _state.update { it.copy(practice = range) }
+        if (cur.isPlaying) {
+            publish(PlanMath.loopPlay(cur.grid, range, Clock.nowUs() + START_LEAD_US, epochCounter.incrementAndGet()))
+        } else {
+            publish(PlanMath.planSeek(cur, range.startUs, epochCounter.incrementAndGet()))
+        }
+        return _state.value.practice != null
+    }
+
+    @Synchronized
+    private fun exitSoloPractice() {
+        _state.update { it.copy(practice = null) }
+        val current = _plan.value
+        if (current.loop != null) publish(PlanMath.withoutLoop(current, Clock.nowUs(), epochCounter.incrementAndGet()))
+    }
+
+    @Synchronized
+    fun endLoop() {
+        val cur = _plan.value
+        if (!isHost() || (_state.value.practice == null && cur.loop == null)) return
+        _state.update { it.copy(practice = null) }
+        publish(PlanMath.planPause(cur, Clock.nowUs(), epochCounter.incrementAndGet()).copy(loop = null))
+    }
+
     /** 起播提前量：给网络传输和各端解码定位留时间。迟到的设备不会被丢弃，只是晚一点接进来 */
     private const val START_LEAD_US = 600_000L
 
+    @Synchronized
     fun play() {
         if (!isHost()) return
         val cur = _plan.value
         if (cur.isPlaying) return
-        val resume = if (cur.state == PlanState.STOPPED) 0L else cur.positionUs
-        val p = PlanMath.planPlay(
-            resumeUs = resume,
-            grid = cur.grid,
-            startAtHostUs = Clock.nowUs() + START_LEAD_US,
-            epoch = epochCounter.incrementAndGet()
-        )
-        Log.i(TAG, "播放 resume=${resume}us start=${p.positionUs}us clicksFrom=${p.clicksFromUs}us")
-        publish(p)
+        startFrom(cur.positionUs, direct = false)
     }
 
+    private fun startFrom(targetUs: Long, direct: Boolean) {
+        val range = _state.value.practice
+        if (range != null && !isSolo()) return exitSoloPractice()
+        publish(PlanMath.startAt(targetUs, _plan.value.grid, range,
+            Clock.nowUs() + START_LEAD_US, epochCounter.incrementAndGet(), direct))
+    }
+
+    @Synchronized
     fun pause() {
         if (!isHost()) return
         val cur = _plan.value
@@ -471,44 +547,65 @@ object Session {
         publish(PlanMath.planPause(cur, Clock.nowUs(), epochCounter.incrementAndGet()))
     }
 
-    fun stop() {
-        if (!isHost()) return
-        publish(PlanMath.planStop(_plan.value, epochCounter.incrementAndGet()))
-    }
-
-    /** 停着时拖进度（播放中不允许，界面也会禁用） */
-    fun seekTo(positionUs: Long) {
+    /** 回到起点总是停住。即使正在区间外试听，也优先回 A。 */
+    @Synchronized
+    fun rewind() {
         if (!isHost()) return
         val cur = _plan.value
-        if (cur.isPlaying) return
-        publish(PlanMath.planSeek(cur, positionUs.coerceAtLeast(0L), epochCounter.incrementAndGet()))
+        val epoch = epochCounter.incrementAndGet()
+        val range = _state.value.practice
+        publish(if (range == null) PlanMath.planStop(cur, epoch)
+            else PlanMath.planSeek(cur, range.startUs, epoch).copy(state = PlanState.PAUSED))
     }
 
-    /**
-     * 改节拍网格。停着时随便改；播放中只允许改首拍位置（界面负责把其他项锁住），
-     * 改完全房间立刻按新网格出拍，时间轴不动。
-     */
+    /** 一次拖动只发开始暂停与最终定位两次计划，中间预览不发给成员。 */
+    @Synchronized
+    fun seekTo(positionUs: Long, resume: Boolean = false) {
+        if (!isHost()) return
+        val end = _state.value.roomEndUs
+        if (end <= 0L) return
+        val target = positionUs.coerceIn(0L, end)
+        if (resume && target < end) startFrom(target, direct = true)
+        else publish(PlanMath.planSeek(_plan.value, target, epochCounter.incrementAndGet()))
+    }
+
+    @Synchronized
+    fun skipBy(deltaUs: Long) {
+        if (!isHost()) return
+        val plan = _plan.value
+        seekTo(PlanMath.skipTarget(plan, Clock.nowUs(), deltaUs, _state.value.roomEndUs), plan.isPlaying)
+    }
+
+    /** 主机控制房间节拍。任何文件上的时间点都只保存在对应设备。 */
     fun setGrid(grid: Grid) {
         if (!isHost()) return
         val cur = _plan.value
+        if (cur.isPlaying) return
         val g = grid.copy(
+            anchorUs = 0L, previewBeat = 1,
+            autoBpmCenti = grid.autoBpmCenti?.takeIf { it in 3000..32500 },
             bpm = grid.bpm.coerceIn(RoomBpmRange),
             beatsPerBar = grid.beatsPerBar.coerceIn(1, 12),
             countInBars = grid.countInBars.coerceIn(0, 8)
         )
         if (cur.grid == g) return
-        val next = if (cur.isPlaying) {
-            cur.copy(
-                epoch = epochCounter.incrementAndGet(),
-                grid = cur.grid.copy(anchorUs = g.anchorUs)
-            )
-        } else {
-            cur.copy(epoch = epochCounter.incrementAndGet(), grid = g)
-        }
+        val next = cur.copy(epoch = epochCounter.incrementAndGet(), grid = g, loop = null)
         publish(next)
+        editSongs { regrid(next.grid) }
+        refreshPractice()
     }
 
+    @Synchronized
     private fun publish(p: RoomPlan) {
+        if (p.loop != null) {
+            // 循环计划只在主机本地生效，不排入广播队列，避免进房时收到迟到的循环包。
+            if (isSolo()) {
+                setPlan(p)
+                return
+            }
+            exitSoloPractice()
+            return
+        }
         setPlan(p)
         val server = host ?: return
         netScope?.launch {
@@ -517,7 +614,11 @@ object Session {
     }
 
     private fun setPlan(p: RoomPlan) {
+        val before = _plan.value.grid
         _plan.value = p
+        if (before.effectiveBpm != p.grid.effectiveBpm || before.beatsPerBar != p.grid.beatsPerBar) {
+            _controller.value?.updateTiming(p.grid)
+        }
         val rehearsing = p.isPlaying
         if (isRehearsing != rehearsing) {
             isRehearsing = rehearsing
@@ -528,14 +629,16 @@ object Session {
     // ---------- 成员分轨上报 ----------
 
     /** @param endUs 本机分轨在房间时间轴上的结束位置，0 = 没有分轨 */
-    fun reportTrack(trackName: String, endUs: Long) {
+    fun reportTrack(trackName: String, endUs: Long, located: Boolean) {
+        lastLocated = located
         lastTrackName = trackName
         lastEndUs = endUs
+        if (endUs > 0 && (_state.value.practice?.endUs ?: 0L) > endUs) endLoop()
         when (_state.value.role) {
             Role.HOST -> {
                 // 换分轨和调对齐从界面发起。名单也要从网络队列发，避免主线程写 socket 断开成员。
                 val server = host ?: return
-                netScope?.launch { server.updateHostTrack(trackName, endUs) }
+                netScope?.launch { server.updateHostTrack(trackName, endUs, located) }
             }
             Role.CLIENT -> sendTrackInfo()
             Role.NONE -> Unit
@@ -546,7 +649,7 @@ object Session {
         val link = client ?: return
         val ready = clockSync.ready
         netScope?.launch {
-            link.send(Msg(type = MsgType.TRACK, from = "client", trackName = lastTrackName, endUs = lastEndUs, ready = ready))
+            link.send(Msg(type = MsgType.TRACK, from = "client", trackName = lastTrackName, endUs = lastEndUs, ready = ready, located = lastLocated))
         }
     }
 
@@ -568,8 +671,14 @@ object Session {
             }
 
             MsgType.REJECTED -> {
+                val rejected = client
                 leaving = true
-                _state.update { it.copy(error = msg.reason, status = "被主机拒绝", reconnecting = false) }
+                scope?.launch(Dispatchers.Main.immediate) {
+                    if (client !== rejected) return@launch
+                    leaveRoom()
+                    _state.update { it.copy(screen = SessionState.SCREEN_JOIN, error = msg.reason) }
+                    refreshRooms()
+                }
             }
 
             MsgType.MEMBERS -> _state.update { it.copy(members = msg.members) }

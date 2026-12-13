@@ -23,13 +23,14 @@ class HostServer(
         fun onLog(text: String)
     }
 
-    private var serverSocket: ServerSocket? = null
+    @Volatile private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
 
     private val clients = ConcurrentHashMap<String, ClientConn>()
 
     @Volatile private var hostTrackName = ""
     @Volatile private var hostEndUs = 0L
+    @Volatile private var hostLocated = false
 
     /** 新成员加入（或重连）时补发的当前状态，由 Session 提供 */
     @Volatile
@@ -45,7 +46,8 @@ class HostServer(
         @Volatile var name: String,
         @Volatile var trackName: String,
         @Volatile var ready: Boolean = false,
-        @Volatile var endUs: Long = 0L
+        @Volatile var endUs: Long = 0L,
+        @Volatile var located: Boolean = false
     ) {
         fun readLoop() {
             while (true) {
@@ -59,19 +61,17 @@ class HostServer(
     fun start(preferredPort: Int = RoomAddress.DEFAULT_PORT): Boolean {
         stop()
         var socket: ServerSocket? = null
-        var usedPort = preferredPort
         for (candidate in preferredPort..(preferredPort + 9)) {
             try {
                 socket = ServerSocket(candidate).apply { reuseAddress = true }
-                usedPort = candidate
                 break
             } catch (_: Exception) {
             }
         }
         val server = socket ?: return false
         serverSocket = server
-        port = usedPort
-        Log.i(TAG, "监听 $usedPort")
+        port = server.localPort
+        Log.i(TAG, "监听 $port")
 
         acceptThread = Thread({
             while (true) {
@@ -80,14 +80,14 @@ class HostServer(
                 } catch (_: Exception) {
                     break
                 }
-                onAccepted(s)
+                runCatching { onAccepted(s, server) }.onFailure { runCatching { s.close() } }
             }
         }, "band-accept").apply { start() }
 
         return true
     }
 
-    private fun onAccepted(socket: Socket) {
+    private fun onAccepted(socket: Socket, server: ServerSocket) {
         val id = "c" + System.nanoTime().toString(36)
         val link = JsonLineLink(socket, READ_TIMEOUT_MS)
         val conn = ClientConn(id, socket, link, "成员", "")
@@ -99,29 +99,19 @@ class HostServer(
                 conn.link.close()
                 return@Thread
             }
-            if (join.ver != PROTOCOL_VERSION) {
-                conn.link.write(
-                    Msg(
-                        type = MsgType.REJECTED,
-                        from = "host",
-                        reason = "版本不一致（主机协议 $PROTOCOL_VERSION，你的 ${join.ver}），请都更新到同一版本"
-                    )
-                )
+            val response = join.joinResponse(roomName, id)
+            conn.name = join.name.ifBlank { "成员" }
+            if (serverSocket !== server || !conn.link.write(response) || response.type != MsgType.ACCEPTED) {
+                if (response.type == MsgType.REJECTED) listener.onLog("${conn.name} 的版本不一致，已拒绝")
                 conn.link.close()
-                listener.onLog("${join.name.ifBlank { "有人" }} 的版本不一致，已拒绝")
                 return@Thread
             }
-            conn.name = join.name.ifBlank { "成员" }
-
-            conn.link.write(
-                Msg(
-                    type = MsgType.ACCEPTED,
-                    from = "host",
-                    name = roomName,
-                    reason = id
-                )
-            )
             clients[id] = conn
+            if (serverSocket !== server) {
+                clients.remove(id)
+                conn.link.close()
+                return@Thread
+            }
             listener.onLog("${conn.name} 加入了房间")
             Log.i(TAG, "客户端加入 ${conn.id} (${conn.name})")
             runCatching {
@@ -140,23 +130,25 @@ class HostServer(
                 name = hostName,
                 trackName = hostTrackName,
                 ready = true,
-                endUs = hostEndUs
+                endUs = hostEndUs, located = hostLocated
             )
         )
         clients.values.forEach { c ->
-            add(MemberInfo(c.id, c.name, c.trackName, c.ready, c.endUs))
+            add(MemberInfo(c.id, c.name, c.trackName, c.ready, c.endUs, c.located))
         }
     }
 
-    fun updateHostTrack(trackName: String, endUs: Long) {
+    fun updateHostTrack(trackName: String, endUs: Long, located: Boolean) {
+        hostLocated = located
         hostTrackName = trackName
         hostEndUs = endUs
         broadcastMembers()
     }
 
-    fun updateTrack(id: String, trackName: String, endUs: Long, ready: Boolean) {
+    fun updateTrack(id: String, trackName: String, endUs: Long, ready: Boolean, located: Boolean) {
         val c = clients[id] ?: return
-        if (c.trackName == trackName && c.endUs == endUs && c.ready == ready) return
+        if (c.trackName == trackName && c.endUs == endUs && c.ready == ready && c.located == located) return
+        c.located = located
         c.trackName = trackName
         c.endUs = endUs
         c.ready = ready

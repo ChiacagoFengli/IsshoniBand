@@ -21,8 +21,8 @@ class ClientLink(
     }
 
     @Volatile private var lastReceivedNs = 0L
-    private var socket: Socket? = null
-    private var link: JsonLineLink? = null
+    @Volatile private var socket: Socket? = null
+    @Volatile private var link: JsonLineLink? = null
     private var thread: Thread? = null
 
     @Volatile private var running = false
@@ -30,16 +30,31 @@ class ClientLink(
     fun connect(timeoutMs: Int = 4000): Boolean {
         close()
         val s = Socket()
+        socket = s
         return try {
             s.connect(InetSocketAddress(host, port), timeoutMs)
-            socket = s
-            link = JsonLineLink(s, READ_TIMEOUT_MS)
+            val channel = JsonLineLink(s, READ_TIMEOUT_MS)
+            if (!channel.write(handshake(MsgType.JOIN, "client", selfName))) {
+                channel.close()
+                return false
+            }
+            val answer = channel.read()
+            if (answer == null) {
+                channel.close()
+                return false
+            }
+            val error = answer.handshakeError()
+            if (error != null) {
+                channel.close()
+                listener.onMessage(Msg(type = MsgType.REJECTED, reason = error))
+                return false
+            }
+            if (socket !== s || s.isClosed) return false
+            // 校验通过前不让分轨信息、心跳或房间计划混进握手。
+            link = channel
             lastReceivedNs = System.nanoTime()
             running = true
-
-            link!!.write(
-                Msg(type = MsgType.JOIN, from = "client", name = selfName, ver = PROTOCOL_VERSION)
-            )
+            listener.onMessage(answer)
 
             thread = Thread({
                 while (running) {
@@ -90,7 +105,7 @@ class ClientLink(
     fun close() {
         running = false
         try {
-            link?.close()
+            socket?.close()
         } catch (_: Exception) {
         }
         link = null

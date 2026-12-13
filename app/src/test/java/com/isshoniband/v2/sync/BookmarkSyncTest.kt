@@ -15,11 +15,11 @@ import java.net.Socket
 
 class BookmarkSyncTest {
     private val mark = SongBookmark("b", 42_123L, "副歌")
-    private val grid = Grid(bpm = 120, countInBars = 1, anchorUs = -510_000)
+    private val grid = Grid(bpm = 120, countInBars = 1, anchorUs = 0)
     private val playing = PlanMath.planPlay(0, grid, 2_000_000, 8)
 
     @Test
-    fun 播放中一次暂停定位_恢复从书签进音乐_保留预备拍() {
+    fun 播放中一次暂停定位_恢复从所在小节提前进音乐_保留预备拍() {
         val paused = PlanMath.planBookmark(playing, mark, 9)
         assertEquals(9L, paused.epoch)
         assertEquals(PlanState.PAUSED, paused.state)
@@ -27,8 +27,9 @@ class BookmarkSyncTest {
         assertEquals(42_123_000.0, paused.timelineAtHostUs(1.0e12), 0.0)
         assertEquals(grid, paused.grid)
         val resumed = PlanMath.planPlay(paused.positionUs, paused.grid, 900_000_000, 10)
-        assertEquals(42_123_000L, resumed.musicFromUs)
-        assertEquals(40_123_000L, resumed.positionUs)
+        assertEquals(42_000_000L, resumed.targetUs)
+        assertEquals(40_000_000L, resumed.positionUs)
+        assertEquals(40_000_000L, resumed.musicFromUs)
     }
 
     @Test
@@ -75,7 +76,7 @@ class BookmarkSyncTest {
                     val timeline = plan.timelineAtHostUs(120_000_000.0 + i * 300_000.0)
                     assertEquals(42_123_000.0, timeline, 0.0)
                     val (offset, rate) = peers[i]
-                    val frame = trackFrameAt(timeline, offset, rate)
+                    val frame = trackFrameAt(timeline, offset * 1000L, rate)
                     assertEquals(42_123.0 + offset, frame * 1000 / rate, 1e-6)
                 }
             } finally {

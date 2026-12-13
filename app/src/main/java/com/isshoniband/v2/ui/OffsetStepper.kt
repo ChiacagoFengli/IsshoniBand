@@ -150,7 +150,7 @@ fun OffsetStepper(
         }
         StepButtons(listOfNotNull(bigStep, smallStep, fineStep), enabled, unit) { delta ->
             focus.clearFocus()
-            onValueChange((value + delta).coerceIn(min, max))
+            onValueChange((value.toLong() + delta).coerceIn(min.toLong(), max.toLong()).toInt())
         }
     }
 }

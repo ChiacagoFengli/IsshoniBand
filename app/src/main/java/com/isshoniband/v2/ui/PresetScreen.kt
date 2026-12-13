@@ -16,8 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Edit
@@ -46,8 +44,8 @@ import com.isshoniband.v2.sync.Session
 import java.util.Locale
 
 internal fun TrackPreset.summary() = String.format(
-    Locale.US, "%d BPM · 每小节 %d 拍 · 首拍 %.2f s · 预备 %d 小节",
-    bpm, beatsPerBar, anchorUs / 1_000_000.0, countInBars
+    Locale.US, "%s BPM · 每小节 %d 拍 · 预备 %d 小节",
+    grid().tempoLabel, beatsPerBar, countInBars
 ) + if (bookmarks.isEmpty()) "" else " · ${bookmarks.size} 个书签"
 
 internal fun DevicePreset.summary(): String {
@@ -70,7 +68,9 @@ fun PresetScreen(context: Context) {
                 Modifier.widthIn(max = 720.dp).fillMaxSize().padding(horizontal = 16.dp).padding(top = 6.dp)
             ) {
                 Box(Modifier.fillMaxWidth().besideNavigationCapsule()) {
-                    Choices(listOf("曲目", "音轨对齐", "设备"), tab) { tab = it }
+                    if (alignments.isEmpty() && tab != 1) {
+                        Choices(listOf("曲目", "设备"), if (tab == 0) 0 else 1) { tab = if (it == 0) 0 else 2 }
+                    } else Choices(listOf("曲目", "旧版偏移", "设备"), tab) { tab = it }
                 }
                 val empty = when (tab) {
                     0 -> tracks.isEmpty()
@@ -78,20 +78,19 @@ fun PresetScreen(context: Context) {
                     else -> devices.isEmpty()
                 }
                 val hint = when (tab) {
-                    0 -> "主机在「歌曲设置」里保存和套用速度、拍号、首拍位置和预备拍。"
-                    1 -> "在排练房的「音轨对齐」里保存。进晚了按 ＋，进早了按 −。"
+                    0 -> "主机在「歌曲设置」里保存和套用速度、拍号和预备拍。乐谱定位跟随本机文件保存。"
+                    1 -> "旧预设未记录对应文件，仅供查阅。请在「乐谱定位」里选好对应的拍点。"
                     else -> "在「设备设置」里保存和切换耳机的延迟、震动和节拍器音量。"
                 }
                 androidx.compose.runtime.key(tab) {
-                    Column(
-                        Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
-                            .padding(top = 18.dp, bottom = 24.dp),
+                    ScrollColumn(
+                        Modifier.weight(1f).fillMaxWidth(), Modifier.padding(top = 18.dp, bottom = 24.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         if (empty) {
                             EmptyState(
                                 symbol = listOf(Symbol.Metronome, Symbol.Align, Symbol.Headphones)[tab],
-                                title = listOf("还没有曲目预设", "还没有对齐预设", "还没有设备预设")[tab],
+                                title = listOf("还没有曲目预设", "没有旧版偏移", "还没有设备预设")[tab],
                                 detail = hint
                             )
                         } else {
@@ -113,7 +112,7 @@ fun PresetScreen(context: Context) {
                                         if (index > 0) PanelDivider(16.dp)
                                         PresetRow(
                                             name = preset.name, detail = signedMs(preset.trackStartOffsetMs),
-                                            selected = preset.name == store.selectedAlignment(),
+                                            selected = false,
                                             onDelete = {
                                                 store.deleteAlignment(preset.name)
                                                 alignments = store.alignments()

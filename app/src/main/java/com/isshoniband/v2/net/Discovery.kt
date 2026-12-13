@@ -25,6 +25,8 @@ class Discovery(context: Context) {
             this.serviceName = serviceName
             serviceType = SERVICE_TYPE
             this.port = port
+            setAttribute("app", APP_VERSION)
+            setAttribute("ver", PROTOCOL_VERSION.toString())
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) {}
@@ -88,7 +90,9 @@ class Discovery(context: Context) {
                         DiscoveredRoom(
                             name = serviceInfo.serviceName,
                             host = host,
-                            port = serviceInfo.port
+                            port = serviceInfo.port,
+                            ver = serviceInfo.attributes["ver"]?.toString(Charsets.UTF_8)?.toIntOrNull() ?: 0,
+                            appVersion = serviceInfo.attributes["app"]?.toString(Charsets.UTF_8).orEmpty()
                         )
                     )
                 }

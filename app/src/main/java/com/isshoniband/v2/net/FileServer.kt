@@ -59,7 +59,11 @@ class FileServer(private val context: Context) {
             socket.tcpNoDelay = true
             val input = socket.getInputStream()
             val request = readLine(input) ?: return
-            val name = request.removePrefix("GET ").trim()
+            if (!request.startsWith(FILE_REQUEST)) {
+                socket.getOutputStream().write("ERR 主机版本为 $APP_VERSION，请使用相同版本。\n".toByteArray())
+                return
+            }
+            val name = request.removePrefix(FILE_REQUEST)
 
             val file = sharedFile
             if (Session.isRehearsing) {

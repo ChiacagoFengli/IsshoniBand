@@ -167,9 +167,9 @@ internal fun Choices(
                         val fg = if (active) colors.onPrimary else colors.onSurface
                         Box(
                             Modifier.weight(1f)
-                                .clip(RoundedCornerShape(11.dp))
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(if (active) colors.primary else colors.surfaceVariant)
-                            .then(if (active) Modifier.colorEdge(colors.primary, RoundedCornerShape(11.dp)) else Modifier)
+                                .then(if (active) Modifier.colorEdge(colors.primary, RoundedCornerShape(10.dp)) else Modifier)
                                 .selectable(
                                     selected = active, enabled = enabled, role = Role.RadioButton,
                                     onClick = { onSelect(index) }

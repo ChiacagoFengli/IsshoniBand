@@ -23,57 +23,30 @@ class PlanMathTest {
     }
 
     @Test
-    fun 从头播放_一小节预备拍_音乐让位一小节() {
-        val g = g120.copy(countInBars = 1)          // 一小节 = 2 秒
-        val p = PlanMath.planPlay(0L, g, 0L, 1)
-        assertEquals(-2_000_000L, p.positionUs)     // 时间轴从 −2s 开始
-        assertEquals(0L, p.musicFromUs)
+    fun 预备拍和文件在乐谱负时间同步起播() {
+        val p = PlanMath.planPlay(0L, g120.copy(countInBars = 1), 0L, 1)
+        assertEquals(-2_000_000L, p.positionUs)
+        assertEquals(-2_000_000L, p.musicFromUs)
         assertEquals(-2_000_000L, p.clicksFromUs)
+        assertEquals(0L, p.targetUs)
+        assertEquals(-500_000.0, p.videoTimeUs(1_500_000.0), 0.0)
     }
 
     @Test
-    fun 负首拍_无预备拍_音乐让位到首拍() {
-        val g = g120.copy(anchorUs = -510_000L)
-        val p = PlanMath.planPlay(0L, g, 0L, 1)
-        assertEquals(-510_000L, p.positionUs)
-        assertEquals(-510_000L, p.clicksFromUs)
-        assertEquals(0L, p.musicFromUs)
-    }
-
-    @Test
-    fun 负首拍前仍有完整预备拍_暂停后从音乐入口重新开始() {
-        val grid = g120.copy(anchorUs = -510_000L, countInBars = 1)
-        val plan = PlanMath.planPlay(0L, grid, 0L, 1)
-        assertEquals(-2_510_000L, plan.positionUs)
-        assertEquals(-2_510_000L, plan.clicksFromUs)
-        assertEquals(0L, plan.musicFromUs)
-        assertTrue(plan.clickAllowed(-510_000.0))
-        assertFalse(plan.clickAllowed(-2_510_001.0))
-        val paused = PlanMath.planPause(plan, 500_000L, 2)
-        assertEquals(0L, paused.positionUs)
-        val resumed = PlanMath.planPlay(paused.positionUs, grid, 800_000L, 3)
-        assertEquals(plan.positionUs, resumed.positionUs)
-    }
-
-    @Test
-    fun 负首拍从中段继续只倒推预备拍_关闭节拍不等待() {
-        val g = g120.copy(anchorUs = -510_000L)
-        val midSong = PlanMath.planPlay(60_000_000L, g, 0L, 1)
-        assertEquals(60_000_000L, midSong.positionUs)
-        val countIn = PlanMath.planPlay(60_000_000L, g.copy(countInBars = 1), 0L, 2)
-        assertEquals(58_000_000L, countIn.positionUs)
-        assertEquals(60_000_000L, countIn.musicFromUs)
-        val muted = PlanMath.planPlay(0L, g.copy(active = false, countInBars = 1), 0L, 3)
-        assertEquals(0L, muted.positionUs)
-        assertFalse(muted.clickAllowed(0.0))
-    }
-
-    @Test
-    fun 首拍在前奏之后_预备拍不长于前奏_音乐不等待() {
-        val g = g120.copy(anchorUs = 5_000_000L, countInBars = 1)
-        val p = PlanMath.planPlay(0L, g, 0L, 1)
-        assertEquals(0L, p.positionUs)              // 音乐直接开始
-        assertEquals(3_000_000L, p.clicksFromUs)    // 节拍器从 3s（首拍前一小节）开始响
+    fun 旧文件的正负首拍不污染房间() {
+        for (fileStart in listOf(-510_000L, 0L, 5_000_000L)) {
+            val grid = g120.copy(anchorUs = fileStart, countInBars = 1)
+            val plan = PlanMath.planPlay(0L, grid, 0L, 1)
+            assertEquals(0L, plan.grid.anchorUs)
+            assertEquals(-2_000_000L, plan.clicksFromUs)
+            assertEquals(fileStart - 2_000_000L, plan.musicFromUs + ScorePoint(fileStart).offsetUs(plan.grid))
+            assertTrue(plan.clickAllowed(-2_000_000.0))
+            assertFalse(plan.clickAllowed(-2_000_001.0))
+            val paused = PlanMath.planPause(plan, 500_000L, 2)
+            assertEquals(0L, paused.positionUs)
+            val resumed = PlanMath.planPlay(paused.positionUs, grid, 800_000L, 3)
+            assertEquals(plan.positionUs, resumed.positionUs)
+        }
     }
 
     @Test
@@ -82,7 +55,8 @@ class PlanMathTest {
         val g = g120.copy(countInBars = 1)
         val p = PlanMath.planPlay(60_000_000L, g, 0L, 1)
         assertEquals(58_000_000L, p.positionUs)     // 只提前一小节（预备拍）
-        assertEquals(60_000_000L, p.musicFromUs)
+        assertEquals(58_000_000L, p.musicFromUs)
+        assertEquals(60_000_000L, p.targetUs)
         val noCountIn = PlanMath.planPlay(60_000_000L, g120, 0L, 2)
         assertEquals(60_000_000L, noCountIn.positionUs)   // 没预备拍就直接接着放
     }
@@ -92,6 +66,8 @@ class PlanMathTest {
         val g = g120.copy(countInBars = 1)
         val resume = 61_250_000L                    // 不在拍点上
         val p = PlanMath.planPlay(resume, g, 0L, 1)
+        assertEquals(60_000_000L, p.targetUs)
+        assertEquals(58_000_000L, p.positionUs)
         val firstClick = g.beatIndexAtOrAfter(p.clicksFromUs.toDouble())
         val t = g.beatTimeUs(firstClick)
         assertEquals(0.0, (t - g.anchorUs) % g.beatUs, 0.001)  // 拍点在网格上
@@ -130,9 +106,9 @@ class PlanMathTest {
         val p = PlanMath.planPlay(10_000_000L, g120, startAtHostUs = 0L, epoch = 1)
         val paused = PlanMath.planPause(p, nowHostUs = 3_000_000L, epoch = 2)
         assertEquals(13_000_000L, paused.positionUs)
-        // 再播放就从这里接着
+        // 继续时回到暂停所在小节的第一拍。
         val again = PlanMath.planPlay(paused.positionUs, g120, 0L, 3)
-        assertEquals(13_000_000L, again.musicFromUs)
+        assertEquals(12_000_000L, again.musicFromUs)
     }
 
     @Test

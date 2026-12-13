@@ -16,14 +16,21 @@ import java.io.FileInputStream
  */
 class TrackSource private constructor(
     private val stream: FileInputStream,
-    private val decoder: Mp3Decoder
+    private val decoder: AudioDecoder
 ) {
+    val canShowVideo = decoder.canShowVideo
+    val videoUnavailable = decoder.hasVideo && !decoder.canShowVideo
     val sampleRate: Int = decoder.sampleRate
     val channels: Int = decoder.channels
     val durationFrames: Long = decoder.durationUs * decoder.sampleRate / 1_000_000L
     val durationUs: Long = decoder.durationUs
 
     private val ring = PcmRingBuffer(sampleRate * 2, channels)
+    // 解码线程在读到 B 时立即把下一轮 A 的样本接在缓冲后面。
+    // 消费线程只在房间时钟真正跨过 B 时才允许读取下一轮。
+    private data class Window(val from: Long, val until: Long)
+    @Volatile private var window: Window? = null
+    private var cache: ShortArray? = null
 
     @Volatile private var running = true
     @Volatile private var requestedGen = 0
@@ -35,7 +42,17 @@ class TrackSource private constructor(
     var nextFrame = 0L
         private set
 
-    private val thread = Thread({ decodeLoop() }, "band-decode").apply {
+    private val thread = Thread({
+        try {
+            decodeLoop()
+        } catch (e: Exception) {
+            if (running) Log.w(TAG, "音轨解码已停止：${e.message}")
+            eof = true
+        } finally {
+            decoder.close()
+            runCatching { stream.close() }
+        }
+    }, "band-decode").apply {
         priority = Thread.NORM_PRIORITY + 1
         start()
     }
@@ -51,19 +68,38 @@ class TrackSource private constructor(
 
     fun available(): Int = if (isReady) ring.available() else 0
 
+    fun configureWindow(start: Long, end: Long): Boolean {
+        val limit = if (durationFrames > 0) minOf(end, durationFrames) else end
+        if (window?.from == start && window?.until == limit) return false
+        if (limit <= start && window == null) return false
+        window = if (limit > start) Window(start, limit) else null
+        return true
+    }
+
+    /** 丢掉上一轮的舍入尾差；磁盘定位与等待都留给解码线程。 */
+    fun restartWindow(scratch: ShortArray): Boolean {
+        val w = window ?: return false
+        val tail = w.until - nextFrame
+        if (tail < 0 || tail > available() || skip(tail.toInt(), scratch) != tail.toInt()) return false
+        nextFrame = w.from
+        return true
+    }
+
     /** 渲染线程调用：请求定位到某一帧 */
     fun requestSeek(frame: Long) {
         // 时长未知（元数据缺失）时不设上限
         val f = if (durationFrames > 0) frame.coerceIn(0L, durationFrames) else frame.coerceAtLeast(0L)
-        requestedFrame = f
-        nextFrame = f
+        val w = window
+        requestedFrame = if (w == null) f else f.coerceIn(w.from, w.until - 1)
+        nextFrame = requestedFrame
         requestedGen += 1
     }
 
     /** 渲染线程调用：读交织 PCM，返回实际帧数 */
     fun read(dst: ShortArray, frames: Int): Int {
         if (!isReady) return 0
-        val n = ring.read(dst, frames)
+        val left = window?.let { (it.until - nextFrame).coerceAtLeast(0) } ?: Long.MAX_VALUE
+        val n = ring.read(dst, minOf(left, frames.toLong()).toInt())
         nextFrame += n
         return n
     }
@@ -84,24 +120,25 @@ class TrackSource private constructor(
 
     fun release() {
         running = false
-        try {
-            thread.join(500)
-        } catch (_: InterruptedException) {
-        }
-        decoder.close()
-        try {
-            stream.close()
-        } catch (_: Exception) {
-        }
+        // 解码器始终由自己的线程释放，避免在 dequeue 时关闭。
+        thread.interrupt()
     }
 
     private fun decodeLoop() {
+        var cursor = 0L
+        var cacheFilled = 0
+        var w: Window? = null
         while (running) {
             val gen = requestedGen
             if (gen != handledGen) {
-                decoder.seekTo(requestedFrame * 1_000_000L / sampleRate)
+                w = window
+                cursor = requestedFrame
+                decoder.seekTo(cursor * 1_000_000L / sampleRate)
                 ring.clear()
                 eof = false
+                cache = if (w != null && cursor == w.from && w.until - w.from <= sampleRate)
+                    ShortArray((w.until - w.from).toInt() * channels) else null
+                cacheFilled = 0
                 handledGen = gen
                 continue
             }
@@ -109,23 +146,34 @@ class TrackSource private constructor(
                 sleepQuietly(3)
                 continue
             }
-            val chunk = try {
-                decoder.decodeChunk()
-            } catch (e: Exception) {
-                Log.w(TAG, "解码异常：${e.message}")
-                null
+            val shortLoop = cache
+            if (w != null && cursor >= w.until) {
+                cursor = w.from
+                if (shortLoop == null || cacheFilled != shortLoop.size) {
+                    decoder.seekTo(cursor * 1_000_000L / sampleRate)
+                }
             }
-            if (requestedGen != gen) continue  // 解码期间又来了新的定位请求，这块作废
-            if (chunk == null) {
+            val cached = shortLoop != null && cacheFilled == shortLoop.size
+            val chunk = if (cached) shortLoop else decoder.decodeChunk()
+            if (requestedGen != gen) continue
+            if (chunk == null && (w == null || cursor < w.until - sampleRate)) {
                 eof = true
                 continue
             }
-            val frames = chunk.size / channels
+            // 少量尾部编码填充可让声明时长略大于实际 PCM，总帧数以 A/B 为准。
+            val samples = chunk ?: ShortArray(2048 * channels)
+            val frames = minOf((samples.size / channels).toLong(), w?.let { it.until - cursor } ?: Long.MAX_VALUE).toInt()
+            if (frames <= 0) continue
+            if (!cached && shortLoop != null) {
+                samples.copyInto(shortLoop, cacheFilled, 0, frames * channels)
+                cacheFilled += frames * channels
+            }
             var off = 0
             while (off < frames && running && requestedGen == gen) {
-                val n = ring.write(chunk, off, frames - off)
+                val n = ring.write(samples, off, frames - off)
                 if (n <= 0) sleepQuietly(2) else off += n
             }
+            cursor += off
         }
     }
 
@@ -142,7 +190,7 @@ class TrackSource private constructor(
         /** 打开文件；失败抛异常，由调用方提示 */
         fun open(file: File): TrackSource {
             val fis = FileInputStream(file)
-            val d = Mp3Decoder()
+            val d = AudioDecoder()
             try {
                 d.open(fis.fd)
             } catch (e: Exception) {

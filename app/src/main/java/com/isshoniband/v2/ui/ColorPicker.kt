@@ -23,14 +23,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.Icon
@@ -91,7 +88,7 @@ internal fun AppearanceSheet(mode: Int, onDismiss: () -> Unit) {
             if (wide) {
                 val leftWidth = minOf((maxWidth - 16.dp) * 0.44f, maxWidth - 304.dp)
                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Box(Modifier.width(leftWidth).verticalScroll(rememberScrollState()).padding(bottom = 12.dp)) {
+                    ScrollColumn(Modifier.width(leftWidth), Modifier.padding(bottom = 12.dp)) {
                         controls()
                     }
                     Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -171,7 +168,7 @@ private fun PaletteList(
     }
     val classicSelected = ClassicPalettes.any { it.id == selected.id }
     val extraSelected = SwatchRows.any { row -> row.shades.any { it.id == selected.id } }
-    LazyColumn(Modifier.fillMaxSize(), state = scroll) {
+    ScrollList(Modifier.fillMaxSize(), state = scroll) {
         if (header != null) {
             item(key = "controls") { Box(Modifier.padding(bottom = 12.dp)) { header() } }
         }

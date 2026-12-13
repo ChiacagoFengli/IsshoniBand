@@ -13,9 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -92,8 +90,8 @@ internal fun SettingsSheet(
     content: @Composable ColumnScope.() -> Unit
 ) {
     SheetFrame(title, onDismiss, onSave, canSave) {
-        Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 6.dp, bottom = 24.dp),
+        ScrollColumn(
+            Modifier.weight(1f).fillMaxWidth(), Modifier.padding(top = 6.dp, bottom = 24.dp),
             content = content
         )
     }
@@ -192,7 +190,7 @@ internal fun NameDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            ScrollColumn(background = MaterialTheme.colorScheme.surface) {
                 SupportingText(detail)
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(

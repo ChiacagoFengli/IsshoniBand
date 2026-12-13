@@ -10,7 +10,10 @@ import com.isshoniband.v2.sync.SessionState
 
 @Composable
 fun AppRoot(context: Context) {
+    SoftwarePrefs.init(context)
     val state by Session.state.collectAsState()
+    val plan by Session.plan.collectAsState()
+    ScreenAwake(state.screen == SessionState.SCREEN_ROOM && plan.isPlaying)
 
     LaunchedEffect(Unit) { Session.init(context) }
 

@@ -13,20 +13,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DoubleState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.audio.Gain
-import com.isshoniband.v2.prefs.AlignmentPreset
 import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.rehearsal.RoomController
 import com.isshoniband.v2.sync.Grid
@@ -38,87 +34,22 @@ import java.util.Locale
 
 private val BpmSliderRange = RoomBpmRange.first.toFloat()..300f
 
-@Composable
-internal fun AlignmentSheet(ctrl: RoomController, store: PresetStore, onDismiss: () -> Unit) {
-    var presets by remember { mutableStateOf(store.alignments()) }
-    var selected by remember { mutableStateOf(store.selectedAlignment()) }
-    var save by remember { mutableStateOf(false) }
-    SettingsSheet("音轨对齐", onDismiss) {
-        Panel(inset = 14.dp) {
-            OffsetStepper(
-                label = "本机分轨", hint = "进晚了按 ＋，进早了按 −。可以边听边调。",
-                value = ctrl.trackOffsetMs, onValueChange = ctrl::updateTrackOffset,
-                min = -60_000, max = 60_000, smallStep = 10, bigStep = 100, fineStep = 1
-            )
-        }
-        Spacer(Modifier.height(12.dp))
-        FilledTonalButton(border = buttonEdge(secondary = true), onClick = { save = true }, modifier = Modifier.fillMaxWidth()) {
-            Text("存为对齐预设")
-        }
-        if (presets.isNotEmpty()) {
-            SectionLabel("对齐预设")
-            Panel {
-                presets.forEachIndexed { index, preset ->
-                    if (index > 0) PanelDivider(16.dp)
-                    PresetRow(
-                        name = preset.name, detail = signedMs(preset.trackStartOffsetMs),
-                        selected = preset.name == selected && preset.trackStartOffsetMs == ctrl.trackOffsetMs,
-                        onClick = {
-                            ctrl.updateTrackOffset(preset.trackStartOffsetMs)
-                            store.selectAlignment(preset.name)
-                            selected = preset.name
-                        }
-                    )
-                }
-            }
-        }
-    }
-    if (save) {
-        NameDialog(
-            title = "保存对齐预设", detail = "本机分轨 ${signedMs(ctrl.trackOffsetMs)}",
-            placeholder = "歌名和声部",
-            onSave = { name ->
-                store.saveAlignment(AlignmentPreset(name, ctrl.trackOffsetMs))
-                presets = store.alignments()
-                selected = name
-                save = false
-            },
-            onDismiss = { save = false }
-        )
-    }
-}
-
-/** 入口仅对主机开放。播放时只允许在音乐开始之后标首拍。 */
+/** 主机负责房间节拍。文件定位在各自设备上完成。 */
 @Composable
 internal fun SongSheet(
     plan: RoomPlan,
-    position: DoubleState,
-    roomEndUs: Long,
     selectedSong: String,
     store: PresetStore,
+    currentTrack: String,
+    onPreview: () -> Unit,
+    onReference: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val grid = plan.grid
     val locked = plan.isPlaying
-    val anchorEditable by remember(plan, position) {
-        derivedStateOf(structuralEqualityPolicy()) { !locked || position.doubleValue >= plan.musicFromUs }
-    }
-    var anchorError by remember { mutableStateOf("") }
-
-    fun applyAnchor(us: Long) {
-        if (!anchorEditable) return
-        val value = us.coerceIn(-30_000_000L, 30_000_000L)
-        if (roomEndUs > 0 && value >= roomEndUs) {
-            anchorError = "首拍要早于歌曲结束时间（${fmtTime(roomEndUs.toDouble())}）。"
-            return
-        }
-        anchorError = ""
-        Session.setGrid(grid.copy(anchorUs = value))
-    }
-
     SettingsSheet("歌曲设置", onDismiss) {
         if (locked) {
-            Notice(if (anchorEditable) "播放时可以调首拍。要改速度和拍号，请先暂停。" else "预备拍结束后可以调首拍。")
+            Notice("暂停后可调整节拍和乐谱定位。")
             Spacer(Modifier.height(12.dp))
         }
         Panel {
@@ -137,7 +68,7 @@ internal fun SongSheet(
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
                     ) {
                         Text(
-                            grid.bpm.toString(), style = MaterialTheme.typography.displaySmall,
+                            grid.tempoLabel, style = MaterialTheme.typography.displaySmall,
                             modifier = Modifier.alignByBaseline()
                         )
                         Text(
@@ -146,8 +77,8 @@ internal fun SongSheet(
                         )
                     }
                     Slider(
-                        value = grid.bpm.toFloat().coerceIn(BpmSliderRange),
-                        onValueChange = { Session.setGrid(Session.plan.value.grid.copy(bpm = it.toInt())) },
+                        value = grid.effectiveBpm.toFloat().coerceIn(BpmSliderRange),
+                        onValueChange = { Session.setGrid(Session.plan.value.grid.withManualTempo(it.toInt())) },
                         valueRange = BpmSliderRange, enabled = !locked, colors = sliderColors(),
                         modifier = Modifier.fillMaxWidth().semantics { contentDescription = "每分钟拍数" }
                     )
@@ -175,20 +106,17 @@ internal fun SongSheet(
         )
         Spacer(Modifier.height(14.dp))
         Panel(inset = 14.dp) {
-            OffsetStepper(
-                label = "首拍位置", hint = "从歌曲开头算起。首拍在音乐之前，用负值。",
-                value = (grid.anchorUs / 1000L).toInt(), onValueChange = { applyAnchor(it * 1000L) },
-                min = -30_000, max = 30_000, smallStep = 10, bigStep = 500, enabled = anchorEditable
-            )
-            if (anchorError.isNotBlank()) {
-                Text(anchorError, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-            Spacer(Modifier.height(8.dp))
             Button(
                 border = buttonEdge(),
-                onClick = { applyAnchor(position.doubleValue.toLong()) },
-                enabled = plan.isPlaying && anchorEditable, modifier = Modifier.fillMaxWidth()
-            ) { Text("听到第一拍时点这里") }
+                onClick = if (currentTrack.isBlank()) onReference else onPreview,
+                enabled = !locked, modifier = Modifier.fillMaxWidth()
+            ) { Text(if (currentTrack.isBlank()) "选参考音轨识别节拍" else "乐谱定位与节拍识别") }
+            if (currentTrack.isNotBlank()) {
+                androidx.compose.material3.TextButton(
+                    onClick = onReference, enabled = !locked, colors = textActionColors(), modifier = Modifier.fillMaxWidth()
+                ) { Text("其他参考音轨") }
+            }
+            SupportingText(if (currentTrack.isBlank()) "用完整混音或鼓轨确定歌曲速度。" else "参考音轨 · $currentTrack")
         }
         SectionLabel("曲目预设")
         TrackPresetList(store = store, grid = grid, locked = locked, selected = selectedSong)
@@ -203,10 +131,7 @@ private fun TrackPresetList(store: PresetStore, grid: Grid, locked: Boolean, sel
         Panel {
             tracks.forEachIndexed { index, preset ->
                 if (index > 0) PanelDivider(16.dp)
-                val next = grid.copy(
-                    bpm = preset.bpm, beatsPerBar = preset.beatsPerBar,
-                    anchorUs = preset.anchorUs, countInBars = preset.countInBars
-                )
+                val next = preset.grid(grid.active).copy(anchorUs = 0L)
                 PresetRow(
                     name = preset.name, detail = preset.summary(),
                     selected = selected == preset.name && grid == next, enabled = !locked,
@@ -228,8 +153,8 @@ private fun TrackPresetList(store: PresetStore, grid: Grid, locked: Boolean, sel
         NameDialog(
             title = "保存曲目预设",
             detail = String.format(
-                Locale.US, "%d BPM · 每小节 %d 拍 · 首拍 %.2f s · 预备 %d 小节",
-                grid.bpm, grid.beatsPerBar, grid.anchorUs / 1_000_000.0, grid.countInBars
+                Locale.US, "%s BPM · 每小节 %d 拍 · 预备 %d 小节",
+                grid.tempoLabel, grid.beatsPerBar, grid.countInBars
             ),
             placeholder = "歌名",
             onSave = { name ->
@@ -248,6 +173,9 @@ internal fun MySettingsSheet(ctrl: RoomController, store: PresetStore, onDismiss
     val selectedDevice = remember(store, showDevice) { store.activeDevice() }
     SettingsSheet("本机设置", onDismiss) {
         SupportingText("这里只调自己听到的声音。手机音量键控制总音量。", Modifier.padding(horizontal = 4.dp))
+        if (ctrl.hasVideo) {
+            SwitchLine("视频静音", ctrl.videoMuted, "关闭后，视频声音跟随下方的分轨音量。", onChange = ctrl::muteVideo)
+        }
         SheetColumns(
             first = {
                 MixerChannel(
@@ -315,4 +243,3 @@ private fun MixerChannel(
         ) { onGain(steps[it]) }
     }
 }
-

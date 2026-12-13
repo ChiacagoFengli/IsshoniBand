@@ -35,6 +35,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.sync.BookmarkDraft
+import com.isshoniband.v2.sync.Grid
+import com.isshoniband.v2.sync.PracticeLoop
 import com.isshoniband.v2.sync.RoomBookmarks
 import com.isshoniband.v2.sync.Session
 import java.util.Locale
@@ -47,12 +49,17 @@ internal fun BookmarkSection(
     book: RoomBookmarks,
     host: Boolean,
     file: String,
+    grid: Grid,
+    solo: Boolean,
+    range: PracticeLoop?,
+    endUs: Long,
     edit: (BookmarkDraft) -> Unit
 ) {
     val count = book.items.size
     if (!host && count == 0) return
     var expanded by remember(file, book.presetName) { mutableStateOf(true) }
     val colors = MaterialTheme.colorScheme
+    val picker = remember(file, book.revision, solo, range) { PracticePicker(range) }
     val toggle = if (count == 0) Modifier else Modifier.clickable(
         role = Role.Button, onClickLabel = if (expanded) "收起书签" else "展开书签"
     ) { expanded = !expanded }
@@ -87,14 +94,21 @@ internal fun BookmarkSection(
             }
         }
     }
+    if (solo && count >= 2) PracticeControls(picker, book) { expanded = true }
     if (!expanded) return
     book.items.forEach { mark ->
         key(mark.id) {
             val time = remember(mark.positionMs) { bookmarkTime(mark.positionMs) }
+            val badge = when (mark.id) {
+                picker.a -> "A"
+                picker.b -> "B"
+                else -> null
+            }
+            val selecting = solo && picker.picking != null
             val jump = if (!host) Modifier else Modifier
                 .clip(MaterialTheme.shapes.small)
-                .clickable(role = Role.Button, onClickLabel = "全员暂停并跳到 $time") {
-                    Session.jumpToBookmark(mark.id)
+                .clickable(role = Role.Button, onClickLabel = if (selecting) "选为 ${picker.picking}" else "全员暂停并跳到 $time") {
+                    if (selecting) picker.pick(mark.id, book, grid, endUs) else Session.jumpToBookmark(mark.id)
                 }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Row(
@@ -110,11 +124,16 @@ internal fun BookmarkSection(
                         ).then(if (host) Modifier.colorEdge(colors.primary, CircleShape) else Modifier)
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     )
-                    if (mark.name.isNotEmpty()) {
-                        Text(
+                    Column(Modifier.weight(1f)) {
+                        if (mark.name.isNotEmpty()) Text(
                             mark.name, style = MaterialTheme.typography.bodyMedium,
                             maxLines = 1, overflow = TextOverflow.Ellipsis
                         )
+                        if (mark.followsGrid) SupportingText("第 ${mark.bar} 小节 · 第 ${mark.beat?.coerceAtMost(grid.beatsPerBar)} 拍")
+                    }
+                    if (badge != null) {
+                        Text(badge, style = MaterialTheme.typography.labelMedium, color = colors.onPrimary,
+                            modifier = Modifier.background(colors.primary, CircleShape).padding(horizontal = 8.dp, vertical = 3.dp))
                     }
                 }
                 if (host) {

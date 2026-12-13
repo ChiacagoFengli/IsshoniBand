@@ -19,13 +19,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,6 +46,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.isshoniband.v2.audio.AudioDecoder
+import com.isshoniband.v2.prefs.PresetStore
+import com.isshoniband.v2.sync.Grid
 import com.isshoniband.v2.sync.Session
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -75,16 +79,19 @@ private fun queryName(context: Context, uri: Uri): String? = try {
 }
 
 /** 文件选择器可能来自网盘。完整写入后再加入曲库，同名分轨自动编号，保留旧文件。 */
-private fun importFile(context: Context, uri: Uri): File? = try {
+private data class ImportedTrack(val file: File, val audioOnlyFallback: Boolean)
+
+private fun importFile(context: Context, uri: Uri): ImportedTrack {
     val displayName = queryName(context, uri)?.substringAfterLast('/')?.substringAfterLast('\\')
-    val name = displayName?.takeUnless { it.isBlank() || it == "." || it == ".." || it.endsWith(".part") }
-        ?: "track_${System.currentTimeMillis()}.mp3"
+    val name = displayName?.takeUnless { it.isBlank() || it == "." || it == ".." || it.endsWith(".part") || it.any(Char::isISOControl) }
+        ?: "track_${System.currentTimeMillis()}.media"
     val dir = File(context.filesDir, "tracks").apply { mkdirs() }
     val temp = File.createTempFile("import-", ".part", dir)
     try {
         val input = context.contentResolver.openInputStream(uri) ?: throw IOException()
         input.use { source -> temp.outputStream().use { output -> source.copyTo(output) } }
-        if (temp.length() == 0L) throw IOException()
+        if (temp.length() == 0L) throw IOException("文件是空的")
+        val audioOnly = AudioDecoder.validate(temp)
         val base = File(dir, name)
         val suffix = if (base.extension.isBlank()) "" else ".${base.extension}"
         var target = base
@@ -92,12 +99,10 @@ private fun importFile(context: Context, uri: Uri): File? = try {
         while (target.exists()) {
             target = File(dir, "${base.nameWithoutExtension} (${index++})$suffix")
         }
-        Files.move(temp.toPath(), target.toPath()).toFile()
+        return ImportedTrack(Files.move(temp.toPath(), target.toPath()).toFile(), audioOnly)
     } finally {
         if (temp.exists()) temp.delete()
     }
-} catch (_: Exception) {
-    null
 }
 
 @Composable
@@ -112,15 +117,20 @@ fun LibraryScreen() {
 }
 
 @Composable
-internal fun TrackPicker(onPick: (File) -> Unit, onDismiss: () -> Unit) {
-    SheetFrame("选择分轨", onDismiss) { TrackBrowser(onPick) }
+internal fun TrackPicker(
+    onPick: (File, Boolean) -> Unit, onDismiss: () -> Unit, allowPreview: Boolean, reference: Boolean = false
+) {
+    SheetFrame(if (reference) "选择参考音轨" else "选择分轨", onDismiss) { TrackBrowser(onPick, allowPreview) }
 }
 
 @Composable
-private fun TrackBrowser(onPick: ((File) -> Unit)? = null) {
+private fun TrackBrowser(onPick: ((File, Boolean) -> Unit)? = null, allowPreview: Boolean = true) {
     val context = LocalContext.current.applicationContext
+    val store = remember(context) { PresetStore(context) }
     var files by remember { mutableStateOf(localTracks(context)) }
     var pendingDelete by remember { mutableStateOf<File?>(null) }
+    var ask by remember { mutableStateOf<File?>(null) }
+    var preview by remember { mutableStateOf<Pair<File, Boolean>?>(null) }
     var importing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
@@ -129,13 +139,19 @@ private fun TrackBrowser(onPick: ((File) -> Unit)? = null) {
             importing = true
             error = ""
             scope.launch {
-                val file = withContext(Dispatchers.IO) { importFile(context, uri) }
-                importing = false
-                if (file != null) {
+                try {
+                    val imported = withContext(Dispatchers.IO) { importFile(context, uri) }
                     files = localTracks(context)
-                    onPick?.invoke(file)
-                } else {
-                    error = "导入失败，请检查文件是否可读和手机剩余空间。"
+                    if (imported.audioOnlyFallback) error = "本机无法显示这个视频，仍可播放音轨。"
+                    if (allowPreview && SoftwarePrefs.askAfterImport) ask = imported.file
+                    else onPick?.invoke(imported.file, false)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = if (e is IllegalArgumentException) e.message ?: "无法解码音轨"
+                        else "导入失败，请检查文件和手机剩余空间。"
+                } finally {
+                    importing = false
                 }
             }
         }
@@ -153,16 +169,16 @@ private fun TrackBrowser(onPick: ((File) -> Unit)? = null) {
             }
             Button(
                 border = buttonEdge(),
-                onClick = { importer.launch(arrayOf("audio/*")) }, enabled = !importing,
+                onClick = { importer.launch(arrayOf("audio/*", "video/mp4", "application/mp4", "application/x-flac")) }, enabled = !importing,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
             ) {
                 Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(if (importing) "导入中…" else if (onPick == null) "导入 MP3" else "导入并选用")
+                Text(if (importing) "导入中…" else if (onPick == null) "导入音视频" else "导入并选用")
             }
         }
         if (importing) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        LazyColumn(
+        ScrollList(
             Modifier.fillMaxWidth().weight(1f),
             contentPadding = PaddingValues(top = 10.dp, bottom = 24.dp)
         ) {
@@ -176,7 +192,7 @@ private fun TrackBrowser(onPick: ((File) -> Unit)? = null) {
                 item {
                     EmptyState(
                         Symbol.Library, "曲库还是空的",
-                        if (onPick != null) "选一份手机里的分轨，就能在这个房间里用。" else "导入 MP3 后，就能在排练房里选用。"
+                        if (onPick != null) "选一份手机里的分轨，就能在这个房间里用。" else "导入 MP3、M4A、FLAC 或带声音的 MP4，排练时就能选用。"
                     )
                 }
             }
@@ -189,8 +205,10 @@ private fun TrackBrowser(onPick: ((File) -> Unit)? = null) {
                 ) {
                     Column {
                         if (index != 0) PanelDivider(64.dp)
-                        val action = if (onPick == null) Modifier else Modifier.clickable(
-                            enabled = !importing, role = Role.Button, onClick = { onPick(file) }
+                        val action = Modifier.clickable(
+                            enabled = !importing, role = Role.Button, onClick = {
+                                if (onPick == null) preview = file to false else onPick(file, false)
+                            }
                         )
                         Row(
                             Modifier.fillMaxWidth().then(action).padding(start = 14.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
@@ -201,7 +219,7 @@ private fun TrackBrowser(onPick: ((File) -> Unit)? = null) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text(file.name, style = MaterialTheme.typography.titleSmall,
                                     maxLines = 3, overflow = TextOverflow.Ellipsis)
-                                SupportingText(sizeText(file.length()))
+                                SupportingText(sizeText(file.length()) + if (onPick == null) "  ·  乐谱定位" else "")
                             }
                             if (onPick != null) {
                                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -216,9 +234,36 @@ private fun TrackBrowser(onPick: ((File) -> Unit)? = null) {
             }
         }
     }
+    ask?.let { file ->
+        val skip = { ask = null; onPick?.invoke(file, false); Unit }
+        AlertDialog(
+            onDismissRequest = skip,
+            title = { Text("识别这首歌的节拍吗？") },
+            text = { Text("可以先听音轨和节拍器，再选这一拍对应的小节和拍数。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    ask = null
+                    if (onPick == null) preview = file to true else onPick(file, true)
+                }, colors = textActionColors()) { Text("识别并试听") }
+            },
+            dismissButton = { TextButton(onClick = skip, colors = textActionColors()) { Text("跳过") } }
+        )
+    }
+    preview?.let { (file, auto) ->
+        val book = remember(file) { store.previewBook(file.name) }
+        val point = remember(file) { store.point(file) }
+        BeatPreview(file, book.savedGrid ?: Grid(), point, book.snapshot.items, auto,
+            onApply = { grid, location ->
+                store.setPoint(file, location)
+                book.applyPreview(grid)
+                android.widget.Toast.makeText(context, "已保存节拍和乐谱定位", android.widget.Toast.LENGTH_SHORT).show()
+                preview = null
+            },
+            onDismiss = { preview = null })
+    }
     pendingDelete?.let { file ->
         ConfirmDeletion("分轨", file.name, onDismiss = { pendingDelete = null }) {
-            error = if (file.delete()) "" else "删除失败，请稍后再试。"
+            error = if (store.removeFile(file)) "" else "删除失败，请稍后再试。"
             files = localTracks(context)
             pendingDelete = null
         }
