@@ -77,10 +77,17 @@ class LocalPrefs(context: Context) {
         get() = sp.getInt(KEY_THEME_MODE, 0)
         set(v) = sp.edit().putInt(KEY_THEME_MODE, v.coerceIn(0, 2)).apply()
 
-    /** 调色盘 id */
-    var paletteId: String
-        get() = sp.getString(KEY_PALETTE, "mint") ?: "mint"
-        set(v) = sp.edit().putString(KEY_PALETTE, v).apply()
+    val paletteId: String
+        get() = sp.getString(KEY_PALETTE, null).orEmpty()
+
+    val palettePositions: Set<String>
+        get() = sp.getStringSet(KEY_PALETTE_POSITIONS, emptySet()).orEmpty().toSet()
+
+    fun savePalette(id: String, positions: Set<String>) {
+        sp.edit().putString(KEY_PALETTE, id)
+            .putStringSet(KEY_PALETTE_POSITIONS, positions)
+            .apply()
+    }
 
     /** 分轨起点偏移（毫秒），正 = 文件开头比歌曲起点晚（前面有空白） */
     var trackStartOffsetMs: Int
@@ -114,6 +121,7 @@ class LocalPrefs(context: Context) {
         const val KEY_HAPTIC_OFFSET = "hapticOffsetMs"
         const val KEY_THEME_MODE = "themeMode"
         const val KEY_PALETTE = "paletteId"
+        const val KEY_PALETTE_POSITIONS = "palettePositions"
         const val KEY_TRACK_OFFSET = "trackStartOffsetMs"
         const val KEY_AUDIO_GAIN = "audioGainDb"
         const val KEY_METRO_GAIN = "metronomeGainDb"

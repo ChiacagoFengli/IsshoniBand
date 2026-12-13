@@ -56,7 +56,7 @@ class HostServer(
         }
     }
 
-    fun start(preferredPort: Int = 9090): Boolean {
+    fun start(preferredPort: Int = RoomAddress.DEFAULT_PORT): Boolean {
         stop()
         var socket: ServerSocket? = null
         var usedPort = preferredPort

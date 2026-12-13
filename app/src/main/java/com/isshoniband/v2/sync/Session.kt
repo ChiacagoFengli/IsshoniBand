@@ -13,7 +13,9 @@ import com.isshoniband.v2.net.HostServer
 import com.isshoniband.v2.net.MemberInfo
 import com.isshoniband.v2.net.Msg
 import com.isshoniband.v2.net.MsgType
+import com.isshoniband.v2.prefs.HostSongBook
 import com.isshoniband.v2.prefs.LocalPrefs
+import com.isshoniband.v2.prefs.PresetStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -67,7 +69,8 @@ data class SessionState(
     val hostPort: Int = 0,
     val lastIp: String = "",
     val lastPort: Int = 0,
-    val selfId: String = ""
+    val selfId: String = "",
+    val bookmarks: RoomBookmarks = RoomBookmarks()
 ) {
     /** 房间时间轴长度：所有人分轨结束位置里最晚的那个 */
     val roomEndUs: Long get() = members.maxOfOrNull { it.endUs } ?: 0L
@@ -92,6 +95,7 @@ object Session {
     private var appContext: Context? = null
     private var discovery: Discovery? = null
     private var host: HostServer? = null
+    private var songs: HostSongBook? = null
     @Volatile private var client: ClientLink? = null
     @Volatile private var acceptNextPlan = false
     private var fileServer: FileServer? = null
@@ -197,6 +201,8 @@ object Session {
 
     /** 主机共享当前分轨，供其他人拉取 */
     fun shareTrack(file: File?, name: String) {
+        if (!isHost()) return
+        editSongs { openFile(file?.name.orEmpty()) }
         fileServer?.sharedFile = file
         fileServer?.sharedName = name
         Log.i(TAG, "共享分轨=$name")
@@ -239,14 +245,19 @@ object Session {
             }
         })
 
-        if (!newHost.start()) {
-            _state.update { it.copy(error = "端口被占用，房间创建失败") }
-            return
-        }
-
-        // 新成员（含重连）进来：直接给他当前整份计划，他自己算该从哪接
+        // 先准备快照再监听。中途加入和断线重连都拿到整份计划与当前歌曲的书签。
+        songs = appContext?.let { PresetStore(it).openSongBook() }
+        _state.update { it.copy(bookmarks = songs?.snapshot ?: RoomBookmarks()) }
         newHost.initialMessages = {
-            listOf(Msg(type = MsgType.PLAN, from = "host", plan = _plan.value))
+            listOf(
+                Msg(type = MsgType.PLAN, from = "host", plan = _plan.value),
+                Msg(type = MsgType.BOOKMARKS, from = "host", bookmarks = _state.value.bookmarks)
+            )
+        }
+        if (!newHost.start()) {
+            songs = null
+            _state.update { it.copy(error = "端口被占用，房间创建失败", bookmarks = RoomBookmarks()) }
+            return
         }
 
         host = newHost
@@ -271,7 +282,7 @@ object Session {
                 selfId = "host"
             )
         }
-        newHost.broadcastMembers()
+        netScope?.launch { newHost.broadcastMembers() }
         appContext?.let {
             startRoomAudio(it)
             SessionService.start(it, "主持中 · $roomName")
@@ -309,11 +320,14 @@ object Session {
         while (!leaving && _state.value.role == Role.CLIENT) {
             // 读线程和写失败都可能报断开，同一条连接只处理一次
             val handled = AtomicBoolean(false)
-            val link = ClientLink(ip, port, _state.value.selfName, object : ClientLink.Listener {
-                override fun onMessage(msg: Msg) = handleHostMessage(msg)
+            lateinit var link: ClientLink
+            link = ClientLink(ip, port, _state.value.selfName, object : ClientLink.Listener {
+                override fun onMessage(msg: Msg) {
+                    if (client === link && !leaving) handleHostMessage(msg)
+                }
 
                 override fun onDisconnected(reason: String) {
-                    if (!handled.compareAndSet(false, true)) return
+                    if (client !== link || leaving || !handled.compareAndSet(false, true)) return
                     Log.w(TAG, "连接断开：$reason")
                     // 不清对时样本、不停计划：短暂断网时照旧按原计划出声，排练不中断
                     _state.update {
@@ -332,6 +346,7 @@ object Session {
             acceptNextPlan = true
             client = link
             val ok = withContext(Dispatchers.IO) { link.connect() }
+            if (client !== link || leaving || handled.get()) return
             if (ok) {
                 // 主机可能已经重开过房间（epoch 从头算），重连后的第一份计划无条件接受
                 _state.update { it.copy(connected = true, reconnecting = false, status = "已连接，对时中…", error = "") }
@@ -372,6 +387,7 @@ object Session {
         netScope = null
         host?.stop()
         host = null
+        songs = null
         client?.close()
         client = null
         discovery?.unregister()
@@ -385,6 +401,50 @@ object Session {
     // ---------- 主机：播放控制 ----------
 
     private fun isHost() = _state.value.role == Role.HOST
+
+    /** 书签只由主机写入。列表更新不重发播放计划，也不改变音频 epoch。 */
+    private fun editSongs(edit: HostSongBook.() -> Unit) {
+        if (!isHost()) return
+        val book = songs ?: return
+        val server = host ?: return
+        val before = book.snapshot
+        book.edit()
+        val next = book.snapshot
+        if (next === before) return
+        _state.update { it.copy(bookmarks = next) }
+        netScope?.launch {
+            server.broadcast(Msg(type = MsgType.BOOKMARKS, from = "host", bookmarks = next))
+        }
+    }
+
+    fun selectSong(name: String) = editSongs {
+        val plan = _plan.value
+        if (plan.isPlaying) return@editSongs
+        val preset = select(name) ?: return@editSongs
+        setGrid(plan.grid.copy(
+            anchorUs = preset.anchorUs, bpm = preset.bpm,
+            beatsPerBar = preset.beatsPerBar, countInBars = preset.countInBars
+        ))
+    }
+
+    fun saveSong(name: String) = editSongs { save(name, _plan.value.grid) }
+    fun deleteSong(name: String) = editSongs { delete(name) }
+
+    // 每次点击都用最新书签列表和主机时钟，连续点击不依赖上一帧的界面快照。
+    internal fun addBookmark() = editSongs {
+        add(snapshot.capture(_plan.value, Clock.nowUs()))
+    }
+
+    internal fun editBookmark(draft: BookmarkDraft, name: String, positionMs: Long) =
+        editSongs { edit(draft, name, positionMs) }
+
+    internal fun deleteBookmark(draft: BookmarkDraft) = editSongs { remove(draft) }
+
+    fun jumpToBookmark(id: String) {
+        if (!isHost()) return
+        val mark = songs?.snapshot?.items?.find { it.id == id } ?: return
+        publish(PlanMath.planBookmark(_plan.value, mark, epochCounter.incrementAndGet()))
+    }
 
     /** 起播提前量：给网络传输和各端解码定位留时间。迟到的设备不会被丢弃，只是晚一点接进来 */
     private const val START_LEAD_US = 600_000L
@@ -432,7 +492,7 @@ object Session {
         if (!isHost()) return
         val cur = _plan.value
         val g = grid.copy(
-            bpm = grid.bpm.coerceIn(30, 325),
+            bpm = grid.bpm.coerceIn(RoomBpmRange),
             beatsPerBar = grid.beatsPerBar.coerceIn(1, 12),
             countInBars = grid.countInBars.coerceIn(0, 8)
         )
@@ -450,8 +510,9 @@ object Session {
 
     private fun publish(p: RoomPlan) {
         setPlan(p)
+        val server = host ?: return
         netScope?.launch {
-            host?.broadcast(Msg(type = MsgType.PLAN, from = "host", plan = p))
+            server.broadcast(Msg(type = MsgType.PLAN, from = "host", plan = p))
         }
     }
 
@@ -471,7 +532,11 @@ object Session {
         lastTrackName = trackName
         lastEndUs = endUs
         when (_state.value.role) {
-            Role.HOST -> host?.updateHostTrack(trackName, endUs)
+            Role.HOST -> {
+                // 换分轨和调对齐从界面发起。名单也要从网络队列发，避免主线程写 socket 断开成员。
+                val server = host ?: return
+                netScope?.launch { server.updateHostTrack(trackName, endUs) }
+            }
             Role.CLIENT -> sendTrackInfo()
             Role.NONE -> Unit
         }
@@ -495,7 +560,8 @@ object Session {
                         connected = true,
                         status = "已加入房间，对时中…",
                         roomName = msg.name.ifBlank { st.roomName },
-                        selfId = msg.reason
+                        selfId = msg.reason,
+                        bookmarks = RoomBookmarks()
                     )
                 }
                 sendTrackInfo()
@@ -507,6 +573,11 @@ object Session {
             }
 
             MsgType.MEMBERS -> _state.update { it.copy(members = msg.members) }
+
+            MsgType.BOOKMARKS -> {
+                val next = msg.bookmarks ?: return
+                _state.update { st -> st.copy(bookmarks = st.bookmarks.receive(next)) }
+            }
 
             MsgType.CLOCK_PONG -> {
                 val t4 = Clock.nowUs()

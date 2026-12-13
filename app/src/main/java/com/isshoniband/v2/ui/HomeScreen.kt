@@ -1,41 +1,31 @@
 package com.isshoniband.v2.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -43,7 +33,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,11 +41,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.isshoniband.v2.BuildConfig
@@ -65,406 +54,265 @@ import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.sync.Session
 import com.isshoniband.v2.sync.SessionState
 
-@OptIn(ExperimentalLayoutApi::class)
+private enum class HomePanel { CREATE, NAME, DEVICE, TEST, APPEARANCE }
+
 @Composable
 fun HomeScreen(state: SessionState) {
-    val context = LocalContext.current
-    val configuration = LocalConfiguration.current
-    val landscape = configuration.screenWidthDp > configuration.screenHeightDp
-    val titleSpacing = if (landscape) 16.dp else 56.dp
-    val themeMode by Appearance.mode.collectAsState()
-    val paletteId by Appearance.palette.collectAsState()
-    val darkNow = when (themeMode) {
-        Appearance.LIGHT -> false
-        Appearance.DARK -> true
-        else -> isSystemInDarkTheme()
-    }
-    var showCreate by remember { mutableStateOf(false) }
-    var roomName by remember { mutableStateOf("") }
-    var showNameDialog by remember { mutableStateOf(false) }
-    var nameInput by remember { mutableStateOf(state.selfName) }
-
-    // 设备属性：首页是主要设置入口，改了立即持久化
-    val appCtx = LocalContext.current.applicationContext
-    val prefs = remember { LocalPrefs(appCtx) }
-    val presetStore = remember { PresetStore(appCtx) }
-    var showDeviceSettings by remember { mutableStateOf(false) }
-    var showCalibrate by remember { mutableStateOf(false) }
+    val context = LocalContext.current.applicationContext
+    val prefs = remember { LocalPrefs(context) }
+    val store = remember { PresetStore(context) }
+    var panel by remember { mutableStateOf<HomePanel?>(null) }
     var audioOffset by remember { mutableIntStateOf(prefs.audioOffsetMs) }
     var hapticOffset by remember { mutableIntStateOf(prefs.hapticOffsetMs) }
     var hapticEnabled by remember { mutableStateOf(prefs.hapticEnabled) }
     var hapticStrength by remember { mutableIntStateOf(prefs.hapticStrength) }
     var metroVolume by remember { mutableIntStateOf(prefs.metronomeVolume) }
+    val selectedDevice = remember(store, panel) { store.activeDevice() }
+    val trackCount = remember { localTracks(context).size }
+    val mode by Appearance.mode.collectAsState()
+    val palette = LocalPalette.current
 
-    LaunchedEffect(audioOffset) { prefs.audioOffsetMs = audioOffset }
-    LaunchedEffect(hapticOffset) { prefs.hapticOffsetMs = hapticOffset }
-    LaunchedEffect(hapticEnabled) { prefs.hapticEnabled = hapticEnabled }
-    LaunchedEffect(hapticStrength) { prefs.hapticStrength = hapticStrength }
-    LaunchedEffect(metroVolume) { prefs.metronomeVolume = metroVolume }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp)
-            .padding(bottom = 16.dp)
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize().safeDrawingPadding(),
+        contentAlignment = Alignment.TopCenter
     ) {
-        Spacer(Modifier.height(titleSpacing))
-
-        Text(
-            "一休尼帮多",
-            style = MaterialTheme.typography.displaySmall,
-            fontWeight = FontWeight.SemiBold
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "I S S H O N I   B A N D",
-            style = MaterialTheme.typography.labelSmall,
-            letterSpacing = 3.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        Spacer(Modifier.height(titleSpacing))
-
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            maxItemsInEachRow = if (landscape && configuration.screenWidthDp >= 600) 2 else 1,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            BigAction(
-                title = "创建排练房",
-                subtitle = "主持排练",
-                icon = Icons.Filled.Add,
-                modifier = Modifier.weight(1f),
-                onClick = { showCreate = true }
-            )
-            BigAction(
-                title = "加入排练房",
-                subtitle = "查找局域网房间",
-                icon = Icons.Filled.Search,
-                modifier = Modifier.weight(1f),
-                onClick = { Session.goJoin() }
-            )
-            BigAction(
-                title = "本地曲库",
-                subtitle = "导入与管理分轨",
-                icon = Icons.Filled.List,
-                modifier = Modifier.weight(1f),
-                onClick = { Session.goLibrary() }
-            )
-            BigAction(
-                title = "预设管理",
-                subtitle = "曲目、音轨对齐和设备",
-                icon = Icons.Filled.Settings,
-                modifier = Modifier.weight(1f),
-                onClick = { Session.goPresets() }
-            )
+        val wide = maxWidth >= 620.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.4f)
+        val short = maxHeight < 500.dp
+        val start: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(if (short) 10.dp else 14.dp)) {
+                HomeHeader(state.selfName, onName = { panel = HomePanel.NAME })
+                CreateRoomCover(compact = short, onClick = { panel = HomePanel.CREATE })
+                JoinRoomButton()
+                if (state.error.isNotBlank()) Notice(state.error, error = true)
+            }
         }
-
-        Spacer(Modifier.height(20.dp))
-
-        Surface(
-            onClick = {
-                nameInput = state.selfName
-                showNameDialog = true
-            },
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "我的名字",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+        val tools: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Panel {
+                    SettingRow("本地曲库", Symbol.Library, value = "$trackCount 条分轨", onClick = Session::goLibrary)
+                    PanelDivider()
+                    SettingRow("预设管理", Symbol.Sliders, onClick = Session::goPresets)
+                }
+                Panel {
+                    SettingRow(
+                        "设备设置", Symbol.Headphones,
+                        detail = deviceSummary(
+                            selectedDevice, audioOffset, hapticOffset, hapticEnabled, hapticStrength, metroVolume
+                        ),
+                        onClick = { panel = HomePanel.DEVICE }
                     )
-                    Text(
-                        state.selfName,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    PanelDivider()
+                    SettingRow("延迟测试", Symbol.Pulse, onClick = { panel = HomePanel.TEST })
+                    PanelDivider()
+                    SettingRow(
+                        "外观", value = when (mode) {
+                            Appearance.LIGHT -> "浅色"
+                            Appearance.DARK -> "深色"
+                            else -> "跟随系统"
+                        },
+                        leading = { ColorSample(palette, Modifier.size(22.dp)) },
+                        onClick = { panel = HomePanel.APPEARANCE }
                     )
                 }
                 Text(
-                    "修改",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
+                    "v${BuildConfig.VERSION_NAME}",
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelSmall
                 )
             }
         }
-
-        Spacer(Modifier.height(12.dp))
-
-        Surface(
-            onClick = { showDeviceSettings = true },
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "设备设置",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        deviceSummary(presetStore, audioOffset, hapticEnabled),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Text(
-                    "修改",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
+        val page = Modifier
+            .widthIn(max = if (wide) 960.dp else 520.dp)
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = if (maxWidth < 360.dp) 16.dp else 20.dp, vertical = if (short) 12.dp else 20.dp)
+        if (wide) {
+            Row(page, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                Box(Modifier.weight(1f)) { start() }
+                Box(Modifier.weight(1f)) { tools() }
             }
-        }
-
-        if (showDeviceSettings) {
-            DeviceSettingsDialog(
-                store = presetStore,
-                audioOffset = audioOffset,
-                hapticOffset = hapticOffset,
-                hapticEnabled = hapticEnabled,
-                hapticStrength = hapticStrength,
-                metroVolume = metroVolume,
-                onAudioOffsetChange = { audioOffset = it },
-                onHapticOffsetChange = { hapticOffset = it },
-                onHapticEnabledChange = { hapticEnabled = it },
-                onHapticStrengthChange = { hapticStrength = it },
-                onMetroVolumeChange = { metroVolume = it },
-                onStartLatencyTest = {
-                    showDeviceSettings = false
-                    showCalibrate = true
-                },
-                onDismiss = { showDeviceSettings = false }
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        Surface(
-            onClick = { showCalibrate = true },
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "延迟测试",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        "测一下这台设备大概延迟多少",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Text(
-                    "修改",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
+        } else {
+            Column(page, verticalArrangement = Arrangement.spacedBy(22.dp)) {
+                start()
+                tools()
             }
-        }
-
-        if (showCalibrate) {
-            LatencyTestDialog(onDismiss = { showCalibrate = false })
-        }
-
-        if (state.error.isNotBlank()) {
-            Spacer(Modifier.height(20.dp))
-            Text(
-                state.error,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
-                Text(
-                    "外观",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(
-                        Appearance.FOLLOW_SYSTEM to "跟随系统",
-                        Appearance.LIGHT to "浅色",
-                        Appearance.DARK to "深色"
-                    ).forEach { (value, label) ->
-                        FilterChip(
-                            selected = themeMode == value,
-                            onClick = { Appearance.set(context, value) },
-                            label = { Text(label) }
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
-                    val columns = if (maxWidth >= 384.dp) 8 else 4
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                        Palettes.chunked(columns).forEach { row ->
-                            Row(horizontalArrangement = Arrangement.Center, modifier = Modifier.fillMaxWidth()) {
-                                row.forEach { palette ->
-                                    val primary = if (darkNow) palette.primaryDark else palette.primaryLight
-                                    val secondary = if (darkNow) palette.accentDark else palette.accentLight
-                                    val selected = palette.id == paletteId
-                                    Box(
-                                        modifier = Modifier.weight(1f).height(48.dp)
-                                            .selectable(selected, role = Role.RadioButton) {
-                                                Appearance.setPalette(context, palette.id)
-                                            }.semantics { contentDescription = palette.label },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        val ring = if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
-                                            else Modifier
-                                        Canvas(Modifier.size(38.dp).then(ring).padding(4.dp).clip(CircleShape)) {
-                                            drawRect(secondary)
-                                            drawPath(Path().apply {
-                                                moveTo(0f, 0f)
-                                                lineTo(size.width, 0f)
-                                                lineTo(0f, size.height)
-                                                close()
-                                            }, primary)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(24.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Spacer(Modifier.weight(1f))
-            Text(
-                "v${BuildConfig.VERSION_NAME}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 
-    if (showCreate) {
-        AlertDialog(
-            onDismissRequest = { showCreate = false },
-            title = { Text("给房间起个名字") },
-            text = {
-                OutlinedTextField(
-                    value = roomName,
-                    onValueChange = { roomName = it },
-                    singleLine = true,
-                    placeholder = { Text("例如：周五排练") }
-                )
+    val close = { panel = null }
+    when (panel) {
+        HomePanel.CREATE -> HomeNameDialog(
+            title = "创建排练房", label = "房间名", placeholder = "例如，周五排练",
+            initial = "", confirm = "创建", onDismiss = close
+        ) { name ->
+            close()
+            Session.createRoom(name.ifBlank { "排练房" })
+        }
+        HomePanel.NAME -> HomeNameDialog(
+            title = "我的名字", label = "房间里显示的名字", placeholder = "例如，吉他手",
+            initial = state.selfName, confirm = "保存", onDismiss = close
+        ) { name ->
+            Session.setName(name)
+            close()
+        }
+        HomePanel.DEVICE -> DeviceSettingsDialog(
+            store = store,
+            audioOffset = audioOffset,
+            hapticOffset = hapticOffset,
+            hapticEnabled = hapticEnabled,
+            hapticStrength = hapticStrength,
+            metroVolume = metroVolume,
+            onAudioOffsetChange = {
+                audioOffset = it
+                prefs.audioOffsetMs = it
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    showCreate = false
-                    Session.createRoom(roomName.ifBlank { "排练房" })
-                }) { Text("创建") }
+            onHapticOffsetChange = {
+                hapticOffset = it
+                prefs.hapticOffsetMs = it
             },
-            dismissButton = {
-                TextButton(onClick = { showCreate = false }) { Text("取消") }
-            }
+            onHapticEnabledChange = {
+                hapticEnabled = it
+                prefs.hapticEnabled = it
+            },
+            onHapticStrengthChange = {
+                hapticStrength = it
+                prefs.hapticStrength = it
+            },
+            onMetroVolumeChange = {
+                metroVolume = it
+                prefs.metronomeVolume = it
+            },
+            onStartLatencyTest = { panel = HomePanel.TEST },
+            onDismiss = close
         )
-    }
-
-    if (showNameDialog) {
-        AlertDialog(
-            onDismissRequest = { showNameDialog = false },
-            title = { Text("你的名字") },
-            text = {
-                OutlinedTextField(
-                    value = nameInput,
-                    onValueChange = { nameInput = it },
-                    singleLine = true,
-                    placeholder = { Text("起个响亮的名字") }
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    Session.setName(nameInput)
-                    showNameDialog = false
-                }) { Text("确定") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showNameDialog = false }) { Text("取消") }
-            }
-        )
+        HomePanel.TEST -> LatencyTestDialog(onDismiss = close)
+        HomePanel.APPEARANCE -> AppearanceSheet(mode, onDismiss = close)
+        null -> Unit
     }
 }
 
 @Composable
-private fun BigAction(
-    title: String,
-    subtitle: String,
-    icon: ImageVector,
-    modifier: Modifier,
-    onClick: () -> Unit
-) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        modifier = modifier
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 22.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            Icon(
-                icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(24.dp)
+private fun HomeHeader(name: String, onName: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        BandMark(Modifier.size(40.dp))
+        Spacer(Modifier.width(9.dp))
+        Column(Modifier.weight(1f)) {
+            Text("一休尼帮多", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "IsshoniBand", color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.labelMedium, letterSpacing = 0.3.sp
             )
-            Column(modifier = Modifier.weight(1f)) {
+        }
+        Surface(
+            onClick = onName, color = colors.surface, shape = CircleShape,
+            modifier = Modifier.widthIn(max = 118.dp).semantics { contentDescription = "修改我的名字" }
+        ) {
+            Row(
+                Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Text(
-                    title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Medium
+                    name, modifier = Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Icon(Icons.Filled.Edit, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
             }
         }
     }
+}
+
+@Composable
+private fun CreateRoomCover(compact: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        shape = MaterialTheme.shapes.extraLarge,
+        color = colors.primary,
+        contentColor = colors.onPrimary,
+        modifier = Modifier.fillMaxWidth().colorEdge(colors.primary, MaterialTheme.shapes.extraLarge)
+    ) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val discSize = minOf(maxWidth * 0.64f, 276.dp)
+            val scale = LocalDensity.current.fontScale.coerceIn(1f, 1.6f)
+            val visibleDisc = minOf(maxWidth * 0.44f, (maxWidth - 176.dp * scale).coerceAtLeast(0.dp))
+            if (visibleDisc >= 56.dp) {
+                Box(Modifier.matchParentSize()) {
+                    Vinyl(
+                        Modifier.align(Alignment.CenterEnd)
+                            .offset(x = discSize - visibleDisc, y = 8.dp)
+                            .requiredSize(discSize)
+                    )
+                }
+            }
+            Column(
+                Modifier.fillMaxWidth()
+                    .padding(end = if (visibleDisc >= 56.dp) visibleDisc else 0.dp)
+                    .padding(start = 20.dp, top = 18.dp, bottom = 18.dp)
+            ) {
+                Text("创建排练房", style = MaterialTheme.typography.headlineSmall)
+                Spacer(Modifier.height(4.dp))
+                Text("我来控制播放和节拍", style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(if (compact) 14.dp else 28.dp))
+                Box(
+                    Modifier.size(40.dp).background(colors.onPrimary, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Filled.Add, null, tint = colors.primary, modifier = Modifier.size(24.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun JoinRoomButton() {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = Session::goJoin,
+        shape = MaterialTheme.shapes.large,
+        color = colors.secondary, contentColor = colors.onSecondary,
+        modifier = Modifier.fillMaxWidth().colorEdge(colors.secondary, MaterialTheme.shapes.large)
+    ) {
+        Row(
+            Modifier.padding(horizontal = 18.dp, vertical = 15.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BandIcon(Symbol.Radio, Modifier.size(28.dp), colors.onSecondary)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text("加入排练房", style = MaterialTheme.typography.titleMedium)
+                Text("查找同一 Wi-Fi 下的房间", style = MaterialTheme.typography.bodySmall)
+            }
+            Icon(Icons.AutoMirrored.Filled.ArrowForward, null)
+        }
+    }
+}
+
+@Composable
+private fun HomeNameDialog(
+    title: String, label: String, placeholder: String, initial: String,
+    confirm: String, onDismiss: () -> Unit, onSubmit: (String) -> Unit
+) {
+    var text by remember { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            OutlinedTextField(
+                colors = fieldColors(),
+                value = text, onValueChange = { text = it },
+                modifier = Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text(label) }, placeholder = { Text(placeholder) }
+            )
+        },
+        confirmButton = {
+            Button(border = buttonEdge(), onClick = { onSubmit(text.trim()) }, enabled = initial.isBlank() || text.isNotBlank()) {
+                Text(confirm)
+            }
+        },
+        dismissButton = { TextButton(colors = textActionColors(), onClick = onDismiss) { Text("取消") } }
+    )
 }

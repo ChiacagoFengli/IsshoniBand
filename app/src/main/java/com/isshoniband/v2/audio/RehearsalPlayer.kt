@@ -13,6 +13,10 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
+/** 暂停时定位和播放时取样共用相同的房间时间到本机分轨帧的换算。 */
+internal fun trackFrameAt(timelineUs: Double, offsetMs: Int, sampleRate: Int): Double =
+    (timelineUs + offsetMs * 1000.0) * sampleRate / 1_000_000.0
+
 /**
  * 排练播放器：本机唯一的音频输出。分轨音乐 + 节拍器 click 混在同一条 AudioTrack 里。
  *
@@ -312,7 +316,7 @@ class RehearsalPlayer {
     }
 
     private fun fileFrameFor(timelineUs: Double, src: TrackSource): Long =
-        ((timelineUs + trackOffsetMs * 1000.0) * src.sampleRate / 1_000_000.0).roundToLong()
+        trackFrameAt(timelineUs, trackOffsetMs, src.sampleRate).roundToLong()
             .coerceAtLeast(0L)
 
     private fun park(src: TrackSource, frame: Long) {
@@ -336,7 +340,6 @@ class RehearsalPlayer {
         wasSilent: Boolean
     ): Boolean {
         val sr = src.sampleRate
-        val trackOffUs = trackOffsetMs * 1000.0
         val bigTol = sr * 30 / 1000                 // 30ms
         val deadband = sr / 1000                    // 1ms
         val seekLead = sr * 250L / 1000             // 定位时提前 250ms，等时间轴追上
@@ -350,7 +353,7 @@ class RehearsalPlayer {
         }
 
         // 输出第 start 帧时，文件里应当在放的帧
-        var desired = (t0 + start * dtUs + trackOffUs) * sr / 1_000_000.0
+        var desired = trackFrameAt(t0 + start * dtUs, trackOffsetMs, sr)
         if (desired < 0) {
             // 本机文件开头比时间轴晚（对齐偏移为负）：先静音，等到文件开头
             val lead = ceil(-desired).toInt()

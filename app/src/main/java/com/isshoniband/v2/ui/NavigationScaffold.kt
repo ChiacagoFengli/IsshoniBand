@@ -1,29 +1,38 @@
 package com.isshoniband.v2.ui
 
 import android.content.res.Configuration
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,24 +42,34 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
-/** 只让页面首行的标题或按钮避开悬浮触点，滚动区仍按整宽测量。 */
+/** 只在同一行避开悬浮按键，显隐时正文不会移动。 */
 @Composable
-internal fun Modifier.besideNavigationCapsule(): Modifier {
+internal fun Modifier.besideNavigationCapsule(roomDeck: Boolean = false): Modifier {
     if (LocalConfiguration.current.orientation != Configuration.ORIENTATION_LANDSCAPE) return this
-    val start = with(LocalDensity.current) { 36.dp + 28.sp.toDp() }
-    return padding(start = start).heightIn(min = 48.dp)
+    val diameter = if (roomDeck) roomCapsuleDiameter() else capsuleDiameter()
+    val clearance = diameter + with(LocalDensity.current) { 16.dp + 28.sp.toDp() }
+    val height = if (roomDeck) maxOf(52.dp, roomCapsuleInset(diameter) + diameter + 6.dp) else 52.dp
+    return padding(start = clearance).heightIn(min = height)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun NavigationScaffold(
     title: @Composable () -> Unit,
@@ -59,6 +78,7 @@ internal fun NavigationScaffold(
     backDescription: String = backLabel,
     action: @Composable () -> Unit = {},
     bottomBar: @Composable () -> Unit = {},
+    anchorToRoomDeck: Boolean = false,
     content: @Composable () -> Unit
 ) {
     androidx.activity.compose.BackHandler(onBack = onBack)
@@ -90,43 +110,128 @@ internal fun NavigationScaffold(
         }
     } else Modifier
 
+    val colors = MaterialTheme.colorScheme
     Scaffold(
         modifier = Modifier.fillMaxSize().then(observeTouch),
-        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets.safeDrawing,
+        containerColor = colors.background,
         topBar = {
             if (!landscape) {
-                TopAppBar(
-                    title = title,
-                    navigationIcon = {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.Filled.ArrowBack, contentDescription = backDescription)
+                Row(
+                    Modifier.fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                        .heightIn(min = 66.dp)
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(onClick = onBack, shape = CircleShape, color = colors.surface) {
+                        Box(Modifier.size(42.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = backDescription, modifier = Modifier.size(21.dp))
                         }
-                    },
-                    actions = { action() },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
-                )
+                    }
+                    Column(Modifier.weight(1f)) {
+                        ProvideTextStyle(MaterialTheme.typography.titleLarge, title)
+                    }
+                    action()
+                }
             }
         },
         bottomBar = bottomBar
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             content()
-            if (landscape && visible) {
-                FilledTonalButton(
+            if (landscape && visible && anchorToRoomDeck) {
+                RoomLeaveCapsule(Modifier.matchParentSize(), backLabel, backDescription, onBack)
+            } else if (landscape && visible) {
+                Surface(
                     onClick = onBack,
-                    modifier = Modifier.align(Alignment.TopStart).padding(start = 4.dp),
                     shape = CircleShape,
-                    contentPadding = PaddingValues(horizontal = 8.dp)
+                    shadowElevation = 3.dp,
+                    color = colors.surface,
+                    modifier = Modifier.align(Alignment.TopStart).padding(start = 16.dp, top = 8.dp)
+                        .semantics { contentDescription = backDescription }
                 ) {
+                    val diameter = capsuleDiameter()
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        Modifier.padding(end = 12.dp).clearAndSetSemantics {},
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
+                        // 正方形紧贴胶囊起始端。内圆、箭头与外弧共用同一个中心。
+                        Canvas(Modifier.size(diameter)) {
+                            drawCircle(colors.primaryContainer, size.minDimension / 2f - 4.dp.toPx())
+                            val half = 6.dp.toPx()
+                            val tip = center - Offset(half, 0f)
+                            fun line(end: Offset) {
+                                drawLine(colors.onPrimaryContainer, tip, end, 1.8.dp.toPx(), StrokeCap.Round)
+                            }
+                            line(center + Offset(half, 0f))
+                            line(center + Offset(-0.08f * half, -0.92f * half))
+                            line(center + Offset(-0.08f * half, 0.92f * half))
+                        }
                         Text(backLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun RoomLeaveCapsule(modifier: Modifier, label: String, description: String, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val diameter = roomCapsuleDiameter()
+    val inset = roomCapsuleInset(diameter)
+    val fontScale = LocalDensity.current.fontScale
+    BoxWithConstraints(modifier) {
+        val deckStart = roomLandscapeDeckStart(maxWidth, maxHeight, fontScale)
+        // 非点击 Surface 采用实际直径，避免最小触摸尺寸改变圆弧的位置。
+        Surface(
+            modifier = Modifier.align(Alignment.TopStart)
+                .padding(start = deckStart + inset, top = RoomLandscapeTopPadding + inset)
+                .height(diameter),
+            shape = CircleShape,
+            color = colors.surface,
+            shadowElevation = 3.dp,
+            border = BorderStroke(1.dp, colors.outlineVariant)
+        ) {
+            Row(
+                Modifier.clip(CircleShape).clickable(role = Role.Button, onClick = onClick)
+                    .semantics { contentDescription = description }
+                    .padding(end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Box(Modifier.size(diameter).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier.size(diameter - 8.dp).background(colors.surfaceVariant, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null,
+                            modifier = Modifier.size(17.dp), tint = colors.onSurface
+                        )
+                    }
+                }
+                Text(
+                    label, Modifier.clearAndSetSemantics {}, color = colors.onSurface,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+// 胶囊外弧与节拍器圆角的圆心相同。字体变大时只扩充内侧圆弧。
+internal val RoomDeckCornerRadius = 28.dp
+internal fun roomCapsuleInset(diameter: Dp) = RoomDeckCornerRadius - diameter / 2
+
+@Composable
+private fun roomCapsuleDiameter() = capsuleDiameter().coerceAtMost(RoomDeckCornerRadius * 2)
+
+@Composable
+private fun capsuleDiameter() = with(LocalDensity.current) {
+    maxOf(36.dp, MaterialTheme.typography.labelMedium.lineHeight.toDp() + 10.dp)
 }

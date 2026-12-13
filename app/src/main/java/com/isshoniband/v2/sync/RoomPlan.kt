@@ -4,6 +4,8 @@ import kotlinx.serialization.Serializable
 import kotlin.math.ceil
 import kotlin.math.floor
 
+internal val RoomBpmRange = 30..325
+
 /**
  * 节拍网格（房间共用）：BPM、拍号、首拍位置、节拍器开关、预备拍小节数。
  *
@@ -33,6 +35,11 @@ data class Grid(
 
     /** 第 k 拍在小节里的位置（0 = 小节第一拍，重音） */
     fun posInBar(k: Long): Int = Math.floorMod(k, beatsPerBar.coerceAtLeast(1).toLong()).toInt()
+}
+
+internal fun Grid.stepTempo(delta: Int): Grid {
+    val nextBpm = (bpm.toLong() + delta).coerceIn(RoomBpmRange.first.toLong(), RoomBpmRange.last.toLong())
+    return copy(bpm = nextBpm.toInt())
 }
 
 @Serializable
@@ -85,9 +92,9 @@ object PlanMath {
      *
      * 规则（用户设想：按下播放后，所有设备自己算好什么时候出声，从任意位置都自然开始）：
      * - 节拍器关：时间轴从 resumeUs 直接开始，没有任何等待。
-     * - 节拍器开、还没到首拍（resumeUs ≤ 首拍）：节拍器从「首拍 − 预备拍」开始响；
+     * - 节拍器开、从头播放或尚未到达首拍：节拍器从「首拍 − 预备拍」开始响；
      *   如果这个点早于 resumeUs（负首拍或预备拍比前奏长），时间轴从这个点开始，音乐等到 resumeUs 才进。
-     * - 节拍器开、已经过了首拍：预备拍从 resumeUs 往前倒推 N 小节开始，
+     * - 节拍器开、从歌曲中间且已经过了首拍的位置继续：预备拍从 resumeUs 往前倒推 N 小节开始，
      *   拍子仍落在歌曲本来的网格上，重音按真实小节位置；没有预备拍就直接从 resumeUs 接着响。
      */
     fun planPlay(
@@ -97,7 +104,9 @@ object PlanMath {
         epoch: Long
     ): RoomPlan {
         val countIn = grid.countInUs
-        val clicksFrom = if (resumeUs <= grid.anchorUs) grid.anchorUs - countIn else resumeUs - countIn
+        // 零点起播时，负首拍也要保留。只有从歌曲中间继续才按当前位置倒推。
+        val includeFirstBeat = resumeUs <= grid.anchorUs || (grid.active && resumeUs == 0L)
+        val clicksFrom = (if (includeFirstBeat) grid.anchorUs else resumeUs) - countIn
         val start = if (grid.active) minOf(resumeUs, clicksFrom) else resumeUs
         return RoomPlan(
             epoch = epoch,
@@ -131,6 +140,10 @@ object PlanMath {
             musicFromUs = 0L,
             clicksFromUs = 0L
         )
+
+    /** 回到段落只生成一次更新。即使从停止状态回到零点，也等待主机手动继续。 */
+    fun planBookmark(plan: RoomPlan, mark: SongBookmark, epoch: Long): RoomPlan =
+        planSeek(plan, mark.positionMs * 1000L, epoch).copy(state = PlanState.PAUSED, startAtHostUs = 0L)
 
     /** 停着时拖进度 */
     fun planSeek(plan: RoomPlan, positionUs: Long, epoch: Long): RoomPlan =

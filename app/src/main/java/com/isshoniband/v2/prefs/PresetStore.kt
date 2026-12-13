@@ -1,6 +1,7 @@
 package com.isshoniband.v2.prefs
 
 import android.content.Context
+import com.isshoniband.v2.sync.SongBookmark
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -27,7 +28,8 @@ data class TrackPreset(
     val bpm: Int = 120,
     val beatsPerBar: Int = 4,
     val audioVolume: Int = 100,
-    val countInBars: Int = 0
+    val countInBars: Int = 0,
+    val bookmarks: List<SongBookmark> = emptyList()
 )
 
 /** 音轨对齐：记录「本机分轨文件相对歌曲起点的偏移」，只有自己用得上 */
@@ -40,7 +42,7 @@ data class AlignmentPreset(
 /**
  * 两套预设分开存：
  * - 设备预设：只影响本机，谁都能存
- * - 曲目预设：所有人都能存一份备份，但只有主机能应用并广播
+ * - 曲目预设和排练书签：保存在主机，成员只接收房间内的快照
  */
 class PresetStore(context: Context) {
 
@@ -86,27 +88,31 @@ class PresetStore(context: Context) {
 
     fun tracks(): List<TrackPreset> = readTracks()
 
-    fun saveTrack(preset: TrackPreset) {
-        val list = readTracks().filterNot { it.name == preset.name } + preset
+    internal fun openSongBook() = HostSongBook(readLibrary(), ::saveLibrary)
+
+    private fun readLibrary(): SongLibrary {
+        val raw = sp.getString(KEY_SONG_FILES, null)
+        val files = if (raw.isNullOrEmpty()) SongFiles() else {
+            runCatching { json.decodeFromString(SongFiles.serializer(), raw) }.getOrDefault(SongFiles())
+        }
+        return SongLibrary(readTracks(), files)
+    }
+
+    private fun saveLibrary(library: SongLibrary, selected: String) {
+        // 草稿转成预设时，同一次写入保存书签、文件映射和选中的曲目。
         sp.edit()
-            .putString(KEY_TRACKS, json.encodeToString(trackSerializer, list))
+            .putString(KEY_TRACKS, json.encodeToString(trackSerializer, library.tracks))
+            .putString(KEY_SONG_FILES, json.encodeToString(SongFiles.serializer(), library.files))
+            .putString(KEY_TRACK_SELECTED, selected)
             .apply()
-        selectTrack(preset.name)
     }
 
     fun deleteTrack(name: String) {
-        val list = readTracks().filterNot { it.name == name }
-        sp.edit()
-            .putString(KEY_TRACKS, json.encodeToString(trackSerializer, list))
-            .apply()
-        if (selectedTrack() == name) selectTrack("")
+        val next = readLibrary().without(name)
+        saveLibrary(next, selectedTrack().takeUnless { it == name }.orEmpty())
     }
 
     fun selectedTrack(): String = sp.getString(KEY_TRACK_SELECTED, "") ?: ""
-
-    fun selectTrack(name: String) {
-        sp.edit().putString(KEY_TRACK_SELECTED, name).apply()
-    }
 
     // ---------- 音轨对齐 ----------
 
@@ -165,6 +171,7 @@ class PresetStore(context: Context) {
         const val KEY_DEVICES = "devicePresets"
         const val KEY_DEVICE_SELECTED = "deviceSelected"
         const val KEY_TRACKS = "trackPresets"
+        const val KEY_SONG_FILES = "songFiles"
         const val KEY_TRACK_SELECTED = "trackSelected"
         const val KEY_ALIGNMENTS = "timingPresets"
         const val KEY_ALIGNMENT_SELECTED = "timingSelected"

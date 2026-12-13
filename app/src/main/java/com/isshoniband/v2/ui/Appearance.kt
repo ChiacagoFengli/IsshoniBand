@@ -16,13 +16,17 @@ object Appearance {
     private val _mode = MutableStateFlow(FOLLOW_SYSTEM)
     val mode: StateFlow<Int> = _mode.asStateFlow()
 
-    private val _palette = MutableStateFlow(Palettes.first().id)
-    val palette: StateFlow<String> = _palette.asStateFlow()
+    private val _palette = MutableStateFlow(PaletteSelection.restore())
+    internal val palette: StateFlow<PaletteSelection> = _palette.asStateFlow()
 
     fun init(context: Context) {
         val prefs = LocalPrefs(context.applicationContext)
         _mode.value = prefs.themeMode
-        _palette.value = paletteById(prefs.paletteId).id
+        val saved = prefs.palettePositions
+        val restored = PaletteSelection.restore(prefs.paletteId, saved)
+        val current = restored.savedPositions()
+        if (current != saved) prefs.savePalette(restored.id, current)
+        _palette.value = restored
     }
 
     fun set(context: Context, value: Int) {
@@ -31,9 +35,16 @@ object Appearance {
         _mode.value = v
     }
 
-    fun setPalette(context: Context, id: String) {
-        val resolved = paletteById(id).id
-        LocalPrefs(context.applicationContext).paletteId = resolved
-        _palette.value = resolved
+    fun tapPalette(context: Context, id: String) {
+        savePalette(context, _palette.value.tap(id))
+    }
+
+    internal fun choosePalette(context: Context, id: String, position: Int) {
+        savePalette(context, _palette.value.choose(id, position))
+    }
+
+    private fun savePalette(context: Context, next: PaletteSelection) {
+        LocalPrefs(context.applicationContext).savePalette(next.id, next.savedPositions())
+        _palette.value = next
     }
 }

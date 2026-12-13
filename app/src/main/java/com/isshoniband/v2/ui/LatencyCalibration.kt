@@ -3,24 +3,16 @@ package com.isshoniband.v2.ui
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -36,8 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.audio.RehearsalPlayer
 import com.isshoniband.v2.sync.Clock
@@ -66,7 +57,7 @@ private class LocalTimeBase : RehearsalPlayer.TimeBase {
 /**
  * 延迟测试。
  *
- * 第一轮（粗调）：打 8 拍，第 5 拍点第一下、第 8 拍点最后一下，共四下；取中位数。
+ * 第一轮（粗调）：打 8 拍，第 5 拍点第一下、第 8 拍点最后一下，共四下；取有效点击的平均值。
  * 第二轮（精调）：一直打拍，屏幕按当前偏移延后闪光，调到「看到和听到同时」为止。
  *
  * 2.2.0 起播放器已经自动扣除系统报告的输出延迟，这里测出来的是「系统没算进去的那部分」
@@ -210,183 +201,116 @@ fun LatencyTestDialog(onDismiss: () -> Unit) {
         if (diff < 0) earlyCount += 1 else taps = taps + diff
     }
 
-    if (jumpStart) {
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text("还没到第 5 拍") },
-            text = {
-                Text(
-                    "等第 5 拍响起来再点。",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    jumpStart = false
-                    resetTest()
-                    phase = 0
-                }) { Text("重新开始") }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismiss) { Text("退出") }
+    SettingsSheet(if (phase == 3) "延迟精调" else "延迟测试", onDismiss) {
+        when {
+            jumpStart -> {
+                Notice("还没到第 5 拍。先听四拍，再开始点。")
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    border = buttonEdge(),
+                    onClick = {
+                        resetTest()
+                        phase = 0
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("重新开始") }
             }
-        )
-        return
-    }
-
-    when (phase) {
-        0 -> AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text("延迟测试") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(
-                        "听前四拍，从第 5 拍起跟着点四下。",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+            phase == 0 -> {
+                Panel(inset = 18.dp) {
+                    Text("先听四拍，再跟着点四下", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(10.dp))
-                    Text(
-                        "记下测试结果，" +
-                            "再填入设备的延迟补偿。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    SupportingText("戴上排练时用的耳机。从第 5 拍开始，每听到一拍就点一次，直到第 8 拍。")
+                    Spacer(Modifier.height(10.dp))
+                    SupportingText("测试结束后，把结果填到「设备设置」里的「延迟补偿」。")
                 }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    resetTest()
-                    phase = 1
-                }) { Text("开始测试") }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismiss) { Text("取消") }
+                Spacer(Modifier.height(16.dp))
+                Button(
+                    border = buttonEdge(),
+                    onClick = {
+                        resetTest()
+                        phase = 1
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("开始测试") }
             }
-        )
-
-        1 -> AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text("延迟测试") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center
+            phase == 1 -> {
+                val listening = beatCount < tapFromBeat
+                Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(if (compactHeight) 12.dp else 22.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
                             when {
-                                beatCount == 0 -> "准备…"
-                                beatCount < tapFromBeat -> "第 $beatCount / $totalBeats 拍"
-                                tapCount < needTaps -> "${tapCount + 1} / $needTaps  下"
-                                else -> "点完了"
-                            },
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                    Spacer(Modifier.height(14.dp))
-                    Button(
-                        onClick = { tap() },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(if (compactHeight) 64.dp else 100.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        enabled = tapCount < needTaps
-                    ) {
-                        Text(
-                            when {
-                                beatCount < tapFromBeat -> "准备"
-                                tapCount >= needTaps -> "点完了"
-                                else -> "跟着点"
+                                beatCount == 0 -> "准备"
+                                listening -> "先听  $beatCount / 4"
+                                else -> "已点  $tapCount / $needTaps"
                             },
                             style = MaterialTheme.typography.titleLarge
                         )
+                        Spacer(Modifier.height(10.dp))
+                        BeatPads(
+                            count = 4, active = if (listening) beatCount - 1 else tapCount - 1,
+                            accentEnabled = false, maxDiameter = if (compactHeight) 34.dp else 62.dp
+                        )
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = onDismiss) { Text("取消") }
+                Spacer(Modifier.height(14.dp))
+                Button(
+                    border = buttonEdge(),
+                    onClick = { tap() },
+                    enabled = tapCount < needTaps,
+                    shape = MaterialTheme.shapes.large,
+                    modifier = Modifier.fillMaxWidth().height(if (compactHeight) 76.dp else 144.dp)
+                ) {
+                    Text(if (listening) "第 5 拍开始点" else "跟着拍子点", style = MaterialTheme.typography.titleLarge)
+                }
             }
-        )
-
-        2 -> {
-            val noData = taps.isEmpty()
-            AlertDialog(
-                onDismissRequest = onDismiss,
-                title = { Text(if (noData) "没有测到有效数值" else "粗略估计") },
-                text = {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        if (!noData) {
-                            Text(
-                                "$coarse ms",
-                                style = MaterialTheme.typography.displayMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                        if (earlyCount > 0) {
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                if (noData) {
-                                    "$earlyCount 下都比拍点早，这次没法算。"
-                                } else {
-                                    "有 $earlyCount 下按早了，已忽略"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
+            phase == 2 -> {
+                val noData = taps.isEmpty()
+                Panel(inset = 18.dp) {
+                    Text(
+                        if (noData) "这次没测到有效数值" else "估计延迟",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    if (!noData) {
+                        Text(
+                            "$coarse ms", color = MaterialTheme.colorScheme.run { legible(primary) },
+                            style = MaterialTheme.typography.displaySmall, modifier = Modifier.padding(vertical = 8.dp)
+                        )
+                        SupportingText("可以先试听，再把调好的数值填到「设备设置」里。")
                     }
-                },
-                confirmButton = {
-                    CenteredControls {
-                        TextButton(onClick = {
-                            resetTest()
-                            phase = 0
-                        }) { Text("重新测量") }
-                        TextButton(onClick = onDismiss) { Text("退出") }
-                        TextButton(onClick = {
-                            fineOffset = coarse.coerceIn(0, 2500)
-                            phase = 3
-                        }) { Text("试听并精调") }
+                    if (earlyCount > 0) {
+                        SupportingText("有 $earlyCount 下点早了，已忽略。", Modifier.padding(top = 6.dp))
                     }
                 }
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    border = buttonEdge(),
+                    onClick = {
+                        fineOffset = coarse.coerceIn(0, 2500)
+                        phase = 3
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("试听并精调") }
+                TextButton(colors = textActionColors(), onClick = {
+                    resetTest()
+                    phase = 0
+                }, modifier = Modifier.fillMaxWidth()) { Text("重新测量") }
+            }
+            else -> FineTune(
+                compactHeight = compactHeight, offset = fineOffset,
+                onOffsetChange = { fineOffset = it.coerceIn(0, 2500) },
+                startUs = clickStartUs, beatUs = clickBeatUs
             )
         }
-
-        else -> FineTuneDialog(
-            compactHeight = compactHeight,
-            offset = fineOffset,
-            onOffsetChange = { fineOffset = it.coerceIn(0, 2500) },
-            startUs = clickStartUs,
-            beatUs = clickBeatUs,
-            onDone = {
-                stopClicks()
-                onDismiss()
-            },
-            onCancel = {
-                stopClicks()
-                onDismiss()
-            }
-        )
     }
 }
 
-/** 精调：一直打拍，屏幕按当前偏移延后闪光，调到看到和听到同时为止 */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FineTuneDialog(
-    compactHeight: Boolean,
-    offset: Int,
-    onOffsetChange: (Int) -> Unit,
-    startUs: Long,
-    beatUs: Long,
-    onDone: () -> Unit,
-    onCancel: () -> Unit
+private fun FineTune(
+    compactHeight: Boolean, offset: Int, onOffsetChange: (Int) -> Unit,
+    startUs: Long, beatUs: Long
 ) {
     val pulse = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
@@ -412,66 +336,39 @@ private fun FineTuneDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = onCancel,
-        title = { Text("调到同步为止") },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(
-                    "对照闪光和拍声。" +
-                        "拍声偏晚就按 ＋。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(if (compactHeight) 8.dp else 16.dp))
-
-                val accent = MaterialTheme.colorScheme.primary
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    maxItemsInEachRow = if (compactHeight) 2 else 1,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+    val light = MaterialTheme.colorScheme.primary
+    val panel = MaterialTheme.colorScheme.surface
+    val neutral = inkFor(panel)
+    val outlinePulse = contrast(light, panel) < 3f
+    SheetColumns(
+        first = {
+            Surface(shape = MaterialTheme.shapes.large, color = panel) {
+                Column(
+                    Modifier.fillMaxWidth().padding(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Canvas(
-                        Modifier
-                            .align(Alignment.CenterVertically)
-                            .size(if (compactHeight) 88.dp else 150.dp)
-                    ) {
-                        val r = size.minDimension / 2f * (0.55f + 0.45f * pulse.value)
-                        drawCircle(
-                            color = accent.copy(alpha = 0.75f * pulse.value),
-                            radius = r
-                        )
+                    Canvas(Modifier.size(if (compactHeight) 96.dp else 152.dp)) {
+                        val r = size.minDimension / 2f
+                        drawCircle(neutral.copy(alpha = 0.32f), r * 0.92f, style = Stroke(2.dp.toPx()))
+                        if (pulse.value > 0f) {
+                            val radius = r * 0.92f * pulse.value
+                            drawCircle(light, radius)
+                            if (outlinePulse) drawCircle(neutral, radius, style = Stroke(1.dp.toPx()))
+                        }
                     }
-                    Box(Modifier.widthIn(max = 248.dp).align(Alignment.CenterVertically)) {
-                        OffsetStepper(
-                            label = "延迟补偿",
-                            value = offset,
-                            onValueChange = onOffsetChange,
-                            signed = false,
-                            max = 2500,
-                            smallStep = 10,
-                            bigStep = 100
-                        )
-                    }
+                    Text("拍声晚于闪光就按 ＋，早了就按 −。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
                 }
-
-                Spacer(Modifier.height(14.dp))
-                Text(
-                    "调好后把这个数值填进延迟补偿，或存成设备预设。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
+            }
+            Spacer(Modifier.height(12.dp))
+        },
+        second = {
+            Panel(inset = 14.dp) {
+                OffsetStepper(
+                    label = "延迟补偿", value = offset, onValueChange = onOffsetChange,
+                    signed = false, max = 2500, smallStep = 10, bigStep = 100
                 )
             }
-        },
-        confirmButton = {
-            Button(onClick = onDone) { Text("完成") }
-        },
-        dismissButton = {
-            TextButton(onClick = onCancel) { Text("取消") }
+            SupportingText("调到闪光和拍声同时出现，再把数值填进「设备设置」。", Modifier.padding(top = 10.dp))
         }
     )
 }

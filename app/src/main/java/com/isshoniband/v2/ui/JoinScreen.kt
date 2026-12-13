@@ -2,6 +2,7 @@ package com.isshoniband.v2.ui
 
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -9,13 +10,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -29,8 +31,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.isshoniband.v2.net.RoomAddress
 import com.isshoniband.v2.sync.Session
 import com.isshoniband.v2.sync.SessionState
 
@@ -39,86 +43,70 @@ fun JoinScreen(state: SessionState) {
     var manualIp by remember { mutableStateOf("") }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val refresh: @Composable () -> Unit = {
-        IconButton(onClick = { Session.refreshRooms() }) {
-            Icon(Icons.Filled.Refresh, contentDescription = "重新搜索")
+        IconButton(onClick = Session::refreshRooms) {
+            Icon(Icons.Filled.Refresh, contentDescription = "重新搜索", tint = MaterialTheme.colorScheme.run { legible(primary) })
         }
     }
 
-    NavigationScaffold(
-        title = { Text("加入排练房") },
-        onBack = Session::goHome,
-        action = refresh
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().besideNavigationCapsule(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("同一 WiFi 下的房间", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                if (landscape) refresh()
-            }
+    val address = RoomAddress.parse(manualIp)
+    fun connect() {
+        if (address != null) Session.joinRoom("手动连接", address.host, address.port)
+    }
 
-            if (state.discovered.isEmpty()) {
-                Text(
-                    "正在搜索…",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                state.discovered.forEach { room ->
-                    Card(
-                        onClick = { Session.joinRoom(room.name, room.host, room.port) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Text(room.name, style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "${room.host}:${room.port}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+    NavigationScaffold(title = { Text("加入排练房") }, onBack = Session::goHome, action = refresh) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            Column(
+                Modifier.widthIn(max = 880.dp).fillMaxSize()
+                    .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                SheetColumns(
+                    first = {
+                        Row(
+                            Modifier.fillMaxWidth().besideNavigationCapsule(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SectionLabel("同一 Wi-Fi 下的房间", Modifier.weight(1f))
+                            if (landscape) refresh()
+                        }
+                        if (state.discovered.isEmpty()) {
+                            EmptyState(
+                                Symbol.Radio, "正在搜索排练房…",
+                                "请确认主机已创建房间，大家连的是同一个 Wi-Fi。"
                             )
+                        } else {
+                            Panel {
+                                state.discovered.forEachIndexed { index, room ->
+                                    if (index > 0) PanelDivider()
+                                    SettingRow(room.name, Symbol.Radio, detail = "${room.host}:${room.port}") {
+                                        Session.joinRoom(room.name, room.host, room.port)
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    second = {
+                        SectionLabel("手动连接")
+                        Panel(inset = 16.dp) {
+                            SupportingText("粘贴主机的房间地址，或只填 IP。")
+                            Spacer(Modifier.height(12.dp))
+                            OutlinedTextField(
+                                colors = fieldColors(),
+                                value = manualIp, onValueChange = { manualIp = it },
+                                modifier = Modifier.fillMaxWidth(), singleLine = true,
+                                label = { Text("房间地址") }, placeholder = { Text("192.168.1.10:9090") },
+                                isError = manualIp.isNotBlank() && address == null,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(onGo = { connect() })
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Button(border = buttonEdge(), onClick = ::connect, enabled = address != null, modifier = Modifier.fillMaxWidth()) {
+                                Text("连接")
+                            }
                         }
                     }
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            Text("手动连接", style = MaterialTheme.typography.titleSmall)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = manualIp,
-                    onValueChange = { manualIp = it },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    placeholder = { Text("192.168.1.10") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
                 )
-                Button(
-                    onClick = {
-                        Session.joinRoom("手动连接", manualIp.trim(), 9090)
-                    },
-                    enabled = manualIp.isNotBlank()
-                ) {
-                    Text("连接")
-                }
-            }
-
-            if (state.error.isNotBlank()) {
-                Text(
-                    state.error,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
+                if (state.error.isNotBlank()) Notice(state.error, error = true)
             }
         }
     }

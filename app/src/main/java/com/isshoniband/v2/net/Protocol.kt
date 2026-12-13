@@ -1,5 +1,6 @@
 package com.isshoniband.v2.net
 
+import com.isshoniband.v2.sync.RoomBookmarks
 import com.isshoniband.v2.sync.RoomPlan
 import kotlinx.serialization.Serializable
 
@@ -45,7 +46,8 @@ data class Msg(
     val reason: String = "",
     val plan: RoomPlan? = null,
     val ready: Boolean = false,
-    val endUs: Long = 0L
+    val endUs: Long = 0L,
+    val bookmarks: RoomBookmarks? = null
 )
 
 object MsgType {
@@ -63,6 +65,8 @@ object MsgType {
     const val CLOCK_PONG = "clockPong"
     /** H→C：plan（房间全部播放状态，任何变化都整份重发） */
     const val PLAN = "plan"
+    /** H→C：可选的只读书签快照。协议 3 的旧客户端忽略它，跳转仍收到普通 PLAN。 */
+    const val BOOKMARKS = "bookmarks"
     /** C→H：trackName, endUs, ready */
     const val TRACK = "track"
 }
