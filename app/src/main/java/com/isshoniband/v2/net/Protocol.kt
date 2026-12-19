@@ -11,8 +11,15 @@ import kotlinx.serialization.Serializable
  * 4 = 3.2.0：小数速度和节拍书签。旧版不能按相同的网格播放。
  * 5 = 3.3.0：时间轴统一为乐谱坐标，握手还要校验完整应用版本。
  */
-const val PROTOCOL_VERSION = 5
+// 6 = 3.4.0：全队拍声策略与曲目分享。
+// 7 = 3.4.1：分轨所属曲目、输出提前量与主机主动结束房间。
+// 8 = 3.4.2：每次建房的时钟标识，成员上报定位复核状态。
+// 9 = 3.4.5：主机维护目录，所有成员可共享分轨，传输单独校验版本。
+// 10 = 3.4.6：设备上报音频排队余量，共享分轨保留独立的每小节拍数。
+// 11 = 3.4.9：成员快照带当前房名，独立文件传输使用单独的发现与连接。
+const val PROTOCOL_VERSION = 11
 internal const val APP_VERSION = BuildConfig.VERSION_NAME
+internal const val SONG_REQUEST = "SONG/$PROTOCOL_VERSION/$APP_VERSION "
 internal const val FILE_REQUEST = "GET/$PROTOCOL_VERSION/$APP_VERSION "
 
 internal fun compatible(ver: Int, version: String) = ver == PROTOCOL_VERSION && version == APP_VERSION
@@ -44,7 +51,8 @@ data class MemberInfo(
     val ready: Boolean = false,
     /** 这名成员的分轨在房间时间轴上的结束位置（微秒），0 = 没选分轨 */
     val endUs: Long = 0L,
-    val located: Boolean = false
+    val located: Boolean = false,
+    val review: Boolean = false
 )
 
 @Serializable
@@ -53,7 +61,9 @@ data class DiscoveredRoom(
     val host: String,
     val port: Int,
     val ver: Int = 0,
-    val appVersion: String = ""
+    val appVersion: String = "",
+    val serviceId: String = name,
+    val owner: String = ""
 ) {
     val canJoin: Boolean get() = compatible(ver, appVersion)
 }
@@ -78,18 +88,26 @@ data class Msg(
     val ready: Boolean = false,
     val endUs: Long = 0L,
     val bookmarks: RoomBookmarks? = null,
+    val songId: String = "",
+    val outputLeadMs: Int = 0,
     val appVersion: String = "",
-    val located: Boolean = false
+    val located: Boolean = false,
+    val review: Boolean = false,
+    val roomId: String = "",
+    // 仅主动分享时提供，普通成员状态不携带文件定位。
+    val share: ShareListing? = null
 )
 
 object MsgType {
+    const val ROOM_ENDED = "room.ended"
+    const val SONG_OFFER = "song.offer"
     /** C→H 第一条：name, ver, appVersion */
     const val JOIN = "join"
     /** H→C：name = 房间名，reason = 分配给你的 id */
     const val ACCEPTED = "accepted"
     /** H→C：reason */
     const val REJECTED = "rejected"
-    /** H→C：members */
+    /** H→C：members 和当前房名 */
     const val MEMBERS = "members"
     /** C→H：t1 */
     const val CLOCK_PING = "clockPing"

@@ -43,36 +43,21 @@ internal fun DeviceControls(
                 )
                 if (onStartLatencyTest != null) {
                     Spacer(Modifier.height(8.dp))
-                    FilledTonalButton(border = buttonEdge(secondary = true), onClick = onStartLatencyTest, modifier = Modifier.fillMaxWidth()) {
-                        Text("测一下延迟")
+                    FilledTonalButton(elevation = null, border = buttonEdge(secondary = true), onClick = onStartLatencyTest, modifier = Modifier.fillMaxWidth()) {
+                        Text("延迟校准")
                     }
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            Panel(inset = 14.dp) {
-                MiniSlider("节拍器音量", device.metronomeVolume) {
-                    onChange(device.copy(metronomeVolume = it))
                 }
             }
             Spacer(Modifier.height(14.dp))
         },
         second = {
             Panel(inset = 14.dp) {
-                SwitchLine("节拍震动", device.hapticEnabled, "震动的精度取决于手机马达。") {
-                    onChange(device.copy(hapticEnabled = it))
-                }
-                if (device.hapticEnabled) {
-                    MiniSlider("震动力度", device.hapticStrength) {
-                        onChange(device.copy(hapticStrength = it))
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    OffsetStepper(
-                        label = "震动补偿", value = device.hapticOffsetMs,
-                        hint = "震动晚了就减，早了就加。",
-                        onValueChange = { onChange(device.copy(hapticOffsetMs = it)) },
-                        min = -300, max = 300, bigStep = 50
-                    )
-                }
+                OffsetStepper(
+                    label = "震动补偿", value = device.hapticOffsetMs,
+                    hint = "震动晚了就减，早了就加。",
+                    onValueChange = { onChange(device.copy(hapticOffsetMs = it)) },
+                    min = -300, max = 300, bigStep = 50
+                )
             }
         }
     )
@@ -95,35 +80,26 @@ internal fun DeviceSettingsDialog(
     store: PresetStore,
     audioOffset: Int,
     hapticOffset: Int,
-    hapticEnabled: Boolean,
-    hapticStrength: Int,
-    metroVolume: Int,
     onAudioOffsetChange: (Int) -> Unit,
     onHapticOffsetChange: (Int) -> Unit,
-    onHapticEnabledChange: (Boolean) -> Unit,
-    onHapticStrengthChange: (Int) -> Unit,
-    onMetroVolumeChange: (Int) -> Unit,
     onStartLatencyTest: (() -> Unit)? = null,
+    onManagePresets: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     var devices by remember { mutableStateOf(store.devices()) }
     var selected by remember { mutableStateOf(store.selectedDevice()) }
     var save by remember { mutableStateOf(false) }
-    val current = DevicePreset(
-        name = selected, audioOffsetMs = audioOffset, hapticOffsetMs = hapticOffset,
-        hapticEnabled = hapticEnabled, hapticStrength = hapticStrength, metronomeVolume = metroVolume
-    )
+    val current = DevicePreset(selected, audioOffset, hapticOffset)
     fun applyDevice(next: DevicePreset) {
         if (next.audioOffsetMs != audioOffset) onAudioOffsetChange(next.audioOffsetMs)
         if (next.hapticOffsetMs != hapticOffset) onHapticOffsetChange(next.hapticOffsetMs)
-        if (next.hapticEnabled != hapticEnabled) onHapticEnabledChange(next.hapticEnabled)
-        if (next.hapticStrength != hapticStrength) onHapticStrengthChange(next.hapticStrength)
-        if (next.metronomeVolume != metroVolume) onMetroVolumeChange(next.metronomeVolume)
     }
 
-    SettingsSheet("设备设置", onDismiss) {
+    SettingsSheet(if (onManagePresets == null) "延迟补偿" else "耳机与延迟", onDismiss) {
         DeviceControls(current, onStartLatencyTest, ::applyDevice)
-        SectionLabel("设备预设")
+        if (onManagePresets != null) {
+            SettingRow("设备预设", Symbol.Sliders, value = "管理", onClick = onManagePresets)
+        } else SectionLabel("设备预设")
         if (devices.isNotEmpty()) {
             Panel {
                 devices.forEachIndexed { index, device ->
@@ -145,7 +121,7 @@ internal fun DeviceSettingsDialog(
             }
             Spacer(Modifier.height(10.dp))
         }
-        FilledTonalButton(border = buttonEdge(secondary = true), onClick = { save = true }, modifier = Modifier.fillMaxWidth()) {
+        FilledTonalButton(elevation = null, border = buttonEdge(secondary = true), onClick = { save = true }, modifier = Modifier.fillMaxWidth()) {
             Text("存为设备预设")
         }
     }
@@ -164,7 +140,7 @@ internal fun DeviceSettingsDialog(
 }
 
 @Composable
-private fun SaveDevicePresetDialog(
+internal fun SaveDevicePresetDialog(
     devices: List<DevicePreset>, onSave: (String) -> Unit, onDismiss: () -> Unit
 ) {
     var newName by remember { mutableStateOf("") }
@@ -196,7 +172,7 @@ private fun SaveDevicePresetDialog(
         },
         confirmButton = {
             Button(
-                border = buttonEdge(),
+                elevation = null, border = buttonEdge(),
                 onClick = {
                     val name = newName.trim()
                     if (devices.any { it.name == name }) overwrite = name else onSave(name)
@@ -222,20 +198,9 @@ internal fun PresetStore.activeDevice(): DevicePreset? {
     return if (name.isBlank()) null else devices().firstOrNull { it.name == name }
 }
 
-internal fun deviceSummary(
-    preset: DevicePreset?,
-    audioOffset: Int,
-    hapticOffset: Int,
-    hapticEnabled: Boolean,
-    hapticStrength: Int,
-    metroVolume: Int
-): String {
-    val vibration = if (hapticEnabled) "震动开" else "震动关"
-    val values = "延迟 $audioOffset ms · $vibration"
-    if (preset == null) return values
-    val matches = preset == DevicePreset(
-        name = preset.name, audioOffsetMs = audioOffset, hapticOffsetMs = hapticOffset,
-        hapticEnabled = hapticEnabled, hapticStrength = hapticStrength, metronomeVolume = metroVolume
-    )
-    return if (matches) "${preset.name} · $values" else values
+internal fun deviceSummary(preset: DevicePreset?, audioOffset: Int, hapticOffset: Int): String {
+    if (preset != null && preset.audioOffsetMs == audioOffset && preset.hapticOffsetMs == hapticOffset) {
+        return "${preset.name} · $audioOffset ms"
+    }
+    return "耳机 $audioOffset ms · 震动 ${signedMs(hapticOffset)}"
 }

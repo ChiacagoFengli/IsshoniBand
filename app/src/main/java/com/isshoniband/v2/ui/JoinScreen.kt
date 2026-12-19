@@ -24,7 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,7 +39,7 @@ import com.isshoniband.v2.sync.SessionState
 @Composable
 fun JoinScreen(state: SessionState) {
     val joining = state.role == com.isshoniband.v2.sync.Role.CLIENT
-    var manualIp by remember { mutableStateOf("") }
+    var manualIp by rememberSaveable { mutableStateOf("") }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val refresh: @Composable () -> Unit = {
         IconButton(enabled = !joining, onClick = Session::refreshRooms) {
@@ -52,11 +52,11 @@ fun JoinScreen(state: SessionState) {
         if (!joining && address != null) Session.joinRoom("手动连接", address.host, address.port)
     }
 
-    NavigationScaffold(title = { Text("加入排练房") }, onBack = Session::goHome, action = refresh) {
+    NavigationScaffold(title = { Text("加入排练房") }, onBack = { if (joining) Session.cancelJoin() else Session.goHome() }, action = refresh) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
             ScrollColumn(
                 Modifier.widthIn(max = 880.dp).fillMaxSize(),
-                Modifier.padding(horizontal = 16.dp).padding(bottom = 22.dp),
+                Modifier.padding(horizontal = 16.dp - ScrollGutter).padding(bottom = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 SheetColumns(
@@ -72,8 +72,9 @@ fun JoinScreen(state: SessionState) {
                             SupportingText("正在连接 ${state.lastIp}:${state.lastPort}…")
                         } else if (state.discovered.isEmpty()) {
                             EmptyState(
-                                Symbol.Radio, "正在搜索排练房…",
-                                "请确认主机已创建房间，大家连的是同一个 Wi-Fi。"
+                                Symbol.Radio, if (state.discoveryFailed) "自动搜索不可用" else "正在搜索排练房…",
+                                if (state.discoveryFailed) "请点刷新重试，或手动输入主机的房间地址。"
+                                else "请确认主机已创建房间，大家连的是同一个 Wi-Fi。"
                             )
                         } else {
                             Panel {
@@ -81,7 +82,7 @@ fun JoinScreen(state: SessionState) {
                                     if (index > 0) PanelDivider()
                                     val version = room.appVersion.ifBlank { "旧版或未知版本" }
                                     SettingRow(room.name, Symbol.Radio,
-                                        detail = "${room.host}:${room.port} · $version",
+                                        detail = listOf(room.owner, "${room.host}:${room.port}", version).filter { it.isNotBlank() }.joinToString(" · "),
                                         value = if (room.canJoin) "" else "版本不兼容",
                                         onClick = if (room.canJoin) ({
                                             Session.joinRoom(room.name, room.host, room.port)
@@ -106,8 +107,8 @@ fun JoinScreen(state: SessionState) {
                                 keyboardActions = KeyboardActions(onGo = { connect() })
                             )
                             Spacer(Modifier.height(12.dp))
-                            Button(border = buttonEdge(), onClick = ::connect, enabled = !joining && address != null, modifier = Modifier.fillMaxWidth()) {
-                                Text(if (joining) "连接中…" else "连接")
+                            Button(elevation = null, border = buttonEdge(), onClick = { if (joining) Session.cancelJoin() else connect() }, enabled = joining || address != null, modifier = Modifier.fillMaxWidth()) {
+                                Text(if (joining) "取消连接" else "连接")
                             }
                         }
                     }

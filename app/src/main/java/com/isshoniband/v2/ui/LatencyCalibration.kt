@@ -1,374 +1,315 @@
 package com.isshoniband.v2.ui
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.Surface
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.isshoniband.v2.audio.RehearsalPlayer
+import com.isshoniband.v2.prefs.DevicePreset
+import com.isshoniband.v2.prefs.LocalPrefs
+import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.sync.Clock
 import com.isshoniband.v2.sync.Grid
 import com.isshoniband.v2.sync.PlanState
 import com.isshoniband.v2.sync.RoomPlan
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
-/**
- * 粗调结束后的兜底窗口（毫秒）。
- * 延迟上限 2500ms 再加 500ms 敲击余量，保证最后一下不会被截掉。
- */
-private const val CALIBRATION_TAIL_MS = 3000L
-
-/**
- * 校准用的私有时间基准：本机自己当主机（偏移 0），不进任何房间。
- */
 private class LocalTimeBase : RehearsalPlayer.TimeBase {
-    @Volatile var p: RoomPlan = RoomPlan()
-    override fun plan(): RoomPlan = p
-    override fun offsetUs(): Double = 0.0
-    override fun ready(): Boolean = true
+    @Volatile var current = RoomPlan()
+    override fun plan() = current
+    override fun offsetUs() = 0.0
+    override fun ready() = true
 }
 
-/**
- * 延迟测试。
- *
- * 第一轮（粗调）：打 8 拍，第 5 拍点第一下、第 8 拍点最后一下，共四下；取有效点击的平均值。
- * 第二轮（精调）：一直打拍，屏幕按当前偏移延后闪光，调到「看到和听到同时」为止。
- *
- * 2.2.0 起播放器已经自动扣除系统报告的输出延迟，这里测出来的是「系统没算进去的那部分」
- * （主要是蓝牙耳机），所以有线耳机 / 外放通常接近 0，旧版测的数值需要重测。
- *
- * 全程**不修改任何设置**，只给出参考数值。
- */
+private enum class Stage { INTRO, TAPPING, RESULT, PREVIEW }
+
 @Composable
 fun LatencyTestDialog(onDismiss: () -> Unit) {
-    val compactHeight = LocalConfiguration.current.screenHeightDp < 480
-    val bpm = 120
-    val totalBeats = 8
-    val tapFromBeat = 5
+    val context = LocalContext.current
+    val prefs = remember { LocalPrefs(context) }
+    val store = remember { PresetStore(context) }
+    val original = remember { prefs.audioOffsetMs }
+    val clock = remember { LocalTimeBase() }
+    val player = remember { RehearsalPlayer().apply {
+        timeBase = clock
+        clickGain = prefs.metronomeVolume.coerceIn(10, 100) / 100f
+    } }
+    var stage by remember { mutableStateOf(Stage.INTRO) }
+    var estimator by remember { mutableStateOf(LatencyEstimator()) }
+    var progress by remember { mutableIntStateOf(0) }
+    var startUs by remember { mutableLongStateOf(0L) }
+    var draft by remember { mutableIntStateOf(original) }
+    var before by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
 
-    // 0 = 说明（未启动），1 = 进行中，2 = 结果，3 = 精调
-    var phase by remember { mutableIntStateOf(0) }
-    var beatCount by remember { mutableIntStateOf(0) }
-    var taps by remember { mutableStateOf(listOf<Int>()) }
-    // 一共点了几下（含过早的那几下）
-    var tapCount by remember { mutableIntStateOf(0) }
-    var earlyCount by remember { mutableIntStateOf(0) }
-    var coarse by remember { mutableIntStateOf(0) }
-    var fineOffset by remember { mutableIntStateOf(0) }
-    // 第 5 拍之前就按了，坐实抢跑
-    var jumpStart by remember { mutableStateOf(false) }
-    val needTaps = totalBeats - tapFromBeat + 1
+    fun stop() {
+        clock.current = RoomPlan()
+        startUs = 0L
+    }
 
-    // 第 5~8 拍各自「应当听到」的时刻（毫秒，单调时钟），按序号和第几次点击一一对应
-    val beatTimes = remember { mutableListOf<Long>() }
-
-    // 和排练房用的是同一个播放器：测出来的就是排练时真实要补的那部分
-    val timeBase = remember { LocalTimeBase() }
-    val player = remember { RehearsalPlayer() }
-    var clickStartUs by remember { mutableLongStateOf(0L) }
-    var clickBeatUs by remember { mutableLongStateOf(500_000L) }
-    var runId by remember { mutableIntStateOf(0) }
-
-    DisposableEffect(Unit) {
-        player.timeBase = timeBase
-        player.audioOffsetMs = 0
-        player.clickGain = 1f
-        player.start()
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && startUs != 0L) {
+                stop()
+                stage = if (stage == Stage.PREVIEW) Stage.RESULT else Stage.INTRO
+            }
+        }
+        owner.lifecycle.addObserver(observer)
         onDispose {
-            timeBase.p = RoomPlan()
+            owner.lifecycle.removeObserver(observer)
+            clock.current = RoomPlan()
             Thread({ player.release() }, "band-cal-teardown").start()
         }
     }
 
-    fun startClicks(tempo: Int) {
-        val start = Clock.nowUs() + 600_000L
-        clickStartUs = start
-        clickBeatUs = 60_000_000L / tempo
-        runId += 1
-        timeBase.p = RoomPlan(
-            epoch = runId.toLong(),
-            state = PlanState.PLAYING,
-            positionUs = 0L,
-            startAtHostUs = start,
-            musicFromUs = Long.MAX_VALUE / 4,
-            clicksFromUs = 0L,
-            grid = Grid(bpm = tempo, beatsPerBar = 4, anchorUs = 0L, active = true)
+    val outputIssue by player.outputIssue.collectAsState()
+    LaunchedEffect(outputIssue) {
+        if (outputIssue != null) {
+            stop()
+            stage = Stage.INTRO
+            saving = false
+            error = "音频输出失败，请重新开始。"
+        }
+    }
+
+    fun play(bpm: Int, offset: Int, leadMs: Long) {
+        stop()
+        error = null
+        player.audioOffsetMs = offset
+        player.accentEnabled = stage == Stage.PREVIEW
+        try {
+            if (player.outputIssue.value != null) player.retryOutput() else player.start()
+            check(player.isStarted)
+        } catch (_: Exception) {
+            error = "无法启动音频，请检查输出设备后重试。"
+            stage = Stage.INTRO
+            return
+        }
+        startUs = Clock.nowUs() + (leadMs + offset) * 1000L
+        clock.current = RoomPlan(
+            epoch = startUs, state = PlanState.PLAYING, startAtHostUs = startUs,
+            grid = Grid(bpm = bpm, beatsPerBar = 4, anchorUs = 0L, active = true)
         )
     }
 
-    fun stopClicks() {
-        timeBase.p = RoomPlan()
+    fun measure() {
+        estimator = LatencyEstimator()
+        progress = 0
+        stage = Stage.TAPPING
+        play(estimator.bpm, 0, 700L)
     }
 
-    fun resetTest() {
-        taps = emptyList()
-        tapCount = 0
-        earlyCount = 0
-        jumpStart = false
-        beatTimes.clear()
-        beatCount = 0
+    fun preview() {
+        before = false
+        stage = Stage.PREVIEW
+        play(60, draft, 700L)
     }
 
-    // 结算：把有效那几下取平均，没有有效值就是 0
-    fun finishCoarse() {
-        stopClicks()
-        coarse = if (taps.isEmpty()) 0 else taps.average().toInt()
-        phase = 2
+    fun apply(name: String? = null) {
+        stop()
+        if (name != null) {
+            store.saveDevice(DevicePreset(
+                name = name, audioOffsetMs = draft, hapticOffsetMs = prefs.hapticOffsetMs
+            ))
+        }
+        prefs.audioOffsetMs = draft
+        onDismiss()
     }
 
-    // 点满四下立即结算；没点满就等第 8 拍后兜底
-    LaunchedEffect(tapCount, beatCount, phase) {
-        if (phase != 1) return@LaunchedEffect
-        if (tapCount >= needTaps) {
-            finishCoarse()
+    LaunchedEffect(stage, startUs) {
+        if (stage == Stage.TAPPING) {
+            val roundStart = startUs
+            delay(25_000L)
+            if (stage == Stage.TAPPING && startUs == roundStart) {
+                stop()
+                error = "稳定的跟拍样本不足。等听清节奏后再试。"
+                stage = Stage.INTRO
+            }
         }
     }
 
-    LaunchedEffect(beatCount, phase) {
-        if (phase != 1 || beatCount < totalBeats) return@LaunchedEffect
-        delay(CALIBRATION_TAIL_MS)
-        if (phase == 1) finishCoarse()
+    val short = LocalConfiguration.current.screenHeightDp < 480
+    val result = estimator.estimate
+    val title = when (stage) {
+        Stage.INTRO -> "延迟校准"
+        Stage.TAPPING -> "跟拍校准"
+        Stage.RESULT -> "确认补偿"
+        Stage.PREVIEW -> "试听微调"
     }
-
-    // 进入不同阶段时控制节拍器
-    LaunchedEffect(phase) {
-        when (phase) {
-            1 -> {
-                startClicks(bpm)
-                // 拍点时刻直接由计划算出（就是声音到耳朵的时刻），不依赖回调
-                for (k in 0 until totalBeats) {
-                    val t = clickStartUs + k * clickBeatUs
-                    val wait = (t - Clock.nowUs()) / 1000
-                    if (wait > 0) delay(wait)
-                    if (phase != 1) break
-                    beatCount = k + 1
-                    if (beatCount >= tapFromBeat) beatTimes.add(t / 1000)
+    SettingsSheet(title, onDismiss, closeLabel = "关闭") {
+        ScreenAwake(stage == Stage.TAPPING || stage == Stage.PREVIEW)
+        key(stage) {
+            when (stage) {
+                Stage.INTRO -> {
+                    error?.let { Notice(it, error = true) }
+                    Panel(inset = 16.dp) {
+                        Text("当前补偿  $original ms", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(8.dp))
+                        SupportingText("戴上排练时用的耳机，跟着两组不同速度的拍声轻点。每组听稳了再开始，漏拍可以继续。")
+                        Spacer(Modifier.height(8.dp))
+                        SupportingText("建议值包含个人跟拍误差，只适用于当前输出设备。换主机无需重测。")
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Button(elevation = null, onClick = { measure() }, border = buttonEdge(), modifier = Modifier.fillMaxWidth()) {
+                        Text("跟拍校准")
+                    }
+                    TextButton(onClick = {
+                        estimator = LatencyEstimator()
+                        draft = original
+                        preview()
+                    }, colors = textActionColors(), modifier = Modifier.fillMaxWidth()) {
+                        Text("从当前值试听微调")
+                    }
                 }
-                // 第 8 拍响完立刻收声，别让后面的拍子干扰判断
-                delay(clickBeatUs / 1000 - 50)
-                stopClicks()
-            }
-            3 -> startClicks(60)  // 精调用慢速（1 秒一拍），偏移值不会跨到下一拍
-            else -> stopClicks()
-        }
-    }
-
-    fun tap() {
-        if (phase != 1) return
-        if (tapCount >= needTaps) return
-        // 第 5 拍还没响就按，直接判抢跑
-        if (beatCount < tapFromBeat) {
-            jumpStart = true
-            stopClicks()
-            return
-        }
-        val idx = tapCount
-        if (idx >= beatTimes.size) {
-            // 对应的那一拍还没响，说明抢在拍前了：照样计数，别把点击吞掉
-            earlyCount += 1
-            tapCount += 1
-            return
-        }
-        val diff = (Clock.nowUs() / 1000 - beatTimes[idx]).toInt()
-        tapCount += 1
-        // 提前按下的一律不要，延迟补偿也不接受负值
-        if (diff < 0) earlyCount += 1 else taps = taps + diff
-    }
-
-    SettingsSheet(if (phase == 3) "延迟精调" else "延迟测试", onDismiss) {
-        when {
-            jumpStart -> {
-                Notice("还没到第 5 拍。先听四拍，再开始点。")
-                Spacer(Modifier.height(12.dp))
-                Button(
-                    border = buttonEdge(),
-                    onClick = {
-                        resetTest()
-                        phase = 0
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("重新开始") }
-            }
-            phase == 0 -> {
-                Panel(inset = 18.dp) {
-                    Text("先听四拍，再跟着点四下", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.height(10.dp))
-                    SupportingText("戴上排练时用的耳机。从第 5 拍开始，每听到一拍就点一次，直到第 8 拍。")
-                    Spacer(Modifier.height(10.dp))
-                    SupportingText("测试结束后，把结果填到「设备设置」里的「延迟补偿」。")
-                }
-                Spacer(Modifier.height(16.dp))
-                Button(
-                    border = buttonEdge(),
-                    onClick = {
-                        resetTest()
-                        phase = 1
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("开始测试") }
-            }
-            phase == 1 -> {
-                val listening = beatCount < tapFromBeat
-                Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
-                    Column(
-                        Modifier.fillMaxWidth().padding(if (compactHeight) 12.dp else 22.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                Stage.TAPPING -> {
+                    val roundStart = startUs
+                    val round = estimator.round
+                    val pad = MaterialTheme.colorScheme
+                    Text("第 $round / 2 组  ·  ${estimator.bpm} BPM", style = MaterialTheme.typography.titleMedium)
+                    SupportingText(if (round == 1) "只跟着拍声点，漏拍就等下一拍。" else "换慢速了，听稳后接着点。")
+                    Spacer(Modifier.height(12.dp))
+                    Surface(
+                        color = pad.primary, contentColor = inkFor(pad.primary),
+                        shape = MaterialTheme.shapes.large,
+                        modifier = Modifier.fillMaxWidth().height(if (short) 92.dp else 180.dp)
+                            .pointerInput(roundStart) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown()
+                                    down.consume()
+                                    if (stage != Stage.TAPPING || startUs != roundStart) return@awaitEachGesture
+                                    // Android 触摸事件 uptimeMillis 和 Clock.nowUs() 均用 CLOCK_MONOTONIC。
+                                    estimator.tap((down.uptimeMillis - roundStart / 1000L).toInt())
+                                    progress = estimator.progress
+                                    if (estimator.complete) {
+                                        stop()
+                                        val measured = estimator.estimate
+                                        if (measured == null) {
+                                            error = "两组拍点对不上，无法判断相差几拍。请重新跟拍或直接试听。"
+                                            stage = Stage.INTRO
+                                        } else {
+                                            draft = measured.offsetMs
+                                            stage = Stage.RESULT
+                                        }
+                                    } else if (round != estimator.round) {
+                                        play(estimator.bpm, 0, 1500L)
+                                    }
+                                }
+                            }
                     ) {
-                        Text(
-                            when {
-                                beatCount == 0 -> "准备"
-                                listening -> "先听  $beatCount / 4"
-                                else -> "已点  $tapCount / $needTaps"
-                            },
-                            style = MaterialTheme.typography.titleLarge
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        BeatPads(
-                            count = 4, active = if (listening) beatCount - 1 else tapCount - 1,
-                            accentEnabled = false, maxDiameter = if (compactHeight) 34.dp else 62.dp
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(if (progress == 0) "跟着拍声轻点" else "有效跟拍  $progress / ${LatencyEstimator.REQUIRED}",
+                                style = MaterialTheme.typography.titleLarge)
+                        }
                     }
+                    TextButton(onClick = { stop(); stage = Stage.INTRO }, colors = textActionColors(),
+                        modifier = Modifier.fillMaxWidth()) { Text("取消跟拍") }
                 }
-                Spacer(Modifier.height(14.dp))
-                Button(
-                    border = buttonEdge(),
-                    onClick = { tap() },
-                    enabled = tapCount < needTaps,
-                    shape = MaterialTheme.shapes.large,
-                    modifier = Modifier.fillMaxWidth().height(if (compactHeight) 76.dp else 144.dp)
-                ) {
-                    Text(if (listening) "第 5 拍开始点" else "跟着拍子点", style = MaterialTheme.typography.titleLarge)
-                }
-            }
-            phase == 2 -> {
-                val noData = taps.isEmpty()
-                Panel(inset = 18.dp) {
-                    Text(
-                        if (noData) "这次没测到有效数值" else "估计延迟",
-                        style = MaterialTheme.typography.titleMedium
+                Stage.RESULT, Stage.PREVIEW -> {
+                    val listening = stage == Stage.PREVIEW
+                    SheetColumns(
+                        first = {
+                            Panel(inset = 14.dp) {
+                                if (listening) {
+                                    Pulse(startUs, short)
+                                    Text(if (before) "正在试听原值  $original ms" else "正在试听调整值  $draft ms")
+                                    SupportingText("双圈对应重拍。拍声比闪光晚就加，早就减。调整后听几拍再判断。")
+                                } else {
+                                    Text("待应用  $draft ms", style = MaterialTheme.typography.headlineSmall)
+                                    SupportingText("点下方应用才会保存，直接关闭会放弃本次调整。")
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                SupportingText("当前 $original ms" + (result?.let { "  ·  建议 ${it.offsetMs} ms" } ?: ""))
+                                if (result != null) {
+                                    SupportingText("跟拍${if (result.jitterMs <= 20) "稳定" else "略有波动"}  ·  偏差约 ${result.jitterMs} ms")
+                                    if (result.offsetMs >= 750) {
+                                        Notice("测得的延迟较大，可能跟错了一拍。建议重新跟拍，或试听确认后再应用。")
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                        },
+                        second = {
+                            if (listening) {
+                                Panel(inset = 12.dp) {
+                                    OffsetStepper(label = "调整值", value = draft, signed = false,
+                                        max = 2500, bigStep = 100, smallStep = 10, fineStep = 1,
+                                        onValueChange = {
+                                            draft = it.coerceIn(0, 2500)
+                                            before = false
+                                            player.audioOffsetMs = draft
+                                        })
+                                    TextButton(onClick = {
+                                        before = !before
+                                        player.audioOffsetMs = if (before) original else draft
+                                    }, enabled = original != draft, colors = textActionColors(),
+                                        modifier = Modifier.fillMaxWidth()) {
+                                        Text(if (before) "听调整值  $draft ms" else "听原值  $original ms")
+                                    }
+                                }
+                            }
+                            FilledTonalButton(elevation = null, onClick = {
+                                if (listening) { stop(); stage = Stage.RESULT } else preview()
+                            }, border = buttonEdge(secondary = true), modifier = Modifier.fillMaxWidth()) {
+                                Text(if (listening) "结束试听" else "试听微调")
+                            }
+                            if (!listening) {
+                                Button(elevation = null, onClick = { apply() }, border = buttonEdge(), modifier = Modifier.fillMaxWidth()) {
+                                    Text("应用到本机")
+                                }
+                                TextButton(onClick = { saving = true }, colors = textActionColors(),
+                                    modifier = Modifier.fillMaxWidth()) { Text("应用并保存为耳机预设") }
+                                TextButton(onClick = { measure() }, colors = textActionColors(),
+                                    modifier = Modifier.fillMaxWidth()) { Text("重新跟拍") }
+                            }
+                        }
                     )
-                    if (!noData) {
-                        Text(
-                            "$coarse ms", color = MaterialTheme.colorScheme.run { legible(primary) },
-                            style = MaterialTheme.typography.displaySmall, modifier = Modifier.padding(vertical = 8.dp)
-                        )
-                        SupportingText("可以先试听，再把调好的数值填到「设备设置」里。")
-                    }
-                    if (earlyCount > 0) {
-                        SupportingText("有 $earlyCount 下点早了，已忽略。", Modifier.padding(top = 6.dp))
-                    }
                 }
-                Spacer(Modifier.height(12.dp))
-                Button(
-                    border = buttonEdge(),
-                    onClick = {
-                        fineOffset = coarse.coerceIn(0, 2500)
-                        phase = 3
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("试听并精调") }
-                TextButton(colors = textActionColors(), onClick = {
-                    resetTest()
-                    phase = 0
-                }, modifier = Modifier.fillMaxWidth()) { Text("重新测量") }
             }
-            else -> FineTune(
-                compactHeight = compactHeight, offset = fineOffset,
-                onOffsetChange = { fineOffset = it.coerceIn(0, 2500) },
-                startUs = clickStartUs, beatUs = clickBeatUs
-            )
         }
+    }
+    if (saving) {
+        SaveDevicePresetDialog(devices = store.devices(), onSave = { apply(it) }, onDismiss = { saving = false })
     }
 }
 
+/** 固定在计划时刻闪光，补偿只改变播放器的音频时间轴。 */
 @Composable
-private fun FineTune(
-    compactHeight: Boolean, offset: Int, onOffsetChange: (Int) -> Unit,
-    startUs: Long, beatUs: Long
-) {
-    val pulse = remember { Animatable(0f) }
-    val scope = rememberCoroutineScope()
-    val offsetState = rememberUpdatedState(offset)
-
-    // 第 k 拍的闪光时刻 = 拍点（声音应到耳朵的时刻）+ 当前偏移
-    LaunchedEffect(startUs, beatUs) {
-        if (startUs == 0L) return@LaunchedEffect
-        var k = 0L
+private fun Pulse(startUs: Long, short: Boolean) {
+    val pulse = remember { mutableFloatStateOf(0f) }
+    val accent = remember { mutableStateOf(false) }
+    LaunchedEffect(startUs) {
         while (true) {
-            val target = startUs + k * beatUs + offsetState.value * 1000L
-            val wait = (target - Clock.nowUs()) / 1000
-            if (wait < -50) {
-                k++
-                continue
+            withFrameNanos {
+                val elapsed = Clock.nowUs() - startUs
+                accent.value = elapsed >= 0 && elapsed / 1_000_000L % 4 == 0L
+                pulse.floatValue = if (elapsed < 0) 0f else
+                    (1f - (elapsed % 1_000_000L) / 220_000f).coerceAtLeast(0f)
             }
-            if (wait > 0) delay(wait)
-            scope.launch {
-                pulse.snapTo(1f)
-                pulse.animateTo(0f, tween(durationMillis = 320))
-            }
-            k++
         }
     }
-
-    val light = MaterialTheme.colorScheme.primary
-    val panel = MaterialTheme.colorScheme.surface
-    val neutral = inkFor(panel)
-    val outlinePulse = contrast(light, panel) < 3f
-    SheetColumns(
-        first = {
-            Surface(shape = MaterialTheme.shapes.large, color = panel) {
-                Column(
-                    Modifier.fillMaxWidth().padding(12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Canvas(Modifier.size(if (compactHeight) 96.dp else 152.dp)) {
-                        val r = size.minDimension / 2f
-                        drawCircle(neutral.copy(alpha = 0.32f), r * 0.92f, style = Stroke(2.dp.toPx()))
-                        if (pulse.value > 0f) {
-                            val radius = r * 0.92f * pulse.value
-                            drawCircle(light, radius)
-                            if (outlinePulse) drawCircle(neutral, radius, style = Stroke(1.dp.toPx()))
-                        }
-                    }
-                    Text("拍声晚于闪光就按 ＋，早了就按 −。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-        },
-        second = {
-            Panel(inset = 14.dp) {
-                OffsetStepper(
-                    label = "延迟补偿", value = offset, onValueChange = onOffsetChange,
-                    signed = false, max = 2500, smallStep = 10, bigStep = 100
-                )
-            }
-            SupportingText("调到闪光和拍声同时出现，再把数值填进「设备设置」。", Modifier.padding(top = 10.dp))
+    val colors = MaterialTheme.colorScheme
+    val light = colors.legible(colors.primary)
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.size(if (short) 76.dp else 124.dp)) {
+            val radius = size.minDimension / 2 - 2.dp.toPx()
+            drawCircle(light.copy(alpha = .35f), radius, style = Stroke(2.dp.toPx()))
+            val flash = light.copy(alpha = pulse.floatValue)
+            drawCircle(flash, radius * .72f)
+            if (accent.value) drawCircle(flash, radius, style = Stroke(4.dp.toPx()))
         }
-    )
+    }
 }

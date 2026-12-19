@@ -1,10 +1,33 @@
 package com.isshoniband.v2.ui
 
 import com.isshoniband.v2.sync.*
+import kotlin.math.roundToInt
 import org.junit.Assert.*
 import org.junit.Test
 
 class BeatPreviewTest {
+    @Test fun switchingPulseRatesKeepsTheCursorAndScoreBeat() {
+        for (sample in TempoSamples.four) {
+            val source = sample.copy(anchorUs = 2_330_000L, previewBeat = 3, countInBars = 1)
+            val primary = (sample.effectiveBpm * 100).roundToInt()
+            val other = if (primary * 2 <= 32500) primary * 2 else (primary + 1) / 2
+            val position = 31_720_123L
+            val first = source.withAutoTempo(primary)
+            val alternate = first.withAutoTempo(other)
+            for (grid in listOf(first, alternate, alternate.withAutoTempo(primary))) {
+                val plan = previewPlan(grid).fromCursor(position)
+                assertEquals(position, plan.positionUs)
+                assertEquals(position, plan.musicFromUs)
+                assertEquals(position, plan.clicksFromUs)
+                assertEquals(source.anchorUs, plan.grid.anchorUs)
+                assertEquals(source.previewBeat, plan.grid.previewBeat)
+                assertEquals(grid.autoBpmCenti, plan.grid.autoBpmCenti)
+            }
+            assertEquals(first, alternate.withAutoTempo(primary))
+            assertEquals(sample.autoBpmCenti, source.autoBpmCenti)
+        }
+    }
+
     @Test fun onlyTheFormalBeatStartsThePreviewClick() {
         for (bars in listOf(0, 1, 2, 4)) {
             val grid = Grid(181, 4, 2_330_000L, countInBars = bars)

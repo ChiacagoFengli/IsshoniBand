@@ -50,6 +50,22 @@ class LocalPrefs(context: Context) {
         get() = sp.getInt(KEY_METRO_GAIN, 0)
         set(v) = sp.edit().putInt(KEY_METRO_GAIN, v.coerceIn(0, 12)).apply()
 
+    // 分开保存后不再修改旧键。两种模式首次打开时都沿用升级前的选择。
+    private fun clickKey(personal: Boolean) = if (personal) "click.personal" else "click.room"
+
+    fun clickPreference(personal: Boolean): Int {
+        val previous = when {
+            sp.getBoolean(KEY_METRO_MUTED, false) -> 2
+            sp.getBoolean("clickCountOnly", false) -> 1
+            else -> 0
+        }
+        return sp.getInt(clickKey(personal), previous).coerceIn(0, 2)
+    }
+
+    fun saveClickPreference(personal: Boolean, choice: Int) {
+        sp.edit().putInt(clickKey(personal), choice.coerceIn(0, 2)).apply()
+    }
+
     var metronomeVolume: Int
         get() = sp.getInt(KEY_METRO_VOL, 100)
         set(v) = sp.edit().putInt(KEY_METRO_VOL, v.coerceIn(0, 100)).apply()
@@ -67,10 +83,6 @@ class LocalPrefs(context: Context) {
     var accentEnabled: Boolean
         get() = sp.getBoolean("accent_enabled", true)
         set(v) = sp.edit().putBoolean("accent_enabled", v).apply()
-
-    var metronomeMuted: Boolean
-        get() = sp.getBoolean(KEY_METRO_MUTED, false)
-        set(v) = sp.edit().putBoolean(KEY_METRO_MUTED, v).apply()
 
     /** 外观：0=跟随系统 1=浅色 2=深色 */
     var themeMode: Int

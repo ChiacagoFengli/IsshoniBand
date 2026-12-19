@@ -21,7 +21,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.unit.dp
 
 internal enum class Symbol {
-    Radio, Library, Sliders, Headphones, Pulse, Align, Metronome, People
+    Tools, Transfer, Radio, Library, Sliders, Headphones, Pulse, Align, Metronome, Person, People
 }
 
 /** 24 × 24 的线性图标。相邻文字负责提供无障碍标签。 */
@@ -41,6 +41,21 @@ internal fun BandIcon(
             fun path(block: Path.() -> Unit) = drawPath(Path().apply(block), tint, style = pen)
 
             when (symbol) {
+                Symbol.Tools -> {
+                    for (x in listOf(3f, 13.5f)) for (y in listOf(3f, 13.5f)) {
+                        if (x > 10f && y > 10f) {
+                            line(17.25f, 13.5f, 17.25f, 21f)
+                            line(13.5f, 17.25f, 21f, 17.25f)
+                        } else drawRoundRect(tint, Offset(x, y), Size(7.5f, 7.5f),
+                            androidx.compose.ui.geometry.CornerRadius(2f), style = pen)
+                    }
+                }
+                Symbol.Transfer -> {
+                    line(3f, 7.5f, 21f, 7.5f)
+                    line(16.5f, 3f, 21f, 7.5f)
+                    line(3f, 16.5f, 21f, 16.5f)
+                    line(3f, 16.5f, 7.5f, 21f)
+                }
                 Symbol.Radio -> {
                     drawCircle(tint, 2.3f, Offset(12f, 12f))
                     for (r in listOf(5.7f, 9.5f)) {
@@ -118,6 +133,10 @@ internal fun BandIcon(
                     line(4f, 20f, 19f, 20f)
                     line(11f, 16f, 20f, 5f)
                     line(15f, 8f, 18f, 10.5f)
+                }
+                Symbol.Person -> {
+                    ring(12f, 8f, 3.5f)
+                    drawArc(tint, 180f, 180f, false, Offset(5.5f, 14f), Size(13f, 10f), style = pen)
                 }
                 Symbol.People -> {
                     ring(9f, 8f, 3.5f)

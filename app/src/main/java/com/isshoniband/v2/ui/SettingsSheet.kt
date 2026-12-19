@@ -41,6 +41,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
+// null 为普通弹层，false 为首页单栏，true 为首页右栏。只消费一层，编辑弹窗独立。
+internal val LocalHomeSide = androidx.compose.runtime.staticCompositionLocalOf<Boolean?> { null }
+
 /** 统一的全高面板。只有正文滚动，键盘打开时完成按钮仍在顶部。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -49,20 +52,15 @@ internal fun SheetFrame(
     onDismiss: () -> Unit,
     onSave: (() -> Unit)? = null,
     canSave: Boolean = true,
+    closeLabel: String = "完成",
+    saveLabel: String = "保存",
+    preventHide: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val colors = MaterialTheme.colorScheme
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        sheetMaxWidth = 880.dp,
-        shape = RectangleShape,
-        containerColor = colors.background,
-        contentColor = colors.onBackground,
-        contentWindowInsets = { WindowInsets.safeDrawing },
-        dragHandle = null
-    ) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight().padding(horizontal = 16.dp)) {
+    val home = LocalHomeSide.current
+    val inSide = home == true
+    val frame: @Composable () -> Unit = {
+        Column(Modifier.fillMaxWidth().fillMaxHeight().padding(horizontal = if (inSide) 0.dp else if (home != null) 20.dp else 16.dp)) {
             Row(
                 Modifier.fillMaxWidth().padding(vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -72,12 +70,33 @@ internal fun SheetFrame(
                     TextButton(colors = textActionColors(), onClick = onDismiss) { Text("取消") }
                     Spacer(Modifier.width(4.dp))
                 }
-                Button(border = buttonEdge(), onClick = onSave ?: onDismiss, enabled = canSave) {
-                    Text(if (onSave == null) "完成" else "保存")
+                Button(elevation = null, border = buttonEdge(), onClick = onSave ?: onDismiss, enabled = canSave) {
+                    Text(if (onSave != null) saveLabel else if (home != null) "返回" else closeLabel)
                 }
             }
-            content()
+            androidx.compose.runtime.CompositionLocalProvider(LocalHomeSide provides null) { content() }
         }
+    }
+    if (inSide) {
+        androidx.activity.compose.BackHandler(onBack = onDismiss)
+        frame()
+        return
+    }
+    val colors = MaterialTheme.colorScheme
+    val blocked = androidx.compose.runtime.rememberUpdatedState(preventHide)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { next ->
+            next != androidx.compose.material3.SheetValue.Hidden || !blocked.value
+        }),
+        sheetMaxWidth = if (home != null) 520.dp else 880.dp,
+        shape = RectangleShape,
+        containerColor = colors.background,
+        contentColor = colors.onBackground,
+        contentWindowInsets = { WindowInsets.safeDrawing },
+        dragHandle = null
+    ) {
+        frame()
     }
 }
 
@@ -87,12 +106,15 @@ internal fun SettingsSheet(
     onDismiss: () -> Unit,
     onSave: (() -> Unit)? = null,
     canSave: Boolean = true,
+    closeLabel: String = "完成",
+    saveLabel: String = "保存",
+    preventHide: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    SheetFrame(title, onDismiss, onSave, canSave) {
+    SheetFrame(title, onDismiss, onSave, canSave, closeLabel, saveLabel, preventHide) {
         ScrollColumn(
             Modifier.weight(1f).fillMaxWidth(), Modifier.padding(top = 6.dp, bottom = 24.dp),
-            content = content
+            outer = ScrollGutter, content = content
         )
     }
 }
@@ -183,7 +205,8 @@ internal fun NameDialog(
     detail: String,
     placeholder: String,
     onSave: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    nameLabel: String = "预设名"
 ) {
     var name by remember { mutableStateOf("") }
     AlertDialog(
@@ -196,13 +219,13 @@ internal fun NameDialog(
                 OutlinedTextField(
                     colors = fieldColors(),
                     value = name, onValueChange = { name = it },
-                    modifier = Modifier.fillMaxWidth(), label = { Text("预设名") },
+                    modifier = Modifier.fillMaxWidth(), label = { Text(nameLabel) },
                     placeholder = { Text(placeholder) }, singleLine = true
                 )
             }
         },
         confirmButton = {
-            Button(border = buttonEdge(), onClick = { onSave(name.trim()) }, enabled = name.isNotBlank()) { Text("保存") }
+            Button(elevation = null, border = buttonEdge(), onClick = { onSave(name.trim()) }, enabled = name.isNotBlank()) { Text("保存") }
         },
         dismissButton = { TextButton(colors = textActionColors(), onClick = onDismiss) { Text("取消") } }
     )

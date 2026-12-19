@@ -55,8 +55,8 @@ class ScorePointTest {
     }
 
     @Test fun longSongFractionalBeatsNeverSnapIntoPreviousBar() {
-        for (tempo in listOf(11973, 18100, 3000, 6011, 32500, 3267, 3300, 3175)) for (meter in 1..12) {
-            val grid = g.withAutoTempo(tempo).copy(beatsPerBar = meter)
+        for (tempo in TempoSamples.four + listOf(Grid(bpm = RoomBpmRange.first), Grid(bpm = RoomBpmRange.last))) for (meter in 1..12) {
+            val grid = tempo.copy(countInBars = g.countInBars, beatsPerBar = meter)
             for (index in listOf(0L, 1L, 3L, 10L, 120L, 127L, 154L, 312L, 9999L)) {
                 val mark = SongBookmark("b", 0, bar = index.toInt() + 1, beat = 1)
                 val target = mark.exactUs(grid)

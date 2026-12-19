@@ -3,6 +3,10 @@ package com.isshoniband.v2.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.indication
+import androidx.compose.foundation.clickable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -55,28 +59,32 @@ import com.isshoniband.v2.sync.RoomPlan
 import com.isshoniband.v2.sync.Session
 import kotlin.math.ceil
 
-private data class BeatReading(val active: Int, val caption: String)
+internal data class BeatReading(val active: Int, val caption: String)
 
 /** 和音频共用 Grid。首拍前可以已经有音乐，界面不显示负小节。 */
-private fun readBeat(plan: RoomPlan, now: Double): BeatReading {
+internal fun readBeat(plan: RoomPlan, now: Double, timeMode: Boolean = false): BeatReading {
     val grid = plan.grid
     val beat = grid.beatIndexAtOrBefore(now)
     val turn = if (plan.loop == null) 0L else plan.turnAt(com.isshoniband.v2.sync.Clock.nowUs().toDouble())
     val music = plan.nominalEntry(turn)
     val started = plan.isPlaying && now >= plan.turnStart(turn)
     val hits = started && plan.clickAllowed(grid.beatTimeUs(beat), turn)
-    val active = if (hits) grid.posInBar(beat) else -1
+    // 单拍只有一个灯，亮一小段再熄灭，下一拍才能看出跳动。
+    val lit = !grid.singleBeat || now - grid.beatTimeUs(beat) < minOf(105_000.0, grid.beatUs * .5)
+    val active = if (hits && lit) grid.posInBar(beat) else -1
     val caption = when {
         plan.state == PlanState.STOPPED -> "已停止"
-        plan.state == PlanState.PAUSED -> "已暂停"
+        plan.state == PlanState.PAUSED -> if (timeMode) "已暂停 · ${fmtTime(now.coerceAtLeast(0.0))}" else "已暂停"
         !started -> "准备起拍"
         !grid.active -> "节拍器已关"
-        now < music || (hits && beat < 0 && grid.countInBars > 0 && plan.loop == null) -> {
+        now < music || (hits && beat < 0 && grid.totalCountInBeats > 0 && plan.loop == null) -> {
             val entry = if (now < music) music else grid.anchorUs
             val left = ceil((entry - now - 1.0) / grid.beatUs).toInt().coerceAtLeast(1)
             "预备 · $left 拍"
         }
+        timeMode -> "练习 · ${fmtTime(now.coerceAtLeast(0.0))}"
         beat < 0 -> "前奏"
+        grid.singleBeat -> "第 ${beat + 1} 拍"
         else -> "第 ${beat / grid.beatsPerBar.coerceAtLeast(1) + 1} 小节"
     }
     return BeatReading(active, caption)
@@ -90,28 +98,35 @@ internal fun BeatDeck(
     onToggleAccent: () -> Unit,
     landscape: Boolean,
     isHost: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    embeddedControls: Boolean = false,
+    metronomeOnly: Boolean = false
 ) {
     // 进度条每秒刷新约 30 次。只在拍点或阶段变化时重画面板。
-    val reading by remember(plan, position) {
-        derivedStateOf(structuralEqualityPolicy()) { readBeat(plan, position.doubleValue) }
+    var timeMode by rememberSaveable(metronomeOnly) { mutableStateOf(metronomeOnly) }
+    val reading by remember(plan, position, timeMode) {
+        derivedStateOf(structuralEqualityPolicy()) { readBeat(plan, position.doubleValue, timeMode) }
     }
     val colors = MaterialTheme.colorScheme
     Surface(modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge, color = colors.surface) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val pinned = landscape && constraints.hasBoundedHeight
+            val pinned = embeddedControls && constraints.hasBoundedHeight
             val short = pinned && maxHeight < 285.dp
             val inset = if (maxWidth < 276.dp || short) 12.dp else 20.dp
             val compact = maxWidth < 280.dp || short
             val compactTransport = short || maxWidth < 264.dp
             val maxPadDiameter = when {
                 !pinned -> 62.dp
+                maxHeight > 580.dp -> 110.dp
                 short -> (maxHeight - 185.dp).coerceIn(26.dp, 52.dp)
                 else -> (maxHeight - 235.dp).coerceIn(50.dp, 82.dp)
             }
             val caption: @Composable () -> Unit = {
                 Row(
-                    Modifier.fillMaxWidth().besideNavigationCapsule(roomDeck = true),
+                    Modifier.fillMaxWidth().then(if (pinned && landscape) Modifier.besideNavigationCapsule(roomDeck = true) else Modifier)
+                        .clip(CircleShape).clickable(enabled = plan.isPlaying && plan.grid.active,
+                            onClickLabel = if (!timeMode) "显示时间" else if (plan.grid.singleBeat) "显示拍数" else "显示小节") { timeMode = !timeMode }
+                        .heightIn(min = if (pinned && !landscape) 44.dp else 28.dp),
                     horizontalArrangement = if (landscape) Arrangement.End else Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -134,23 +149,23 @@ internal fun BeatDeck(
                     .padding(top = if (landscape) 0.dp else 18.dp, bottom = if (short) 12.dp else 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                if (landscape) caption()
+                if (pinned || landscape) caption()
                 if (pinned) Spacer(Modifier.weight(0.6f))
                 TempoRow(
-                    bpm = plan.grid.tempoLabel, active = plan.grid.active,
+                    bpm = plan.grid.tempoLabel, active = plan.grid.active, single = plan.grid.singleBeat,
                     accentEnabled = accentEnabled, onToggle = onToggleAccent, compact = compact
                 )
                 if (pinned) Spacer(Modifier.weight(1f)) else Spacer(Modifier.height(14.dp))
                 BeatPads(
                     count = plan.grid.beatsPerBar.coerceIn(1, 12),
                     active = reading.active,
-                    accentEnabled = plan.grid.active && accentEnabled,
+                    accentEnabled = !plan.grid.singleBeat && plan.grid.active && accentEnabled,
                     maxDiameter = maxPadDiameter
                 )
                 if (pinned) Spacer(Modifier.weight(1.5f)) else Spacer(Modifier.height(16.dp))
-                if (landscape) {
+                if (pinned) {
                     TransportControls(isHost, plan.isPlaying, compact = compactTransport)
-                } else {
+                } else if (!landscape) {
                     caption()
                 }
             }
@@ -159,7 +174,7 @@ internal fun BeatDeck(
 }
 
 @Composable
-private fun TempoRow(bpm: String, active: Boolean, accentEnabled: Boolean, onToggle: () -> Unit, compact: Boolean) {
+private fun TempoRow(bpm: String, active: Boolean, single: Boolean, accentEnabled: Boolean, onToggle: () -> Unit, compact: Boolean) {
     val colors = MaterialTheme.colorScheme
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val density = LocalDensity.current
@@ -187,6 +202,11 @@ private fun TempoRow(bpm: String, active: Boolean, accentEnabled: Boolean, onTog
                         modifier = Modifier.alignByBaseline(), maxLines = 1
                     )
                 }
+            }
+            if (single) {
+                Text("单拍", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant,
+                    modifier = Modifier.background(colors.surfaceVariant, CircleShape).padding(14.dp, 8.dp))
+                return@Row
             }
             val tint = if (accentEnabled) colors.onSecondary else colors.onSurface
             val press = remember { MutableInteractionSource() }
@@ -231,52 +251,65 @@ private fun TempoRow(bpm: String, active: Boolean, accentEnabled: Boolean, onTog
     }
 }
 
+internal fun beatPadRowCount(count: Int, widthDp: Float, maxDiameterDp: Float): Int =
+    if (count >= 7 && widthDp / count < 32f && maxDiameterDp >= 48f) 2 else 1
+
 @Composable
 internal fun BeatPads(count: Int, active: Int, accentEnabled: Boolean, maxDiameter: Dp) {
     val colors = MaterialTheme.colorScheme
     val primaryEdge = colors.needsEdge(colors.primary)
     val secondaryEdge = colors.needsEdge(colors.secondary, colors.surfaceVariant)
     val firstNumber = colors.legible(colors.secondary, colors.surfaceVariant)
-    val description = if (active >= 0) "第 ${active + 1} 拍，共 $count 拍" else "每小节 $count 拍"
+    val description = if (count == 1) "单拍" else if (active >= 0) "第 ${active + 1} 拍，共 $count 拍" else "每小节 $count 拍"
     BoxWithConstraints(
         modifier = Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = description },
         contentAlignment = Alignment.Center
     ) {
-        val cell = minOf(maxWidth / count, maxDiameter * 1.26f)
+        // 一行放不下可读的两位数字时，按顺序分两行。每行的拍点同样大，尾行居中。
+        val rows = beatPadRowCount(count, maxWidth.value, maxDiameter.value)
+        val columns = (count + rows - 1) / rows
+        val cell = minOf(maxWidth / columns, maxDiameter * 1.26f / rows)
         val diameter = cell * 0.79f
-        val digit = with(LocalDensity.current) { (diameter * if (count > 9) 0.36f else 0.45f).toSp() }
-        Row(Modifier.widthIn(max = cell * count).fillMaxWidth()) {
-            repeat(count) { index ->
-                val current = index == active
-                val first = accentEnabled && index == 0
-                Box(Modifier.weight(1f).height(cell * 0.96f), contentAlignment = Alignment.Center) {
-                    Canvas(Modifier.size(cell * 0.96f)) {
-                        val radius = diameter.toPx() / 2f
-                        if (current) {
-                            drawCircle(colors.primary, radius)
-                            if (primaryEdge) drawCircle(colors.outline, radius, style = Stroke(1.dp.toPx()))
-                            drawCircle(colors.primary, radius * 1.15f, style = Stroke(1.dp.toPx()))
-                        } else {
-                            drawCircle(colors.surfaceVariant, radius)
-                            if (first) {
-                                val width = minOf(2.dp.toPx(), radius * 0.22f)
-                                if (secondaryEdge) {
-                                    drawCircle(colors.outline, radius - width / 2f, style = Stroke(width + 1.6.dp.toPx()))
+        val digit = with(LocalDensity.current) { (diameter * if (count > 9) 0.38f else 0.45f).toSp() }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            repeat(rows) { row ->
+                val firstIndex = row * columns
+                val inRow = minOf(columns, count - firstIndex)
+                Row(Modifier.width(cell * inRow)) {
+                    repeat(inRow) { offset ->
+                        val index = firstIndex + offset
+                        val current = index == active
+                        val first = accentEnabled && index == 0
+                        Box(Modifier.weight(1f).height(cell * 0.96f), contentAlignment = Alignment.Center) {
+                            Canvas(Modifier.size(cell * 0.96f)) {
+                                val radius = diameter.toPx() / 2f
+                                if (current) {
+                                    drawCircle(colors.primary, radius)
+                                    if (primaryEdge) drawCircle(colors.outline, radius, style = Stroke(1.dp.toPx()))
+                                    drawCircle(colors.primary, radius * 1.15f, style = Stroke(1.dp.toPx()))
+                                } else {
+                                    drawCircle(colors.surfaceVariant, radius)
+                                    if (first) {
+                                        val width = minOf(2.dp.toPx(), radius * 0.22f)
+                                        if (secondaryEdge) {
+                                            drawCircle(colors.outline, radius - width / 2f, style = Stroke(width + 1.6.dp.toPx()))
+                                        }
+                                        drawCircle(colors.secondary, radius - width / 2f, style = Stroke(width))
+                                    }
                                 }
-                                drawCircle(colors.secondary, radius - width / 2f, style = Stroke(width))
+                            }
+                            if (count > 1 && diameter >= 17.dp) {
+                                Text(
+                                    (index + 1).toString(), maxLines = 1,
+                                    color = when {
+                                        current -> colors.onPrimary
+                                        first -> firstNumber
+                                        else -> colors.onSurfaceVariant
+                                    },
+                                    fontSize = digit, lineHeight = digit * 1.1f, fontWeight = FontWeight.Bold
+                                )
                             }
                         }
-                    }
-                    if (diameter >= 17.dp) {
-                        Text(
-                            (index + 1).toString(), maxLines = 1,
-                            color = when {
-                                current -> colors.onPrimary
-                                first -> firstNumber
-                                else -> colors.onSurfaceVariant
-                            },
-                            fontSize = digit, lineHeight = digit * 1.1f, fontWeight = FontWeight.Bold
-                        )
                     }
                 }
             }

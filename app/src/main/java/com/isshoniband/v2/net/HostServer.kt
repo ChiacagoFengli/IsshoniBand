@@ -1,5 +1,7 @@
 package com.isshoniband.v2.net
 
+import com.isshoniband.v2.sync.MAX_OUTPUT_LEAD_MS
+
 import android.util.Log
 import java.net.ServerSocket
 import java.net.Socket
@@ -13,12 +15,21 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class HostServer(
     private val hostName: String,
-    private val roomName: String,
-    private val listener: Listener
+    roomName: String,
+    private val listener: Listener,
+    private val currentSongId: () -> String = { "" },
+    private val info: (String) -> Unit = { text -> Log.i(TAG, text) }
 ) {
 
+    @Volatile private var roomName = roomName
+
+    fun rename(title: String) {
+        roomName = title
+        broadcastMembers()
+    }
+
     interface Listener {
-        fun onMembersChanged(members: List<MemberInfo>)
+        fun onMembersChanged(members: List<MemberInfo>): Long
         fun onClientMessage(fromId: String, msg: Msg)
         fun onLog(text: String)
     }
@@ -31,6 +42,8 @@ class HostServer(
     @Volatile private var hostTrackName = ""
     @Volatile private var hostEndUs = 0L
     @Volatile private var hostLocated = false
+    @Volatile private var hostReview = false
+    private val roomId = java.util.UUID.randomUUID().toString()
 
     /** 新成员加入（或重连）时补发的当前状态，由 Session 提供 */
     @Volatile
@@ -47,7 +60,10 @@ class HostServer(
         @Volatile var trackName: String,
         @Volatile var ready: Boolean = false,
         @Volatile var endUs: Long = 0L,
-        @Volatile var located: Boolean = false
+        @Volatile var located: Boolean = false,
+        @Volatile var review: Boolean = false,
+        @Volatile var songId: String = "",
+        @Volatile var leadMs: Int = 0
     ) {
         fun readLoop() {
             while (true) {
@@ -71,7 +87,7 @@ class HostServer(
         val server = socket ?: return false
         serverSocket = server
         port = server.localPort
-        Log.i(TAG, "监听 $port")
+        info("监听 $port")
 
         acceptThread = Thread({
             while (true) {
@@ -99,28 +115,37 @@ class HostServer(
                 conn.link.close()
                 return@Thread
             }
-            val response = join.joinResponse(roomName, id)
+            val response = join.joinResponse(roomName, id).copy(roomId = roomId)
             conn.name = join.name.ifBlank { "成员" }
+            conn.leadMs = join.outputLeadMs.coerceIn(0, MAX_OUTPUT_LEAD_MS)
             if (serverSocket !== server || !conn.link.write(response) || response.type != MsgType.ACCEPTED) {
                 if (response.type == MsgType.REJECTED) listener.onLog("${conn.name} 的版本不一致，已拒绝")
                 conn.link.close()
                 return@Thread
             }
-            clients[id] = conn
-            if (serverSocket !== server) {
-                clients.remove(id)
-                conn.link.close()
-                return@Thread
+            // 先送曲目标识和计划。并发广播只能排到初始快照之后。
+            synchronized(conn.link) {
+                clients[id] = conn
+                if (serverSocket !== server || initialMessages?.invoke()?.any { !conn.link.write(it) } == true) {
+                    clients.remove(id)
+                    conn.link.close()
+                    return@Thread
+                }
             }
             listener.onLog("${conn.name} 加入了房间")
-            Log.i(TAG, "客户端加入 ${conn.id} (${conn.name})")
-            runCatching {
-                initialMessages?.invoke()?.forEach { conn.link.write(it) }
-            }
+            info("客户端加入 ${conn.id}")
             broadcastMembers()
             conn.readLoop()
-            Log.i(TAG, "客户端读循环结束 ${conn.id}")
+            info("客户端读循环结束 ${conn.id}")
         }, "band-client-$id").start()
+    }
+
+    /** 地址和身份只来自已完成同版握手的连接。 */
+    internal fun sharedBy(id: String, incoming: ShareListing): ShareListing? {
+        val peer = clients[id] ?: return null
+        if (incoming.song) return null
+        return incoming.copy(owner = id, author = peer.name.take(60),
+            address = peer.socket.inetAddress.hostAddress ?: return null).validated()
     }
 
     fun membersSnapshot(): List<MemberInfo> = buildList {
@@ -130,37 +155,47 @@ class HostServer(
                 name = hostName,
                 trackName = hostTrackName,
                 ready = true,
-                endUs = hostEndUs, located = hostLocated
+                endUs = hostEndUs, located = hostLocated, review = hostReview
             )
         )
+        val song = currentSongId()
         clients.values.forEach { c ->
-            add(MemberInfo(c.id, c.name, c.trackName, c.ready, c.endUs, c.located))
+            if (c.songId == song) add(MemberInfo(c.id, c.name, c.trackName, c.ready, c.endUs, c.located, c.review))
+            else add(MemberInfo(c.id, c.name, ready = c.ready))
         }
     }
 
-    fun updateHostTrack(trackName: String, endUs: Long, located: Boolean) {
+    fun updateHostTrack(trackName: String, endUs: Long, located: Boolean, review: Boolean = false) {
+        hostReview = review
         hostLocated = located
         hostTrackName = trackName
         hostEndUs = endUs
         broadcastMembers()
     }
 
-    fun updateTrack(id: String, trackName: String, endUs: Long, ready: Boolean, located: Boolean) {
+    fun maxOutputLeadMs(): Int = clients.values.maxOfOrNull { it.leadMs } ?: 0
+
+    fun updateTrack(id: String, report: Msg) {
         val c = clients[id] ?: return
-        if (c.trackName == trackName && c.endUs == endUs && c.ready == ready && c.located == located) return
-        c.located = located
-        c.trackName = trackName
-        c.endUs = endUs
-        c.ready = ready
+        c.leadMs = report.outputLeadMs.coerceIn(0, MAX_OUTPUT_LEAD_MS)
+        if (report.songId != currentSongId()) return
+        if (c.songId == report.songId && c.trackName == report.trackName && c.endUs == report.endUs &&
+            c.ready == report.ready && c.located == report.located && c.review == report.review) return
+        c.trackName = report.trackName
+        c.endUs = report.endUs.coerceAtLeast(0)
+        c.ready = report.ready
+        c.located = report.located
+        c.review = report.review
+        c.songId = report.songId
         broadcastMembers()
     }
 
     @Synchronized
     fun broadcastMembers() {
         val members = membersSnapshot()
-        listener.onMembersChanged(members)
+        val endUs = listener.onMembersChanged(members)
         // 先发完这一版快照，再处理失联成员，避免嵌套广播把旧名单送到最后。
-        val message = Msg(type = MsgType.MEMBERS, from = "host", members = members)
+        val message = Msg(type = MsgType.MEMBERS, from = "host", name = roomName, members = members, endUs = endUs, songId = currentSongId())
         val failed = clients.values.toList().filterNot { it.link.write(message) }
         failed.forEach { disconnect(it.id) }
     }
@@ -182,14 +217,14 @@ class HostServer(
 
     private fun disconnect(id: String) {
         val c = clients.remove(id) ?: return
-        Log.i(TAG, "客户端断开 $id (${c.name})")
+        info("客户端断开 $id")
         c.link.close()
         listener.onLog("${c.name} 离开了房间")
         broadcastMembers()
     }
 
-    fun stop() {
-        Log.i(TAG, "关闭房间")
+    fun stop(announceEnd: Boolean = false) {
+        info("关闭房间")
         try {
             serverSocket?.close()
         } catch (_: Exception) {
@@ -202,8 +237,27 @@ class HostServer(
             }
         }
         acceptThread = null
-        clients.values.toList().forEach { it.link.close() }
+        val peers = clients.values.toList()
         clients.clear()
+        if (!announceEnd || peers.isEmpty()) {
+            peers.forEach { it.link.close() }
+            return
+        }
+        // 只在主机明确结束时通知成员。慢连接不能卡住主线程或拖住其他手机。
+        val pending = java.util.concurrent.CountDownLatch(peers.size)
+        peers.forEach { peer ->
+            Thread({
+                try {
+                    peer.link.write(Msg(MsgType.ROOM_ENDED, from = "host"))
+                } finally {
+                    peer.link.close()
+                    pending.countDown()
+                }
+            }, "band-end-${peer.id}").start()
+        }
+        Thread({
+            if (!pending.await(1, java.util.concurrent.TimeUnit.SECONDS)) peers.forEach { it.link.close() }
+        }, "band-end-timeout").start()
     }
 
     private companion object {

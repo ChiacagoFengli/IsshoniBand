@@ -32,12 +32,14 @@ private fun stickHeight(distance: Float, boost: Float): Float {
 @Composable
 internal fun BeatDock(
     grid: Grid, peaks: FloatArray, offsetMs: Int, position: Long, end: Long,
-    playing: Boolean, height: Dp, onPick: (Long) -> Unit
+    playing: Boolean, height: Dp, onDragStart: () -> Unit, onPick: (Long) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val ink = colors.legible(colors.primary)
-    val marker = colors.legible(colors.secondary)
+    val ink = colors.primary
+    val marker = colors.secondary
+    val waveform = colors.legible(ink).copy(alpha = .53f)
     val pick by rememberUpdatedState(onPick)
+    val dragStart by rememberUpdatedState(onDragStart)
     BoxWithConstraints(Modifier.fillMaxWidth().height(height)) {
         val half = visibleHalf(maxWidth.value)
         val lens = remember(half) { BeatLens(half) }
@@ -62,7 +64,7 @@ internal fun BeatDock(
             return when {
                 time < -30_000_000.0 || time >= end -> colors.onSurface.copy(alpha = .14f)
                 i == focus.roundToInt() -> ink
-                grid.posInBar(window + i) == 0 -> marker
+                grid.isDownbeat(window + i) -> marker
                 else -> colors.onSurfaceVariant.copy(alpha = .52f)
             }
         }
@@ -73,7 +75,7 @@ internal fun BeatDock(
                 for (i in wave.indices) {
                     val h = maxOf(1.dp.toPx(), wave[i] * center.y * .88f)
                     val x = (i + .5f) * size.width / columns
-                    drawLine(ink.copy(alpha = .53f), Offset(x, center.y - h), Offset(x, center.y + h), 1.4.dp.toPx())
+                    drawLine(waveform, Offset(x, center.y - h), Offset(x, center.y + h), 1.4.dp.toPx())
                 }
                 for (i in -half..half) {
                     val x = lens.tick(i).toFloat() * size.width
@@ -105,6 +107,7 @@ internal fun BeatDock(
                                     if (delta.getDistance() > slop) {
                                         if (abs(delta.y) >= abs(delta.x)) break
                                         dragging = true
+                                        dragStart()
                                     }
                                 }
                                 val i = index(change.position.x)
@@ -130,8 +133,13 @@ internal fun BeatDock(
                     val gap = abs(lens.tick(i) - lens.tick(if (i < 0) i + 1 else i - 1)).toFloat() * size.width
                     val width = if (hot) min((5 + zoom * 2).dp.toPx(), gap * .85f)
                         else min(3.dp.toPx(), gap * .46f)
-                    drawLine(tickColor(i), Offset(x, center.y - h), Offset(x, center.y + h),
-                        width, StrokeCap.Round)
+                    val color = tickColor(i)
+                    val from = Offset(x, center.y - h)
+                    val to = Offset(x, center.y + h)
+                    if ((color == ink || color == marker) && colors.needsEdge(color)) {
+                        drawLine(colors.outline, from, to, width + 1.5.dp.toPx(), StrokeCap.Round)
+                    }
+                    drawLine(color, from, to, width, StrokeCap.Round)
                 }
             }
         }

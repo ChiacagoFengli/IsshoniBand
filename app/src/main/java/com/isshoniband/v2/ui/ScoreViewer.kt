@@ -8,13 +8,17 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import android.app.Activity
 import android.content.ContextWrapper
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Surface
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -50,6 +54,8 @@ internal fun ScoreViewer(
     gestures: Set<ScoreGesture>,
     onExit: () -> Unit,
     playback: ScorePlayback,
+    mediaSong: String = "",
+    marks: (@Composable () -> Unit)? = null,
     menu: @Composable (close: () -> Unit) -> Unit
 ) {
     val context = LocalContext.current
@@ -59,19 +65,39 @@ internal fun ScoreViewer(
     }
     val view = LocalView.current
     val owner = LocalLifecycleOwner.current
-    var visible by remember { mutableStateOf(false) }
+    var visible by remember(file) { mutableStateOf(file != null && !SoftwarePrefs.startFullscreen) }
+    var marksOpen by remember(file, playback.bookmarks.songId, marks != null, playback.independent) { mutableStateOf(false) }
+    val store = remember(context) { com.isshoniband.v2.prefs.PresetStore(context) }
+    var framing by remember(file, mediaSong) { mutableStateOf(
+        if (file == null) VideoFraming() else VideoFraming.read(store.frame(file, mediaSong))
+    ) }
+    var candidate by remember(file, mediaSong) { mutableStateOf<VideoFraming?>(null) }
+    var extent by remember { mutableStateOf(IntSize.Zero) }
+    var mediaAspect by remember(file) { mutableFloatStateOf(16f / 9f) }
+    var mediaSize by remember(file) { mutableStateOf(IntSize.Zero) }
+    val framingNow = candidate ?: framing
+    val adjust = { candidate = framing; marksOpen = false }
     var active by remember { mutableStateOf(false) }
     var buttons by remember { mutableStateOf(true) }
     var lastAction by remember { mutableIntStateOf(0) }
     fun showButtons() { buttons = true; lastAction++ }
-    val close = remember { { visible = false; showButtons() } }
-    LaunchedEffect(buttons, lastAction, visible, active) {
-        if (active && buttons && !visible) {
-            kotlinx.coroutines.delay(3000)
+    val close = { visible = false; marksOpen = false; showButtons() }
+    val timeout = SoftwarePrefs.controlsSeconds
+    val dragging = playback.seek.preview != null
+    LaunchedEffect(buttons, lastAction, visible, active, marksOpen, candidate != null, timeout, dragging) {
+        if (active && buttons && !dragging && !visible && !marksOpen && candidate == null && timeout > 0) {
+            kotlinx.coroutines.delay(timeout * 1000L)
             buttons = false
         }
     }
-    BackHandler { if (visible) close() else onExit() }
+    BackHandler {
+        when {
+            candidate != null -> candidate = null
+            marksOpen -> { marksOpen = false; showButtons() }
+            !visible && file != null -> visible = true
+            else -> onExit()
+        }
+    }
     DisposableEffect(activity, view, owner) {
         val orientation = activity.requestedOrientation
         val controller = WindowCompat.getInsetsController(activity.window, view)
@@ -81,7 +107,9 @@ internal fun ScoreViewer(
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(bars)
         }
-        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        // 视频优先横屏。系统未切换方向时按实际可用窗口排版。
+        if (!activity.isInMultiWindowMode)
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         hideBars()
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -101,54 +129,155 @@ internal fun ScoreViewer(
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
-        val panel = (320 * LocalDensity.current.fontScale.coerceIn(1f, 1.3f)).dp
-            .coerceAtMost(maxWidth * 0.62f)
-        val inset by animateDpAsState(if (visible) panel else 0.dp, tween(210), label = "score panel")
-        Box(
-            Modifier.fillMaxSize().padding(start = inset).displayCutoutPadding(),
-            contentAlignment = Alignment.Center
-        ) {
-            if (file == null) SampleScore()
-            else if (active) key(file) { VideoScore(file, timelineUs, playing, offsetUs) }
+        val font = LocalDensity.current.fontScale
+        val layout = scoreLayout(maxWidth.value, maxHeight.value, font)
+        val panel = layout.menu.dp
+        val sidebar = visible && candidate == null
+        val inset = if (sidebar) panel else 0.dp
+        val stage = Modifier.fillMaxSize()
+            .padding(start = if (layout.side) inset else 0.dp, bottom = if (layout.side) 0.dp else inset)
+            .displayCutoutPadding().clipToBounds()
+        Box(stage.onSizeChanged { extent = it }, contentAlignment = Alignment.Center) {
+            // 用原始画面计算平移边界，黑边不参与缩放。
+            Box(Modifier.aspectRatio(mediaAspect).onSizeChanged { mediaSize = it }.graphicsLayer {
+                scaleX = framingNow.zoom
+                scaleY = framingNow.zoom
+                translationX = size.width * framingNow.x
+                translationY = size.height * framingNow.y
+            }, contentAlignment = Alignment.Center) {
+                if (file == null) SampleScore()
+                else if (active) key(file) { VideoScore(file, timelineUs, playing, offsetUs) { mediaAspect = it } }
+            }
         }
-        // The transparent input layer keeps TextureView out of touch handling.
-        Box(Modifier.matchParentSize().then(
-            if (visible) Modifier.pointerInput(Unit) { detectTapGestures { close() } }
-            else Modifier.scoreInput(gestures, onTap = { if (buttons) buttons = false else showButtons() }) {
+        // 画面调整、书签和普通看谱各自接管手势，不在切换布局时销毁视频解码器。
+        val input = when {
+            candidate != null -> Modifier.pointerInput(file) {
+                detectTransformGestures { focus, pan, zoom, _ ->
+                    val origin = Offset((extent.width - mediaSize.width) * .5f, (extent.height - mediaSize.height) * .5f)
+                    candidate = candidate?.change(mediaSize, focus - origin, pan, zoom)
+                }
+            }
+            marksOpen -> Modifier.pointerInput(Unit) { detectTapGestures { marksOpen = false; showButtons() } }
+            sidebar -> Modifier // 分栏下只允许用明确的全屏按钮进入全屏。
+            else -> Modifier.scoreInput(gestures, onTap = { if (buttons && timeout > 0) buttons = false else showButtons() }) {
                 visible = true
                 if (file == null) Toast.makeText(context, "已识别：" + it.label, Toast.LENGTH_SHORT).show()
             }
-        ))
-        Box(Modifier.fillMaxSize().padding(start = inset)
-            .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.systemGestures))
-            .padding(horizontal = 10.dp, vertical = 6.dp), contentAlignment = Alignment.BottomEnd) {
-            if (visible) {
-                ScoreTransport(playback, playing, close)
-            } else {
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = buttons, enter = fadeIn(tween(130)), exit = fadeOut(tween(170))
-                ) {
-                    ScoreFloating(playback, playing, { showButtons() }, { visible = true })
+        }
+        Box(stage.then(input))
+        if (candidate == null && playback.trackStartUs > 0) {
+            // 等待状态独立于可自动收起的浮动按钮。
+            Box(stage.padding(10.dp), contentAlignment = Alignment.TopCenter) {
+                ScoreEntryNotice(playback)
+            }
+        }
+        Box(stage.windowInsetsPadding(WindowInsets.systemGestures)
+            .padding(horizontal = 8.dp, vertical = 4.dp), contentAlignment = Alignment.BottomEnd) {
+            when {
+                candidate != null -> {
+                    Surface(shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surface) {
+                        Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+                            SupportingText("双指缩放 · 单指移动  ${(framingNow.zoom * 100).toInt()}%")
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { candidate = null; showButtons() }) { Text("取消") }
+                                TextButton(onClick = { candidate = VideoFraming() }) { Text("还原") }
+                                Button(elevation = null, onClick = {
+                                    framing = framingNow
+                                    if (file != null) store.setFrame(file, framing.encode())
+                                    candidate = null
+                                    showButtons()
+                                }) { Text("完成") }
+                            }
+                        }
+                    }
+                }
+                sidebar -> ScoreTransport(playback, playing, close)
+                marksOpen && marks != null -> {
+                    Surface(modifier = Modifier.widthIn(max = 360.dp).heightIn(max = 400.dp),
+                        shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surface) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                TextButton(onClick = { marksOpen = false; showButtons() }) { Text("收起") }
+                            }
+                            ScrollColumn(Modifier.fillMaxWidth().weight(1f, fill = false), outer = ScrollGutter) { marks() }
+                        }
+                    }
+                }
+                buttons -> ScoreFloating(playback, playing, { showButtons() }, { visible = true },
+                    if (marks == null) null else { { marksOpen = true } })
+            }
+        }
+        if (sidebar) {
+            val placement = if (layout.side) Modifier.align(Alignment.CenterStart).fillMaxHeight().width(panel)
+                else Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(panel)
+            Box(placement.clipToBounds().background(MaterialTheme.colorScheme.surface)
+                .pointerInput(Unit) { detectTapGestures {} }.displayCutoutPadding()) {
+                CompositionLocalProvider(LocalAdjustVideo provides (if (file == null) null else adjust)) {
+                    menu(close)
                 }
             }
         }
-        if (visible || inset > 0.dp) {
-            Box(
-                Modifier.fillMaxHeight().width(panel).offset(x = inset - panel)
-                    .clipToBounds().background(MaterialTheme.colorScheme.surface)
-                    .pointerInput(Unit) { detectTapGestures {} }
-                    .displayCutoutPadding()
-            ) { menu(close) }
+    }
+}
+
+internal fun scoreEntryLabel(startUs: Double, positionUs: Double): String? {
+    if (startUs <= 0 || positionUs >= startUs) return null
+    val seconds = kotlin.math.ceil((startUs - positionUs) / 1_000_000.0)
+    return "视频将在 ${fmtTime(seconds * 1_000_000.0)} 后进入"
+}
+
+@Composable
+private fun ScoreEntryNotice(playback: ScorePlayback) {
+    val label by remember(playback) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            scoreEntryLabel(playback.trackStartUs, playback.seek.preview?.toDouble() ?: playback.position.doubleValue)
+        }
+    }
+    label?.let {
+        Text(it, color = Color.White, style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.background(Color.Black.copy(alpha = .72f), RoundedCornerShape(18.dp))
+                .padding(horizontal = 14.dp, vertical = 7.dp))
+    }
+}
+
+internal val LocalAdjustVideo = staticCompositionLocalOf<(() -> Unit)?> { null }
+
+internal data class ScoreLayout(val side: Boolean, val menu: Float)
+
+internal fun scoreLayout(w: Float, h: Float, scale: Float): ScoreLayout {
+    val target = 320f * scale.coerceIn(1f, 1.3f)
+    val side = w >= target + 245f || w >= 460f && w > h * 1.3f
+    return if (side) ScoreLayout(true, minOf(target, w * .52f))
+    else ScoreLayout(false, minOf(h * .59f, maxOf(180f, h - w * 9f / 16f)))
+}
+
+internal data class VideoFraming(val zoom: Float = 1f, val x: Float = 0f, val y: Float = 0f) {
+    fun change(size: IntSize, focal: Offset, pan: Offset, factor: Float): VideoFraming {
+        if (size.width <= 0 || size.height <= 0 || !factor.isFinite()) return this
+        val next = (zoom * factor).coerceIn(1f, 6f)
+        val ratio = next / zoom
+        val edge = (next - 1f) * .5f
+        fun axis(old: Float, focus: Float, delta: Float, span: Int) =
+            (old * ratio + (focus / span - .5f) * (1f - ratio) + delta / span).coerceIn(-edge, edge)
+        return VideoFraming(next, axis(x, focal.x, pan.x, size.width), axis(y, focal.y, pan.y, size.height))
+    }
+    fun encode() = "$zoom,$x,$y"
+    companion object {
+        fun read(raw: String?): VideoFraming {
+            val v = raw?.split(',')?.map { it.toFloatOrNull() ?: return VideoFraming() } ?: return VideoFraming()
+            if (v.size != 3 || v.any { !it.isFinite() } || v[0] !in 1f..6f) return VideoFraming()
+            val edge = (v[0] - 1f) * .5f
+            return VideoFraming(v[0], v[1].coerceIn(-edge, edge), v[2].coerceIn(-edge, edge))
         }
     }
 }
 
 @Composable
-private fun VideoScore(file: File, timelineUs: () -> Double, playing: Boolean, offsetUs: Long) {
+private fun VideoScore(file: File, timelineUs: () -> Double, playing: Boolean, offsetUs: Long, onAspect: (Float) -> Unit) {
     val clock by rememberUpdatedState(timelineUs)
     val running by rememberUpdatedState(playing)
     val offset by rememberUpdatedState(offsetUs)
-    var aspect by remember { mutableFloatStateOf(16f / 9f) }
+    val reportAspect by rememberUpdatedState(onAspect)
     var failed by remember { mutableStateOf(false) }
     val listener = remember {
         object : TextureView.SurfaceTextureListener {
@@ -156,7 +285,7 @@ private fun VideoScore(file: File, timelineUs: () -> Double, playing: Boolean, o
             override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
                 worker?.close()
                 worker = ScoreDecoder(file, Surface(texture), { clock() }, { offset }, { running },
-                    { aspect = it }, { failed = true }).also { it.start() }
+                    { if (it.isFinite() && it > 0f) reportAspect(it) }, { failed = true }).also { it.start() }
             }
 
             fun release() {
@@ -175,11 +304,11 @@ private fun VideoScore(file: File, timelineUs: () -> Double, playing: Boolean, o
     }
     DisposableEffect(listener) { onDispose { listener.release() } }
     if (failed) {
-        Text("无法显示这段视频，按返回键回到排练房", color = Color.White)
+        Text("这段视频无法显示，请检查文件或更换分轨。", color = Color.White)
     } else {
         AndroidView(
             factory = { TextureView(it).apply { surfaceTextureListener = listener } },
-            modifier = Modifier.aspectRatio(aspect)
+            modifier = Modifier.fillMaxSize()
         )
     }
 }

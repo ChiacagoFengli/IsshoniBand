@@ -44,13 +44,14 @@ class PcmRingBuffer(private val capacityFrames: Int, private val channels: Int) 
         }
 
     /** 读取，返回实际读取的帧数 */
-    fun read(dst: ShortArray, maxFrames: Int): Int =
+    fun read(dst: ShortArray, maxFrames: Int, advanceFrames: Int = maxFrames): Int =
         synchronized(lock) {
             val n = minOf(maxFrames, filled)
             if (n <= 0) {
                 return@synchronized 0
             }
             var remaining = n
+            val begin = readFrame
             var dstFrame = 0
             while (remaining > 0) {
                 val chunk = minOf(remaining, capacityFrames - readFrame)
@@ -63,7 +64,10 @@ class PcmRingBuffer(private val capacityFrames: Int, private val channels: Int) 
                 dstFrame += chunk
                 remaining -= chunk
             }
-            filled -= n
+            // 多看的一帧留给下一块，避免在每个 5 ms 边界重复最后一个样本。
+            val consumed = minOf(advanceFrames, n)
+            readFrame = (begin + consumed) % capacityFrames
+            filled -= consumed
             n
         }
 

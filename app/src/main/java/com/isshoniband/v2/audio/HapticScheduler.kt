@@ -102,10 +102,11 @@ class HapticScheduler(context: Context) {
             if (plan.loop != null && g.beatTimeUs(k) >= plan.loop.endUs) {
                 turn++
                 k = g.beatIndexAtOrAfter(plan.clickEntry(turn).toDouble())
-                if (!plan.clickAllowed(g.beatTimeUs(k), turn)) {
-                    if (!sleepMs(20)) return
-                    continue
-                }
+            }
+            // 主机的全队限制同时作用于震动。本机拍声偏好不覆盖独立震动开关。
+            if (!plan.clickAllowed(g.beatTimeUs(k), turn)) {
+                if (!sleepMs(20)) return
+                continue
             }
             val targetUs = plan.hostUsAtTimeline(g.beatTimeUs(k), turn) + offsetUs + hapticUs
             val waitUs = targetUs - Clock.nowUs()
@@ -122,7 +123,7 @@ class HapticScheduler(context: Context) {
             // 等待期间计划被换掉了（暂停 / 改首拍）：这一拍作废，重新来
             if (!enabled || timeBase?.plan()?.epoch != plan.epoch) continue
             lastTurn = turn
-            fire(accentEnabled && g.posInBar(k) == 0)
+            fire(accentEnabled && g.isDownbeat(k))
             lastK = k
         }
     }

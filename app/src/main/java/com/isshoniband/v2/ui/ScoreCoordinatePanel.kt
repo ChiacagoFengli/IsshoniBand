@@ -2,9 +2,7 @@ package com.isshoniband.v2.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -40,7 +38,11 @@ internal fun ScoreCoordinatePanel(
                 onChange(point.copy(beat = it))
             }
         }
-        if (wide) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (grid.singleBeat) {
+            CoordinateStepper("拍", point.bar, 999999, Modifier.fillMaxWidth(), open) {
+                onChange(point.copy(bar = it, beat = 1))
+            }
+        } else if (wide) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             barField(Modifier.weight(1.12f))
             beatField(Modifier.weight(1f))
         } else Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -101,7 +103,7 @@ private fun CoordinateEditor(
     val error = when {
         fileUs == null -> "请填完整时间，秒数应小于 60"
         fileUs >= duration -> "这个位置已超出文件长度"
-        bar == null -> "小节从 1 开始"
+        bar == null -> if (meter == 1) "拍数从 1 开始" else "小节从 1 开始"
         beat == null -> "拍数请填 1 到 $meter"
         else -> null
     }
@@ -109,7 +111,7 @@ private fun CoordinateEditor(
         onDismissRequest = cancel,
         title = { Text("设置对应位置") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ScrollColumn(outer = ScrollGutter, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SupportingText(if (!timeEdited && point.fileUs < 0) "原定位 ${stamp(point.fileUs)}，输入时间可改到文件内" else "文件时间")
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     TimePart("分", time.minutes, 6, Modifier.weight(1f)) { timeEdited = true; time = time.copy(minutes = it) }
@@ -118,8 +120,9 @@ private fun CoordinateEditor(
                 }
                 SupportingText("对应乐谱")
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TimePart("第几小节", barText, 6, Modifier.weight(1f)) { barText = it }
-                    TimePart("第几拍", beatText, 2, Modifier.weight(1f), last = true) { beatText = it }
+                    TimePart(if (meter == 1) "第几拍" else "第几小节", barText, 6, Modifier.weight(1f),
+                        last = meter == 1) { barText = it }
+                    if (meter > 1) TimePart("第几拍", beatText, 2, Modifier.weight(1f), last = true) { beatText = it }
                 }
                 if (error != null) Text(error, color = MaterialTheme.colorScheme.error)
             }

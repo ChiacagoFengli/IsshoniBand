@@ -88,7 +88,7 @@ internal fun AppearanceSheet(mode: Int, onDismiss: () -> Unit) {
             if (wide) {
                 val leftWidth = minOf((maxWidth - 16.dp) * 0.44f, maxWidth - 304.dp)
                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    ScrollColumn(Modifier.width(leftWidth), Modifier.padding(bottom = 12.dp)) {
+                    ScrollColumn(Modifier.width(leftWidth), Modifier.padding(bottom = 12.dp), outer = ScrollGutter) {
                         controls()
                     }
                     Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -168,7 +168,7 @@ private fun PaletteList(
     }
     val classicSelected = ClassicPalettes.any { it.id == selected.id }
     val extraSelected = SwatchRows.any { row -> row.shades.any { it.id == selected.id } }
-    ScrollList(Modifier.fillMaxSize(), state = scroll) {
+    ScrollList(Modifier.fillMaxSize(), state = scroll, outer = ScrollGutter) {
         if (header != null) {
             item(key = "controls") { Box(Modifier.padding(bottom = 12.dp)) { header() } }
         }

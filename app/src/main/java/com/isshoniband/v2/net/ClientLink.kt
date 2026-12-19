@@ -11,7 +11,8 @@ class ClientLink(
     private val host: String,
     private val port: Int,
     private val selfName: String,
-    private val listener: Listener
+    private val listener: Listener,
+    private val outputLeadMs: Int = 0
 ) {
 
     interface Listener {
@@ -34,7 +35,7 @@ class ClientLink(
         return try {
             s.connect(InetSocketAddress(host, port), timeoutMs)
             val channel = JsonLineLink(s, READ_TIMEOUT_MS)
-            if (!channel.write(handshake(MsgType.JOIN, "client", selfName))) {
+            if (!channel.write(handshake(MsgType.JOIN, "client", selfName).copy(outputLeadMs = outputLeadMs))) {
                 channel.close()
                 return false
             }
@@ -72,6 +73,7 @@ class ClientLink(
                 }
                 if (running) {
                     running = false
+                    channel.close()
                     listener.onDisconnected("读取中断，距上条消息 ${(System.nanoTime() - lastReceivedNs) / 1_000_000}ms")
                 }
             }, "band-client-read").apply { start() }

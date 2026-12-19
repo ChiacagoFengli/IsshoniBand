@@ -47,7 +47,8 @@ internal class PreviewSizing(width: Float, height: Float, textScale: Float) {
     private val scale = textScale.coerceAtLeast(1f)
     val split = width >= 632f * scale
     val inlineControls = height < 440f && width >= 508f * scale
-    val compactControls = width < 288f * scale
+    val leftFraction = if (split) minOf(.62f, 1f - (250f * scale / (width - 21f))) else 1f
+    val compactControls = width < 322f * scale
     val compactTitle = width < 236f * scale
 
     fun dockHeight(bodyHeight: Float): Float {

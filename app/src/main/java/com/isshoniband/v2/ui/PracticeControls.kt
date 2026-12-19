@@ -34,6 +34,12 @@ internal class PracticePicker(private val current: PracticeLoop?) {
         error = ""
     }
 
+    fun reconcile(book: RoomBookmarks, grid: Grid, endUs: Long) {
+        if (picking == null) return
+        fun valid(id: String?) = id == null || book.items.any { it.id == id && it.exactUs(grid).insideSong(endUs) }
+        if (book.items.isEmpty() || !valid(a) || !valid(b)) cancel()
+    }
+
     fun pick(id: String, book: RoomBookmarks, grid: Grid, endUs: Long) {
         val target = book.items.find { it.id == id }?.exactUs(grid) ?: return
         if (endUs > 0 && target > endUs) {
@@ -41,10 +47,6 @@ internal class PracticePicker(private val current: PracticeLoop?) {
             return
         }
         if (picking == "A") {
-            if (book.items.none { it.exactUs(grid) - target >= 5_000 && (endUs <= 0 || it.exactUs(grid) <= endUs) }) {
-                error = "起点后还需要一个书签"
-                return
-            }
             a = id
             if (book.range(id, b.orEmpty(), grid, endUs) == null) {
                 b = null
@@ -104,7 +106,7 @@ internal fun PracticeControls(picker: PracticePicker, book: RoomBookmarks, onExp
     }
     if (picker.picking != null) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            val hint = if (picker.picking == "A") "点下方书签选起点" else "点下方书签选终点"
+            val hint = if (picker.picking == "A") "点下方书签选起点" else "选终点，或播放到结尾再添加书签"
             Text(picker.error.ifBlank { hint }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                 color = if (picker.error.isBlank()) colors.onSurfaceVariant else colors.error)
             TextButton(onClick = picker::cancel, colors = textActionColors()) { Text("取消") }

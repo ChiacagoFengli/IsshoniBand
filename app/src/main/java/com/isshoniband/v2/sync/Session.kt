@@ -8,7 +8,8 @@ import com.isshoniband.v2.SessionService
 import com.isshoniband.v2.net.ClientLink
 import com.isshoniband.v2.net.DiscoveredRoom
 import com.isshoniband.v2.net.Discovery
-import com.isshoniband.v2.net.FileServer
+import com.isshoniband.v2.net.RoomNames
+import com.isshoniband.v2.net.ShareListing
 import com.isshoniband.v2.net.HostServer
 import com.isshoniband.v2.net.MemberInfo
 import com.isshoniband.v2.net.Msg
@@ -29,25 +30,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.Inet4Address
-import java.net.NetworkInterface
+import com.isshoniband.v2.net.localAddresses
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class Role { NONE, HOST, CLIENT }
 
 private fun defaultDeviceName(): String = Build.MODEL ?: "我的设备"
-
-/** 本机同一 WiFi 下的 IPv4，用于让别人手动连过来 */
-fun localIpAddress(): String = try {
-    NetworkInterface.getNetworkInterfaces().toList()
-        .flatMap { it.inetAddresses.toList() }
-        .firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
-        ?.hostAddress
-        ?: ""
-} catch (_: Exception) {
-    ""
-}
 
 data class SessionState(
     val screen: String = SCREEN_HOME,
@@ -64,25 +53,33 @@ data class SessionState(
     val offsetMs: Double = 0.0,
     val rttMs: Double = 0.0,
     val discovered: List<DiscoveredRoom> = emptyList(),
+    val discoveryFailed: Boolean = false,
     val error: String = "",
-    val hostIp: String = "",
+    val hostIps: List<String> = emptyList(),
     val hostPort: Int = 0,
     val lastIp: String = "",
     val lastPort: Int = 0,
     val selfId: String = "",
     val bookmarks: RoomBookmarks = RoomBookmarks(),
-    // 仅本机可见。区间外试听时保留，只有实际循环的播放计划才带 loop。
-    val practice: PracticeLoop? = null
+    // 播放过程中保留已知最晚终点，成员暂时掉线不会使进度条缩短。
+    val playingEndUs: Long = 0L,
+    // 循环开启时所有定位限制在同一区间。关闭后仍在曲目里保留两个端点。
+    val practice: PracticeLoop? = null,
+    val personal: Boolean = false,
+    val shares: List<ShareListing> = emptyList(),
+    val transferring: Boolean = false,
+    val exchangeStatus: String = ""
 ) {
     /** 房间时间轴长度：所有人分轨结束位置里最晚的那个 */
-    val roomEndUs: Long get() = members.maxOfOrNull { it.endUs } ?: 0L
+    val roomEndUs: Long get() = maxOf(playingEndUs, members.maxOfOrNull { it.endUs } ?: 0L)
+
+    internal fun withMembers(next: List<MemberInfo>, playing: Boolean, reportedEndUs: Long = 0L) =
+        copy(members = next, shares = shares.filter { item -> next.any { it.id == item.owner } }, playingEndUs = if (playing) maxOf(roomEndUs, reportedEndUs) else 0L)
 
     companion object {
         const val SCREEN_HOME = "home"
         const val SCREEN_JOIN = "join"
         const val SCREEN_ROOM = "room"
-        const val SCREEN_LIBRARY = "library"
-        const val SCREEN_PRESETS = "presets"
     }
 }
 
@@ -96,11 +93,13 @@ object Session {
 
     private var appContext: Context? = null
     private var discovery: Discovery? = null
-    private var host: HostServer? = null
+    @Volatile private var host: HostServer? = null
     private var songs: HostSongBook? = null
     @Volatile private var client: ClientLink? = null
     @Volatile private var acceptNextPlan = false
-    private var fileServer: FileServer? = null
+    @Volatile private var acceptNextBook = false
+    internal var exchange: RoomExchange? = null
+        private set
     private var scope: CoroutineScope? = null
 
     /** 广播保序：所有发往网络的消息走同一个单线程 */
@@ -116,6 +115,8 @@ object Session {
 
     private val clockSync = ClockSync()
     private val epochCounter = AtomicLong(0)
+    // 视频明确选拍后只在该次暂停计划上精确继续，其他入口仍按整小节和预备拍起播。
+    @Volatile private var videoResumePlan: RoomPlan? = null
 
     private val _state = MutableStateFlow(SessionState())
     val state = _state.asStateFlow()
@@ -127,12 +128,15 @@ object Session {
     @Volatile private var lastTrackName = ""
     @Volatile private var lastEndUs = 0L
     @Volatile private var lastLocated = false
+    @Volatile private var lastReview = false
 
     fun init(context: Context) {
         if (appContext == null) {
             val app = context.applicationContext
             appContext = app
             PresetStore(app).migratePoints(File(app.filesDir, "tracks"))
+            val storage = com.isshoniband.v2.audio.MediaStorage(app)
+            Thread({ runCatching { storage.clearTemp() } }, "isshoni-cleanup").start()
             discovery = Discovery(app)
             val saved = LocalPrefs(app).deviceName
             if (saved.isNotBlank()) {
@@ -176,16 +180,8 @@ object Session {
         _state.update { it.copy(screen = SessionState.SCREEN_HOME, error = "") }
     }
 
-    fun goLibrary() {
-        _state.update { it.copy(screen = SessionState.SCREEN_LIBRARY, error = "") }
-    }
-
-    fun goPresets() {
-        _state.update { it.copy(screen = SessionState.SCREEN_PRESETS, error = "") }
-    }
-
     fun refreshRooms() {
-        _state.update { it.copy(discovered = emptyList()) }
+        _state.update { it.copy(discovered = emptyList(), discoveryFailed = false) }
         discovery?.startDiscovery(
             onRoom = { room ->
                 _state.update { st ->
@@ -195,26 +191,19 @@ object Session {
             },
             onLost = { name ->
                 _state.update { st ->
-                    st.copy(discovered = st.discovered.filterNot { it.name == name })
+                    st.copy(discovered = st.discovered.filterNot { it.serviceId == name })
                 }
-            }
+            },
+            onFailure = { _state.update { it.copy(discoveryFailed = true) } }
         )
     }
 
-    /** 主机共享当前分轨，供其他人拉取 */
-    fun shareTrack(file: File?, name: String) {
-        if (!isHost()) return
+    /** 选择只写入本机曲目。只有经过分享确认才向房间开放文件。 */
+    fun chooseTrack(file: File?) {
+        if (!isHost() || _plan.value.isPlaying) return
         endLoop()
-        val changed = file != null && fileServer?.sharedFile != file
-        editSongs { openFile(file?.name.orEmpty()) }
-        if (file != null && !_plan.value.isPlaying) {
-            if (changed && _plan.value.positionUs != 0L) rewind()
-            songs?.savedGrid?.let { setGrid(it.copy(active = _plan.value.grid.active)) }
-            editSongs { regrid(_plan.value.grid) }
-        }
-        fileServer?.sharedFile = file
-        fileServer?.sharedName = name
-        Log.i(TAG, "共享分轨=$name")
+        // 临时分轨只负责本机播放。名称、BPM 和书签都由当前房间保留。
+        if (_state.value.bookmarks.presetName.isNotEmpty()) editSongs { choosePart(file?.name.orEmpty()) }
     }
 
     // ---------- 建房 / 加入 / 离开 ----------
@@ -225,58 +214,121 @@ object Session {
         netScope = CoroutineScope(Dispatchers.IO.limitedParallelism(1) + SupervisorJob())
     }
 
-    fun createRoom(roomName: String) {
+    private fun prepareExchange() {
+        val ctx = appContext ?: return
+        val owner = scope ?: return
+        exchange = RoomExchange(ctx, _state, owner, outgoing = { msg ->
+            val server = host
+            val peer = client
+            netScope?.launch {
+                if (owner === scope && msg.songId == _state.value.bookmarks.songId) {
+                    if (server != null) server.broadcast(msg)
+                    else if (peer != null && peer === client) peer.send(msg)
+                }
+            }
+        }, reload = { library -> songs?.reload(library) })
+    }
+
+    internal fun recordSource(file: File, grid: Grid, point: ScorePoint?) {
+        if (_plan.value.isPlaying) return
+        val store = PresetStore(appContext ?: return)
+        exchange?.invalidate(file)
+        if (store.point(file) != point) store.setPoint(file, point)
+        (songs ?: store.previewBook(file.name)).recordSource(file.name, grid)
+    }
+
+    // 本机复用同一时钟、音频服务和书签，不监听端口，也不注册发现服务。
+    fun startPractice() {
+        val context = appContext ?: return
+        leaveRoom()
+        leaving = false
+        songs = PresetStore(context).openSongBook(personal = true)
+        epochCounter.set(0)
+        setPlan(RoomPlan(grid = (songs?.savedGrid ?: Grid()).forPractice()))
+        _state.update { it.copy(
+            screen = SessionState.SCREEN_ROOM, role = Role.HOST, personal = true,
+            roomName = "个人练习", connected = true, clockReady = true, selfId = "host",
+            members = listOf(MemberInfo("host", it.selfName, ready = true)),
+            bookmarks = songs?.snapshot ?: RoomBookmarks()
+        ) }
+        startRoomAudio(context)
+        SessionService.start(context, "个人练习")
+    }
+
+    fun renameRoom(value: String) {
+        val server = host ?: return
+        val title = RoomNames.label(value)
+        if (title.isBlank() || title == _state.value.roomName || _state.value.personal) return
+        _state.update { it.copy(roomName = title) }
+        discovery?.register(title, server.port, _state.value.selfName)
+        appContext?.let { SessionService.start(it, "主持中 · $title") }
+        netScope?.launch { if (host === server) server.rename(title) }
+    }
+
+    fun createRoom(roomName: String = RoomNames.initial()) {
+        if (_state.value.role != Role.NONE) return
         leaveRoom()
         leaving = false
         val selfName = _state.value.selfName
 
-        val newHost = HostServer(selfName, roomName, object : HostServer.Listener {
-            override fun onMembersChanged(members: List<MemberInfo>) {
-                _state.update { it.copy(members = members) }
+        lateinit var newHost: HostServer
+        newHost = HostServer(selfName, roomName, object : HostServer.Listener {
+            override fun onMembersChanged(members: List<MemberInfo>): Long {
+                if (host !== newHost) return 0L
+                _state.update { if (host === newHost) it.withMembers(members, _plan.value.isPlaying) else it }
+                scope?.launch(Dispatchers.Main.immediate) { if (host === newHost) exchange?.prune() }
+                return _state.value.roomEndUs
             }
 
             override fun onClientMessage(fromId: String, msg: Msg) {
+                if (host !== newHost) return
                 when (msg.type) {
                     MsgType.CLOCK_PING -> {
                         val now = Clock.nowUs()
-                        host?.sendTo(
+                        newHost.sendTo(
                             fromId,
                             Msg(type = MsgType.CLOCK_PONG, from = "host", t1 = msg.t1, t2 = now, t3 = now)
                         )
                     }
 
-                    MsgType.TRACK -> host?.updateTrack(fromId, msg.trackName, msg.endUs, msg.ready, msg.located)
+                    MsgType.TRACK -> newHost.updateTrack(fromId, msg)
+                    MsgType.SONG_OFFER -> scope?.launch(Dispatchers.Main.immediate) {
+                        if (host === newHost) exchange?.receiveDirectory(msg, newHost, fromId)
+                    }
                 }
             }
 
             override fun onLog(text: String) {
-                _state.update { it.copy(status = text) }
+                if (host === newHost) _state.update { it.copy(status = text) }
             }
-        })
+        }, currentSongId = { _state.value.bookmarks.songId })
 
         // 先准备快照再监听。中途加入和断线重连都拿到整份计划与当前歌曲的书签。
         songs = appContext?.let { PresetStore(it).openSongBook() }
         _state.update { it.copy(bookmarks = songs?.snapshot ?: RoomBookmarks()) }
+        epochCounter.set(0)
+        setPlan(RoomPlan(grid = songs?.savedGrid ?: Grid()))
+        host = newHost
         newHost.initialMessages = {
             // 客户端已加入服务端名单，在发送第一条计划前退出单人循环。
             if (host === newHost) exitSoloPractice()
+            val snapshot = _state.value
             listOf(
-                Msg(type = MsgType.PLAN, from = "host", plan = _plan.value),
-                Msg(type = MsgType.BOOKMARKS, from = "host", bookmarks = _state.value.bookmarks)
-            )
+                Msg(type = MsgType.BOOKMARKS, from = "host", bookmarks = snapshot.bookmarks),
+                Msg(type = MsgType.PLAN, from = "host", plan = _plan.value,
+                    songId = snapshot.bookmarks.songId, endUs = snapshot.roomEndUs)
+            ) + snapshot.shares.map { it.message(snapshot.bookmarks.songId) }
         }
         if (!newHost.start()) {
+            host = null
             songs = null
             _state.update { it.copy(error = "端口被占用，房间创建失败", bookmarks = RoomBookmarks()) }
             return
         }
 
-        host = newHost
-        discovery?.register(roomName, newHost.port)
-        appContext?.let { ctx -> fileServer = FileServer(ctx).apply { start() } }
+        discovery?.register(roomName, newHost.port, selfName)
         newScopes()
-        epochCounter.set(0)
-        setPlan(RoomPlan())
+        prepareExchange()
 
         _state.update {
             it.copy(
@@ -288,24 +340,29 @@ object Session {
                 status = "房间里还没有别人",
                 members = newHost.membersSnapshot(),
                 error = "",
-                hostIp = localIpAddress(),
                 hostPort = newHost.port,
                 selfId = "host"
             )
         }
         netScope?.launch { newHost.broadcastMembers() }
-        appContext?.let {
-            startRoomAudio(it)
-            SessionService.start(it, "主持中 · $roomName")
+        appContext?.let { context ->
+            scope?.launch(Dispatchers.IO) {
+                localAddresses(context).collect { ips ->
+                    _state.update { if (host === newHost) it.copy(hostIps = ips) else it }
+                }
+            }
+            startRoomAudio(context)
+            SessionService.start(context, "主持中 · $roomName")
         }
     }
 
     fun joinRoom(roomName: String, ip: String, port: Int) {
         if (_state.value.role != Role.NONE) return
         discovery?.stopDiscovery()
-        leaveRoom()
+        closeSession(stayOnJoin = true)
         leaving = false
         newScopes()
+        prepareExchange()
         setPlan(RoomPlan())
         _state.update {
             it.copy(
@@ -323,16 +380,29 @@ object Session {
         scope?.launch { connectLoop(ip, port, firstAttempt = true) }
     }
 
+    fun cancelJoin() {
+        if (_state.value.screen != SessionState.SCREEN_JOIN || _state.value.role != Role.CLIENT) return
+        closeSession(stayOnJoin = true)
+        refreshRooms()
+    }
+
     /** 连上为止；断线后由 onDisconnected 再次进入 */
     private suspend fun connectLoop(ip: String, port: Int, firstAttempt: Boolean) {
+        val owner = scope ?: return
         var attempt = 0
-        while (!leaving && _state.value.role == Role.CLIENT) {
+        while (owner === scope && owner.isActive && !leaving && _state.value.role == Role.CLIENT) {
             // 读线程和写失败都可能报断开，同一条连接只处理一次
             val handled = AtomicBoolean(false)
             lateinit var link: ClientLink
             link = ClientLink(ip, port, _state.value.selfName, object : ClientLink.Listener {
                 override fun onMessage(msg: Msg) {
-                    if (client === link && !leaving) handleHostMessage(msg)
+                    if (client !== link || leaving) return
+                    // 收包即取时间戳。所有消息按同一顺序生效，避免旧连接的样本越过新握手。
+                    val receivedUs = Clock.nowUs()
+                    if (msg.type == MsgType.ROOM_ENDED) handled.set(true)
+                    owner.launch(Dispatchers.Main.immediate) {
+                        if (client === link && !leaving) handleHostMessage(msg, receivedUs)
+                    }
                 }
 
                 override fun onDisconnected(reason: String) {
@@ -340,31 +410,38 @@ object Session {
                     Log.w(TAG, "连接断开：$reason")
                     // 不清对时样本、不停计划：短暂断网时照旧按原计划出声，排练不中断
                     _state.update {
-                        it.copy(connected = false, reconnecting = !leaving, status = "已断开，正在重连…")
+                        it.copy(connected = false, reconnecting = !leaving, shares = emptyList(), exchangeStatus = "", status = "已断开，正在重连…")
                     }
-                    if (!leaving) scope?.launch {
+                    owner.launch(Dispatchers.Main.immediate) { if (client === link) exchange?.clear() }
+                    if (!leaving) owner.launch {
                         delay(1_000)
-                        connectLoop(ip, port, firstAttempt = false)
+                        if (client === link && owner === scope) connectLoop(ip, port, firstAttempt = false)
                     }
                 }
 
                 override fun onLog(text: String) {
-                    _state.update { it.copy(status = text) }
+                    if (client === link && !leaving) _state.update { it.copy(status = text) }
                 }
-            })
-            acceptNextPlan = true
-            client = link
-            val ok = withContext(Dispatchers.IO) { link.connect() }
+            }, outputLeadMs = localLeadMs())
+            withContext(Dispatchers.Main.immediate) {
+                if (owner !== scope || leaving) return@withContext
+                acceptNextPlan = true
+                acceptNextBook = true
+                client = link
+            }
+            if (client !== link) return
+            val ok = withContext(Dispatchers.IO) {
+                link.connect().also { if (client !== link || leaving) link.close() }
+            }
             if (client !== link || leaving || handled.get()) return
             if (ok) {
                 // 主机可能已经重开过房间（epoch 从头算），重连后的第一份计划无条件接受
                 withContext(Dispatchers.Main.immediate) {
                     if (client !== link || leaving || handled.get()) return@withContext
-                    if (_state.value.screen == SessionState.SCREEN_JOIN) {
-                        appContext?.let {
-                            startRoomAudio(it)
-                            SessionService.start(it, "已加入 · ${_state.value.roomName}")
-                        }
+                    appContext?.let {
+                        if (_state.value.screen == SessionState.SCREEN_JOIN) startRoomAudio(it)
+                        // 断线期间主机可能改了房名，重连后通知也应使用最新名称。
+                        SessionService.start(it, "已加入 · ${_state.value.roomName}")
                     }
                     _state.update { it.copy(screen = SessionState.SCREEN_ROOM, connected = true,
                         reconnecting = false, status = "已连接，对时中…", error = "") }
@@ -387,6 +464,7 @@ object Session {
     fun startRoomAudio(context: Context) {
         if (_controller.value == null && _state.value.role != Role.NONE) {
             _controller.value = RoomController(context.applicationContext).also { it.start() }
+            reportOutputLead()
         }
     }
 
@@ -395,18 +473,23 @@ object Session {
         _controller.value = null
     }
 
-    fun leaveRoom() {
-        releaseRoomAudio()
+    fun leaveRoom() = closeSession()
+
+    fun finishRoom() = closeSession(announceEnd = isHost() && !_state.value.personal)
+
+    private fun closeSession(announceEnd: Boolean = false, stayOnJoin: Boolean = false) {
         leaving = true
+        releaseRoomAudio()
         appContext?.let { SessionService.stop(it) }
-        fileServer?.stop()
-        fileServer = null
+        exchange?.clear()
+        exchange = null
         scope?.cancel()
         scope = null
         netScope?.cancel()
         netScope = null
-        host?.stop()
+        val previous = host
         host = null
+        previous?.stop(announceEnd)
         songs = null
         client?.close()
         client = null
@@ -415,8 +498,10 @@ object Session {
         lastTrackName = ""
         lastEndUs = 0L
         lastLocated = false
+        lastReview = false
         setPlan(RoomPlan())
-        _state.update { SessionState(selfName = it.selfName) }
+        _state.update { SessionState(selfName = it.selfName,
+            screen = if (stayOnJoin) SessionState.SCREEN_JOIN else SessionState.SCREEN_HOME) }
     }
 
     // ---------- 主机：播放控制 ----------
@@ -427,15 +512,18 @@ object Session {
     private fun editSongs(edit: HostSongBook.() -> Unit) {
         if (!isHost()) return
         val book = songs ?: return
-        val server = host ?: return
+        val server = host
         val before = book.snapshot
         book.edit()
         val next = book.snapshot
         if (next === before) return
-        _state.update { it.copy(bookmarks = next) }
+        if (before.changedSong(next)) exchange?.clear() else exchange?.withdraw(true)
+        _state.update { it.copy(bookmarks = next, playingEndUs = if (before.changedSong(next)) 0L else it.playingEndUs) }
         refreshPractice()
+        if (server == null) return
         netScope?.launch {
             server.broadcast(Msg(type = MsgType.BOOKMARKS, from = "host", bookmarks = next))
+            if (before.changedSong(next)) server.broadcastMembers()
         }
     }
 
@@ -447,28 +535,110 @@ object Session {
         if (range == old) return
         if (_plan.value.loop != null && _plan.value.isPlaying) pause()
         _state.update { it.copy(practice = range) }
+        if (_plan.value.positionUs !in range) rewind()
+    }
+
+    // 从本地曲库明确选择入口。分轨启动只读独立草稿，绝不反查并打开某个关联曲目。
+    internal fun startFromLibrary(solo: Boolean, song: String, part: File?) {
+        if (_state.value.role != Role.NONE || (part == null && song.isBlank())) return
+        if (solo) startPractice() else createRoom(RoomNames.initial(song, part))
+        val ctrl = _controller.value ?: return
+        if (!isHost()) return
+        if (part == null) {
+            openSong(song)
+        } else {
+            ctrl.loadTrack(part, "") {
+                editSongs { openFile(part.name) }
+                setGrid(songs?.savedGrid ?: Grid())
+                chooseTrack(part)
+            }
+        }
+    }
+
+    fun openSong(name: String) {
+        val ctrl = _controller.value ?: return
+        if (!isHost() || _plan.value.isPlaying || ctrl.loading) return
+        val context = appContext ?: return
+        val catalog = PresetStore(context).librarySnapshot()
+        if (name.isNotEmpty() && catalog.tracks.none { it.name == name }) return
+        val selected = if (name.isBlank()) "" else catalog.files.selection(name, _state.value.personal)
+        endLoop()
+        rewind()
+        ctrl.clearTrack()
+        editSongs {
+            if (name.isEmpty()) resetSong() else openSong(name)
+        }
+        setGrid(songs?.savedGrid ?: Grid())
+        if (selected.isNotEmpty() && catalog.files.containsPart(name, selected) && File(selected).name == selected) {
+            val file = File(File(context.filesDir, "tracks"), selected)
+            if (file.isFile) ctrl.loadTrack(file) { chooseTrack(file) }
+            else ctrl.errorText = "找不到原来的分轨，请重新选择。"
+        }
+    }
+
+    internal fun createSong(title: String, file: File?, audition: Grid?, point: ScorePoint?) {
+        val ctrl = _controller.value ?: return
+        if (!isHost() || _plan.value.isPlaying || ctrl.loading || title.isBlank()) return
+        endLoop()
+        rewind()
+        ctrl.clearTrack()
+        if (file != null && audition != null) appContext?.let { PresetStore(it).setPoint(file, point) }
+        editSongs { newSong(title, file?.name.orEmpty(), Grid(), audition) }
+        setGrid(songs?.savedGrid ?: Grid())
+        if (file != null) ctrl.loadTrack(file) { chooseTrack(file) }
     }
 
     fun selectSong(name: String) {
         if (!isHost() || _plan.value.isPlaying) return
         endLoop()
         var target: Grid? = null
-        editSongs { target = select(name)?.grid(_plan.value.grid.active) }
+        editSongs { target = select(name)?.grid() }
         target?.let { setGrid(it); editSongs { regrid(_plan.value.grid) } }
     }
 
-    fun applyPreview(grid: Grid) {
+    internal fun canPickTrack(songId: String): Boolean =
+        _state.value.role != Role.NONE && _state.value.bookmarks.songId == songId && !_plan.value.isPlaying
+
+    internal fun saveReferencePoint(file: File, point: ScorePoint?) {
         if (!isHost() || _plan.value.isPlaying) return
-        setGrid(grid)
-        editSongs { applyPreview(_plan.value.grid) }
+        val store = PresetStore(appContext ?: return)
+        val song = _state.value.bookmarks.presetName
+        val files = store.librarySnapshot().files
+        val scope = song.takeIf { files.containsPart(it, file.name) }.orEmpty()
+        if (!files.maySaveReference(song, file.name) || store.point(file, scope) == point) return
+        exchange?.invalidate(file)
+        store.setPoint(file, point)
     }
 
-    fun saveSong(name: String) = editSongs { save(name, _plan.value.grid) }
+    fun applyPreview(grid: Grid, source: File? = null) {
+        if (!isHost() || _plan.value.isPlaying) return
+        // 独立分轨与当前房间草稿可能共用同一份网格。先按旧拍数换算书签，再写入新值。
+        if (source != null && songs?.isDraftFor(source.name) != true) songs?.recordSource(source.name, grid)
+        setGrid(grid)
+    }
+
+    fun saveSong(name: String) {
+        if (!isHost() || _plan.value.isPlaying || _state.value.bookmarks.presetName.isNotEmpty()) return
+        val ctrl = _controller.value ?: return
+        if (ctrl.loading) return
+        editSongs { saveWithPart(name, _plan.value.grid, ctrl.trackFile?.name.orEmpty()) }
+        if (_state.value.bookmarks.presetName == name) ctrl.onSongSaved(name)
+    }
     fun deleteSong(name: String) = editSongs { delete(name) }
 
     // 每次点击都用最新书签列表和主机时钟，连续点击不依赖上一帧的界面快照。
-    internal fun addBookmark() = editSongs {
-        add(snapshot.capture(_plan.value, Clock.nowUs()))
+    internal fun addBookmark(): String? {
+        if (!isHost()) return null
+        val st = _state.value
+        val plan = _plan.value
+        val now = Clock.nowUs()
+        val point = plan.videoTimeUs(now.toDouble()).toLong()
+        if (point < 0L) return "正式首拍后可以添加书签。"
+        if (!point.insideSong(st.roomEndUs)) return "已超出全队分轨范围，无法添加书签。"
+        if (point / 1000L > BookmarkArchiveLimitMs) return "书签位置不能超过 24 小时。"
+        if (st.bookmarks.items.size >= BookmarkCountLimit) return "书签已满，请先删除不用的书签。"
+        editSongs { add(snapshot.capture(plan, now)) }
+        return null
     }
 
     internal fun editBookmark(draft: BookmarkDraft, name: String, positionMs: Long, bar: Int?, beat: Int?) =
@@ -476,13 +646,18 @@ object Session {
 
     internal fun deleteBookmark(draft: BookmarkDraft) = editSongs { remove(draft) }
 
-    fun jumpToBookmark(id: String) {
-        if (!isHost()) return
-        val mark = songs?.snapshot?.items?.find { it.id == id } ?: return
+    fun jumpToBookmark(id: String): String? {
+        if (!isHost()) return null
+        val mark = songs?.snapshot?.items?.find { it.id == id } ?: return null
+        val state = _state.value
+        val point = mark.exactUs(_plan.value.grid)
+        if (!point.insideSong(state.roomEndUs)) return "书签已超出当前分轨范围。"
+        if (state.practice != null && point !in state.practice) return "请先关闭循环练习，再跳到区间外。"
         publish(PlanMath.planBookmark(_plan.value, mark, epochCounter.incrementAndGet()))
+        return null
     }
 
-    private fun isSolo(): Boolean = isHost() && _state.value.members.size == 1 && host?.membersSnapshot()?.size == 1
+    private fun isSolo(): Boolean = isHost() && _state.value.members.size == 1 && (_state.value.personal || host?.membersSnapshot()?.size == 1)
 
     @Synchronized
     fun useSavedLoop(): Boolean {
@@ -496,10 +671,10 @@ object Session {
         val book = songs ?: return false
         val cur = _plan.value
         val range = book.snapshot.range(aId, bId, cur.grid, lastEndUs) ?: return false
-        book.rememberLoop(range)
+        if (book.rememberLoop(range)) exchange?.withdraw(true)
         _state.update { it.copy(practice = range) }
         if (cur.isPlaying) {
-            publish(PlanMath.loopPlay(cur.grid, range, Clock.nowUs() + START_LEAD_US, epochCounter.incrementAndGet()))
+            publish(PlanMath.loopPlay(cur.grid, range, launchTimeUs(), epochCounter.incrementAndGet()))
         } else {
             publish(PlanMath.planSeek(cur, range.startUs, epochCounter.incrementAndGet()))
         }
@@ -517,26 +692,46 @@ object Session {
     fun endLoop() {
         val cur = _plan.value
         if (!isHost() || (_state.value.practice == null && cur.loop == null)) return
-        _state.update { it.copy(practice = null) }
-        publish(PlanMath.planPause(cur, Clock.nowUs(), epochCounter.incrementAndGet()).copy(loop = null))
+        exitSoloPractice()
     }
 
-    /** 起播提前量：给网络传输和各端解码定位留时间。迟到的设备不会被丢弃，只是晚一点接进来 */
-    private const val START_LEAD_US = 600_000L
+    private fun localLeadMs(): Int {
+        val ctrl = _controller.value
+        if (ctrl != null) return outputLeadMs(ctrl.audioOffsetMs, ctrl.hapticEnabled, ctrl.hapticOffsetMs, ctrl.player.outputQueueLeadMs)
+        val prefs = LocalPrefs(appContext ?: return 0)
+        return outputLeadMs(prefs.audioOffsetMs, prefs.hapticEnabled, prefs.hapticOffsetMs, 350)
+    }
+
+    // 只在下发新计划时计算。各自的耳机和震动补偿仍在各自的输出端完成。
+    private fun launchTimeUs(): Long {
+        val lead = startLeadUs(localLeadMs(), host?.maxOutputLeadMs() ?: 0)
+        return Clock.nowUs() + lead
+    }
+
+    fun reportOutputLead() {
+        if (_state.value.role == Role.CLIENT) sendTrackInfo()
+    }
 
     @Synchronized
     fun play() {
-        if (!isHost()) return
+        if (!isHost() || _controller.value?.loading == true) return
         val cur = _plan.value
         if (cur.isPlaying) return
-        startFrom(cur.positionUs, direct = false)
+        startFrom(cur.positionUs, direct = cur === videoResumePlan)
+    }
+
+    @Synchronized
+    internal fun playFromVideo() {
+        if (!isHost() || _controller.value?.loading == true || _plan.value.isPlaying) return
+        val current = _plan.value
+        startFrom(current.positionUs, direct = current === videoResumePlan)
     }
 
     private fun startFrom(targetUs: Long, direct: Boolean) {
         val range = _state.value.practice
         if (range != null && !isSolo()) return exitSoloPractice()
         publish(PlanMath.startAt(targetUs, _plan.value.grid, range,
-            Clock.nowUs() + START_LEAD_US, epochCounter.incrementAndGet(), direct))
+            launchTimeUs(), epochCounter.incrementAndGet(), direct))
     }
 
     @Synchronized
@@ -547,7 +742,7 @@ object Session {
         publish(PlanMath.planPause(cur, Clock.nowUs(), epochCounter.incrementAndGet()))
     }
 
-    /** 回到起点总是停住。即使正在区间外试听，也优先回 A。 */
+    /** 回到起点总是停住。循环开启时回 A。 */
     @Synchronized
     fun rewind() {
         if (!isHost()) return
@@ -558,22 +753,35 @@ object Session {
             else PlanMath.planSeek(cur, range.startUs, epoch).copy(state = PlanState.PAUSED))
     }
 
-    /** 一次拖动只发开始暂停与最终定位两次计划，中间预览不发给成员。 */
+    /** 进度条仅在暂停时接受定位。视频按拍回退可在播放时直接跳转。 */
     @Synchronized
-    fun seekTo(positionUs: Long, resume: Boolean = false) {
-        if (!isHost()) return
+    fun seekTo(positionUs: Long) {
+        if (!isHost() || _plan.value.isPlaying) return
+        moveTo(positionUs, resume = false)
+    }
+
+    private fun moveTo(positionUs: Long, resume: Boolean) {
         val end = _state.value.roomEndUs
         if (end <= 0L) return
-        val target = positionUs.coerceIn(0L, end)
+        val target = _state.value.practice?.constrain(positionUs) ?: positionUs.coerceIn(0L, end)
         if (resume && target < end) startFrom(target, direct = true)
         else publish(PlanMath.planSeek(_plan.value, target, epochCounter.incrementAndGet()))
     }
 
     @Synchronized
-    fun skipBy(deltaUs: Long) {
+    internal fun stepBy(step: BackStep, forward: Boolean) {
         if (!isHost()) return
         val plan = _plan.value
-        seekTo(PlanMath.skipTarget(plan, Clock.nowUs(), deltaUs, _state.value.roomEndUs), plan.isPlaying)
+        val position = plan.videoTimeUs(Clock.nowUs().toDouble()).toLong()
+        val state = _state.value
+        val end = state.roomEndUs
+        if (end <= 0L || _controller.value?.loading == true) return
+        val target = plan.grid.stepTarget(position.coerceAtMost(end), step, forward, plan.isPlaying,
+            state.practice?.startUs ?: 0L, state.practice?.let { it.endUs - 1 } ?: end)
+        if (if (forward) target > position else target < position) {
+            moveTo(target, plan.isPlaying)
+            if (!plan.isPlaying && plan !== _plan.value) videoResumePlan = _plan.value
+        }
     }
 
     /** 主机控制房间节拍。任何文件上的时间点都只保存在对应设备。 */
@@ -581,17 +789,24 @@ object Session {
         if (!isHost()) return
         val cur = _plan.value
         if (cur.isPlaying) return
-        val g = grid.copy(
-            anchorUs = 0L, previewBeat = 1,
+        val personal = _state.value.personal
+        val g = (if (personal) grid.forPractice() else grid).copy(
+            anchorUs = 0L, previewBeat = 1, previewRate = 1.0,
             autoBpmCenti = grid.autoBpmCenti?.takeIf { it in 3000..32500 },
             bpm = grid.bpm.coerceIn(RoomBpmRange),
-            beatsPerBar = grid.beatsPerBar.coerceIn(1, 12),
-            countInBars = grid.countInBars.coerceIn(0, 8)
+            beatsPerBar = grid.beatsPerBar.coerceIn(BeatsPerBarRange),
+            countInBars = grid.countInBars.coerceIn(0, 8),
+            countInBeats = grid.countInBeats?.coerceIn(CountInBeatRange)
         )
         if (cur.grid == g) return
+        val ctrl = _controller.value
+        val currentVideo = ctrl?.trackFile?.takeIf { ctrl.hasVideo && songs?.isDraftFor(it.name) == true }
+        if (ctrl != null && currentVideo != null && cur.grid.beatsPerBar != g.beatsPerBar) {
+            ctrl.preserveVideoMeter(currentVideo, g)
+        }
         val next = cur.copy(epoch = epochCounter.incrementAndGet(), grid = g, loop = null)
         publish(next)
-        editSongs { regrid(next.grid) }
+        editSongs { applyPreview(next.grid, personal) }
         refreshPractice()
     }
 
@@ -608,20 +823,25 @@ object Session {
         }
         setPlan(p)
         val server = host ?: return
+        val songId = _state.value.bookmarks.songId
         netScope?.launch {
-            server.broadcast(Msg(type = MsgType.PLAN, from = "host", plan = p))
+            server.broadcast(Msg(type = MsgType.PLAN, from = "host", plan = p, songId = songId))
         }
     }
 
     private fun setPlan(p: RoomPlan) {
+        videoResumePlan = null
         val before = _plan.value.grid
         _plan.value = p
+        _controller.value?.onRoomPlan(p)
+        _state.update { it.copy(playingEndUs = if (p.isPlaying) it.roomEndUs else 0L) }
         if (before.effectiveBpm != p.grid.effectiveBpm || before.beatsPerBar != p.grid.beatsPerBar) {
             _controller.value?.updateTiming(p.grid)
         }
         val rehearsing = p.isPlaying
         if (isRehearsing != rehearsing) {
             isRehearsing = rehearsing
+            if (rehearsing) exchange?.interrupt("已开始排练，未完成的传输已取消。")
             Log.i(TAG, if (rehearsing) "进入排练状态，分发停止" else "退出排练状态，可以分发")
         }
     }
@@ -629,7 +849,8 @@ object Session {
     // ---------- 成员分轨上报 ----------
 
     /** @param endUs 本机分轨在房间时间轴上的结束位置，0 = 没有分轨 */
-    fun reportTrack(trackName: String, endUs: Long, located: Boolean) {
+    fun reportTrack(trackName: String, endUs: Long, located: Boolean, review: Boolean) {
+        lastReview = review
         lastLocated = located
         lastTrackName = trackName
         lastEndUs = endUs
@@ -637,59 +858,108 @@ object Session {
         when (_state.value.role) {
             Role.HOST -> {
                 // 换分轨和调对齐从界面发起。名单也要从网络队列发，避免主线程写 socket 断开成员。
+                if (_state.value.personal) {
+                    _state.update { st -> st.withMembers(listOf(MemberInfo(
+                        "host", st.selfName, trackName, true, endUs, located, review)), _plan.value.isPlaying) }
+                    return
+                }
                 val server = host ?: return
-                netScope?.launch { server.updateHostTrack(trackName, endUs, located) }
+                netScope?.launch { server.updateHostTrack(trackName, endUs, located, review) }
             }
             Role.CLIENT -> sendTrackInfo()
             Role.NONE -> Unit
         }
     }
 
+    @Volatile private var reportedLeadMs = -1
+
     private fun sendTrackInfo() {
         val link = client ?: return
-        val ready = clockSync.ready
-        netScope?.launch {
-            link.send(Msg(type = MsgType.TRACK, from = "client", trackName = lastTrackName, endUs = lastEndUs, ready = ready, located = lastLocated))
-        }
+        if (acceptNextBook || leaving) return
+        val lead = localLeadMs()
+        reportedLeadMs = lead
+        val msg = Msg(type = MsgType.TRACK, from = "client", trackName = lastTrackName, endUs = lastEndUs,
+            ready = clockSync.ready, located = lastLocated, review = lastReview, songId = _state.value.bookmarks.songId, outputLeadMs = lead)
+        netScope?.launch { if (client === link && !leaving) link.send(msg) }
     }
 
     // ---------- 客户端 ----------
 
-    private fun handleHostMessage(msg: Msg) {
+    private fun handleHostMessage(msg: Msg, receivedUs: Long) {
         when (msg.type) {
             MsgType.ACCEPTED -> {
+                clockSync.connectRoom(msg.roomId)
+                val knownClock = clockSync.ready
                 _state.update { st ->
                     st.copy(
-                        connected = true,
+                        connected = true, clockReady = knownClock,
+                        offsetMs = if (knownClock) st.offsetMs else 0.0,
+                        rttMs = if (knownClock) st.rttMs else 0.0,
                         status = "已加入房间，对时中…",
                         roomName = msg.name.ifBlank { st.roomName },
                         selfId = msg.reason,
-                        bookmarks = RoomBookmarks()
+                        shares = emptyList(), exchangeStatus = ""
                     )
                 }
-                sendTrackInfo()
+            }
+
+            MsgType.ROOM_ENDED -> {
+                leaveRoom()
+                appContext?.let { android.widget.Toast.makeText(it, "主机已结束排练", android.widget.Toast.LENGTH_SHORT).show() }
             }
 
             MsgType.REJECTED -> {
-                val rejected = client
-                leaving = true
-                scope?.launch(Dispatchers.Main.immediate) {
-                    if (client !== rejected) return@launch
-                    leaveRoom()
-                    _state.update { it.copy(screen = SessionState.SCREEN_JOIN, error = msg.reason) }
+                // 重试遇到另一版本的主机不代表原房间主动结束，不能中断本地播放。
+                if (_state.value.screen == SessionState.SCREEN_ROOM) {
+                    _state.update { it.copy(status = msg.reason, reconnecting = true, connected = false) }
+                } else {
+                    closeSession(stayOnJoin = true)
+                    _state.update { it.copy(error = msg.reason) }
                     refreshRooms()
                 }
             }
 
-            MsgType.MEMBERS -> _state.update { it.copy(members = msg.members) }
+            MsgType.SONG_OFFER -> exchange?.receiveDirectory(msg)
+            MsgType.MEMBERS -> {
+                val title = RoomNames.label(msg.name)
+                if (title.isNotBlank() && title != _state.value.roomName) {
+                    _state.update { it.copy(roomName = title) }
+                    if (_state.value.screen == SessionState.SCREEN_ROOM)
+                        appContext?.let { SessionService.start(it, "已加入 · $title") }
+                }
+                _state.update {
+                    if (msg.songId == it.bookmarks.songId) it.withMembers(msg.members, _plan.value.isPlaying, msg.endUs) else it
+                }
+                exchange?.prune()
+            }
 
             MsgType.BOOKMARKS -> {
                 val next = msg.bookmarks ?: return
-                _state.update { st -> st.copy(bookmarks = st.bookmarks.receive(next)) }
+                val previous = _state.value.bookmarks
+                val first = acceptNextBook
+                val accepted = previous.receive(next, first)
+                if (!first && accepted === previous) return
+                val switched = previous.changedSong(accepted)
+                if (switched) {
+                    exchange?.clear()
+                    val ctrl = _controller.value
+                    if (ctrl != null && (ctrl.loaded || ctrl.loading)) {
+                        ctrl.clearTrack()
+                        ctrl.errorText = "主机已换曲，请重新选择本机分轨。"
+                    }
+                }
+                _state.update { st ->
+                    if (switched) st.copy(bookmarks = accepted, playingEndUs = 0,
+                        shares = emptyList(), exchangeStatus = "",
+                        members = st.members.map { it.copy(endUs = 0, trackName = "", located = false, review = false) })
+                    else st.copy(bookmarks = accepted)
+                }
+                acceptNextBook = false
+                if (first || switched) sendTrackInfo()
             }
 
             MsgType.CLOCK_PONG -> {
-                val t4 = Clock.nowUs()
+                val t4 = receivedUs
                 val wasReady = clockSync.ready
                 clockSync.onPong(msg.t1, msg.t2, msg.t3, t4)
                 val nowReady = clockSync.ready
@@ -699,19 +969,21 @@ object Session {
                             offsetMs = offset / 1000.0,
                             rttMs = rtt / 1000.0,
                             clockReady = nowReady,
-                            status = if (nowReady) "已同步" else st.status
+                            status = if (nowReady) "已同步" else "对时中…"
                         )
                     }
                 }
-                if (nowReady && !wasReady) sendTrackInfo()
+                if (nowReady != wasReady || reportedLeadMs != localLeadMs()) sendTrackInfo()
             }
 
             MsgType.PLAN -> {
                 val p = msg.plan ?: return
+                if (acceptNextBook || msg.songId != _state.value.bookmarks.songId) return
                 // 只接受更新的计划，迟到的旧消息直接忽略
                 if (acceptNextPlan || p.epoch >= _plan.value.epoch) {
                     acceptNextPlan = false
                     setPlan(p)
+                    if (p.isPlaying && msg.endUs > 0) _state.update { it.copy(playingEndUs = maxOf(it.roomEndUs, msg.endUs)) }
                     Log.i(TAG, "收到计划 epoch=${p.epoch} ${p.state} pos=${p.positionUs}us")
                 }
             }

@@ -6,6 +6,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ClockSyncTest {
+    @Test fun reconnectReusesOnlyTheSameRoomAndRejectsIsolatedJumps() {
+        val c = ClockSync()
+        fun pong(offset: Long, half: Long = 2000L) = c.onPong(0, half - offset, half - offset, 2 * half)
+        c.connectRoom("room-1")
+        repeat(16) { pong(10_000) }
+        c.connectRoom("room-1")
+        assertTrue(c.ready)
+        pong(3_500_000, 200)
+        assertEquals(10_000.0, c.best()!!.first, 0.01)
+        pong(10_000)
+        repeat(3) { pong(3_500_000, 5_000) }
+        assertFalse(c.ready)
+        repeat(2) { pong(3_500_000, 5_000) }
+        assertTrue(c.ready)
+        assertEquals(3_500_000.0, c.best()!!.first, 0.01)
+        c.connectRoom("room-2")
+        assertFalse(c.ready)
+        assertTrue(c.best() == null)
+        repeat(ClockSync.READY_SAMPLES) { pong(-4_000_000, 9000) }
+        assertEquals(-4_000_000.0, c.best()!!.first, 0.01)
+    }
 
     @Test
     fun 取往返最短的样本() {

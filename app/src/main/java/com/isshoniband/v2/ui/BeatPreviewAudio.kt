@@ -3,6 +3,8 @@ package com.isshoniband.v2.ui
 import com.isshoniband.v2.analysis.BeatAnalyzer
 import com.isshoniband.v2.analysis.BeatEstimate
 import com.isshoniband.v2.audio.AudioDecoder
+import com.isshoniband.v2.audio.WaveCache
+import com.isshoniband.v2.audio.WAVE_INTERVAL_US
 import com.isshoniband.v2.audio.RehearsalPlayer
 import com.isshoniband.v2.sync.*
 import kotlinx.coroutines.*
@@ -10,11 +12,21 @@ import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
-internal const val PEAK_US = 10_000L
-internal data class ScanResult(val peaks: FloatArray, val estimate: BeatEstimate?)
-
-internal suspend fun scanReference(file: File, detect: Boolean, progress: (Int) -> Unit) =
+internal const val PEAK_US = WAVE_INTERVAL_US
+private const val PEAKS_PER_SECOND = 1_000_000L / PEAK_US
+internal suspend fun scanReference(
+    file: File, cache: WaveCache, detect: () -> Boolean, wave: (FloatArray) -> Unit,
+    progress: (Int) -> Unit, measured: (Long) -> Unit, building: () -> Unit
+): BeatEstimate? =
     withContext(Dispatchers.Default) {
+        val hash = withContext(Dispatchers.IO) { cache.identify(file) { isActive } }
+        val saved = hash?.let { withContext(Dispatchers.IO) { cache.load(it) } }
+        if (saved != null) {
+            measured(saved.durationUs)
+            wave(saved.peaks)
+            // 再次定位只读峰值。用户主动识别时，算法仍需要原始 PCM。
+            if (!detect()) return@withContext null
+        } else building()
         file.inputStream().use { stream ->
             val decoder = AudioDecoder()
             try {
@@ -22,22 +34,32 @@ internal suspend fun scanReference(file: File, detect: Boolean, progress: (Int) 
                 val rate = decoder.sampleRate
                 val channels = decoder.channels
                 require(rate > 0 && channels > 0)
-                val analyzer = if (detect) BeatAnalyzer(rate, channels) else null
-                var peaks = FloatArray(8192)
+                var analyzer = if (detect()) BeatAnalyzer(rate, channels) else null
+                var peaks = FloatArray(if (saved == null) 8192 else 0)
                 var frames = 0L
+                // 先展示开头，后续按几何级数发布不可变快照，长音轨的总复制量仍为线性。
+                var nextWave = rate.toLong()
+                fun snapshot() = peaks.copyOf(((frames - 1) * PEAKS_PER_SECOND / rate + 1).toInt())
                 var lastProgress = -1
                 while (true) {
                     ensureActive()
+                    if (saved != null && !detect()) return@withContext null
                     val pcm = decoder.decodeChunk() ?: break
+                    if (analyzer != null && !detect()) analyzer = null
                     analyzer?.add(pcm)
                     var i = 0
-                    while (i + channels <= pcm.size) {
-                        val bin = (frames * 100 / rate).toInt()
+                    if (saved != null) frames += pcm.size / channels
+                    else while (i + channels <= pcm.size) {
+                        val bin = (frames * PEAKS_PER_SECOND / rate).toInt()
                         if (bin >= peaks.size) peaks = peaks.copyOf(peaks.size * 2)
                         repeat(channels) {
                             peaks[bin] = maxOf(peaks[bin], abs(pcm[i++].toInt()) / 32768f)
                         }
                         frames++
+                    }
+                    if (saved == null && frames >= nextWave) {
+                        wave(snapshot())
+                        nextWave *= 2
                     }
                     if (decoder.durationUs > 0) {
                         val done = (frames * 100_000_000.0 / rate / decoder.durationUs).toInt().coerceAtMost(99)
@@ -49,7 +71,16 @@ internal suspend fun scanReference(file: File, detect: Boolean, progress: (Int) 
                 }
                 check(frames > 0)
                 ensureActive()
-                ScanResult(peaks.copyOf(((frames - 1) * 100 / rate + 1).toInt()), analyzer?.finish())
+                if (saved == null) {
+                    val end = decoder.mediaDurationUs.takeIf { it > 0 } ?: (frames * 1_000_000L / rate)
+                    val complete = snapshot()
+                    measured(end)
+                    wave(complete)
+                    if (hash != null) withContext(Dispatchers.IO) {
+                        cache.save(file, hash, end, complete) { isActive }
+                    }
+                }
+                analyzer?.finish { isActive && detect() }
             } finally {
                 decoder.close()
             }
@@ -59,7 +90,7 @@ internal suspend fun scanReference(file: File, detect: Boolean, progress: (Int) 
 // 只在本机试听的副本里关闭预备拍，应用到歌曲的仍是原网格。
 // 首拍前最多听一秒原曲。若首拍设在文件之前，仍从那个正式拍点开始。
 internal fun previewPlan(grid: Grid): RoomPlan {
-    val audition = grid.copy(active = true, countInBars = 0)
+    val audition = grid.copy(active = true, countOnly = false, countInBars = 0, countInBeats = null)
     val intro = (audition.anchorUs - 1_000_000L).coerceAtLeast(0L)
     return RoomPlan(state = com.isshoniband.v2.sync.PlanState.PLAYING, grid = audition,
         positionUs = minOf(intro, audition.anchorUs), musicFromUs = intro, clicksFromUs = audition.anchorUs)
@@ -74,6 +105,9 @@ internal fun RoomPlan.fromCursor(position: Long) = copy(
 
 internal class PreviewAudio(private val delayMs: Int) : RehearsalPlayer.TimeBase {
     private val output = RehearsalPlayer()
+    val issue get() = output.outputIssue
+    val decodeFailed get() = output.decodeFailed
+    fun retry() = output.retryOutput()
     @Volatile private var current = RoomPlan()
     override fun plan() = current
     override fun offsetUs() = 0.0
@@ -88,7 +122,6 @@ internal class PreviewAudio(private val delayMs: Int) : RehearsalPlayer.TimeBase
                 output.musicGain = .78f
                 output.setSource(file)
                 output.start()
-                check(output.isStarted)
                 output.sourceDurationUs
             }
             onReady(end)
@@ -108,7 +141,7 @@ internal class PreviewAudio(private val delayMs: Int) : RehearsalPlayer.TimeBase
         seek(position)
         current = base.fromCursor(position).copy(
             epoch = current.epoch + 1,
-            startAtHostUs = Clock.nowUs() + delayMs * 1000L + 450_000L
+            startAtHostUs = Clock.nowUs() + (delayMs + maxOf(450, output.outputQueueLeadMs.coerceAtMost(1500) + 100)) * 1000L
         )
     }
 

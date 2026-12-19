@@ -38,99 +38,78 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.prefs.DevicePreset
+import com.isshoniband.v2.prefs.LocalPrefs
 import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.prefs.TrackPreset
-import com.isshoniband.v2.sync.Session
 import java.util.Locale
 
-internal fun TrackPreset.summary() = String.format(
-    Locale.US, "%s BPM · 每小节 %d 拍 · 预备 %d 小节",
-    grid().tempoLabel, beatsPerBar, countInBars
-) + if (bookmarks.isEmpty()) "" else " · ${bookmarks.size} 个书签"
+internal fun TrackPreset.summary() = grid().let { "${it.tempoLabel} BPM · ${it.meterLabel} · ${it.countInLabel}" } +
+    if (bookmarks.isEmpty()) "" else " · ${bookmarks.size} 个书签"
 
-internal fun DevicePreset.summary(): String {
-    val vibration = if (hapticEnabled) "$hapticStrength%（${signedMs(hapticOffsetMs)}）" else "关"
-    return "延迟 $audioOffsetMs ms · 震动 $vibration · 节拍器 $metronomeVolume%"
-}
+internal fun DevicePreset.summary() = "延迟 $audioOffsetMs ms · 震动补偿 ${signedMs(hapticOffsetMs)}"
 
 @Composable
-fun PresetScreen(context: Context) {
+fun PresetScreen(context: Context, onBack: () -> Unit) {
     val store = remember { PresetStore(context) }
-    var tracks by remember { mutableStateOf(store.tracks()) }
+    val prefs = remember { LocalPrefs(context) }
     var alignments by remember { mutableStateOf(store.alignments()) }
     var devices by remember { mutableStateOf(store.devices()) }
     var editing by remember { mutableStateOf<DevicePreset?>(null) }
-    var tab by remember { mutableIntStateOf(0) }
+    var tab by remember { mutableIntStateOf(2) }
 
-    NavigationScaffold(title = { Text("预设管理") }, onBack = Session::goHome) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-            Column(
-                Modifier.widthIn(max = 720.dp).fillMaxSize().padding(horizontal = 16.dp).padding(top = 6.dp)
-            ) {
-                Box(Modifier.fillMaxWidth().besideNavigationCapsule()) {
-                    if (alignments.isEmpty() && tab != 1) {
-                        Choices(listOf("曲目", "设备"), if (tab == 0) 0 else 1) { tab = if (it == 0) 0 else 2 }
-                    } else Choices(listOf("曲目", "旧版偏移", "设备"), tab) { tab = it }
-                }
-                val empty = when (tab) {
-                    0 -> tracks.isEmpty()
-                    1 -> alignments.isEmpty()
-                    else -> devices.isEmpty()
-                }
-                val hint = when (tab) {
-                    0 -> "主机在「歌曲设置」里保存和套用速度、拍号和预备拍。乐谱定位跟随本机文件保存。"
-                    1 -> "旧预设未记录对应文件，仅供查阅。请在「乐谱定位」里选好对应的拍点。"
-                    else -> "在「设备设置」里保存和切换耳机的延迟、震动和节拍器音量。"
-                }
-                androidx.compose.runtime.key(tab) {
-                    ScrollColumn(
-                        Modifier.weight(1f).fillMaxWidth(), Modifier.padding(top = 18.dp, bottom = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        if (empty) {
-                            EmptyState(
-                                symbol = listOf(Symbol.Metronome, Symbol.Align, Symbol.Headphones)[tab],
-                                title = listOf("还没有曲目预设", "没有旧版偏移", "还没有设备预设")[tab],
-                                detail = hint
-                            )
-                        } else {
-                            SupportingText(hint, Modifier.padding(horizontal = 4.dp))
-                            Panel {
-                                when (tab) {
-                                    0 -> tracks.forEachIndexed { index, preset ->
-                                        if (index > 0) PanelDivider(16.dp)
-                                        PresetRow(
-                                            name = preset.name, detail = preset.summary(),
-                                            selected = preset.name == store.selectedTrack(),
-                                            onDelete = {
-                                                store.deleteTrack(preset.name)
-                                                tracks = store.tracks()
-                                            }
-                                        )
-                                    }
-                                    1 -> alignments.forEachIndexed { index, preset ->
-                                        if (index > 0) PanelDivider(16.dp)
-                                        PresetRow(
-                                            name = preset.name, detail = signedMs(preset.trackStartOffsetMs),
-                                            selected = false,
-                                            onDelete = {
-                                                store.deleteAlignment(preset.name)
-                                                alignments = store.alignments()
-                                            }
-                                        )
-                                    }
-                                    else -> devices.forEachIndexed { index, preset ->
-                                        if (index > 0) PanelDivider(16.dp)
-                                        PresetRow(
-                                            name = preset.name, detail = preset.summary(),
-                                            selected = preset.name == store.selectedDevice(),
-                                            edit = true, onClick = { editing = preset },
-                                            onDelete = {
-                                                store.deleteDevice(preset.name)
-                                                devices = store.devices()
-                                            }
-                                        )
-                                    }
+    SheetFrame("设备预设", onBack, closeLabel = "返回") {
+        Column(Modifier.fillMaxSize().padding(top = 6.dp)) {
+            Box(Modifier.fillMaxWidth()) {
+                if (alignments.isNotEmpty() || tab == 1)
+                    Choices(listOf("设备", "旧版偏移"), if (tab == 2) 0 else 1) { tab = if (it == 0) 2 else 1 }
+            }
+            val empty = when (tab) {
+                1 -> alignments.isEmpty()
+                else -> devices.isEmpty()
+            }
+            val hint = when (tab) {
+                1 -> "旧预设未记录对应文件，仅供查阅。请在「乐谱定位」里选好对应的拍点。"
+                else -> "在「耳机与延迟」里保存和切换耳机延迟与震动补偿。"
+            }
+            androidx.compose.runtime.key(tab) {
+                ScrollColumn(
+                    Modifier.weight(1f).fillMaxWidth(), Modifier.padding(top = 18.dp, bottom = 24.dp), outer = ScrollGutter,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    if (empty) {
+                        EmptyState(
+                            symbol = listOf(Symbol.Metronome, Symbol.Align, Symbol.Headphones)[tab],
+                            title = listOf("还没有曲目预设", "没有旧版偏移", "还没有设备预设")[tab],
+                            detail = hint
+                        )
+                    } else {
+                        SupportingText(hint, Modifier.padding(horizontal = 4.dp))
+                        Panel {
+                            when (tab) {
+                                1 -> alignments.forEachIndexed { index, preset ->
+                                    if (index > 0) PanelDivider(16.dp)
+                                    PresetRow(
+                                        name = preset.name, detail = signedMs(preset.trackStartOffsetMs),
+                                        selected = false,
+                                        onDelete = {
+                                            store.deleteAlignment(preset.name)
+                                            alignments = store.alignments()
+                                        }
+                                    )
+                                }
+                                else -> devices.forEachIndexed { index, preset ->
+                                    if (index > 0) PanelDivider(16.dp)
+                                    PresetRow(
+                                        name = preset.name, detail = preset.summary(),
+                                        selected = preset.name == store.selectedDevice() &&
+                                            preset.audioOffsetMs == prefs.audioOffsetMs &&
+                                            preset.hapticOffsetMs == prefs.hapticOffsetMs,
+                                        edit = true, onClick = { editing = preset },
+                                        onDelete = {
+                                            store.deleteDevice(preset.name)
+                                            devices = store.devices()
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -140,6 +119,7 @@ fun PresetScreen(context: Context) {
         }
     }
 
+    androidx.compose.runtime.CompositionLocalProvider(LocalHomeSide provides null) {
     editing?.let { original ->
         var draft by remember(original) { mutableStateOf(original) }
         val name = draft.name.trim()
@@ -149,8 +129,7 @@ fun PresetScreen(context: Context) {
             onDismiss = { editing = null },
             canSave = name.isNotEmpty() && !conflict,
             onSave = {
-                store.saveDevice(draft.copy(name = name))
-                if (name != original.name) store.deleteDevice(original.name)
+                store.editDevice(original, draft.copy(name = name), prefs)
                 devices = store.devices()
                 editing = null
             }
@@ -168,6 +147,7 @@ fun PresetScreen(context: Context) {
             DeviceControls(draft) { draft = it }
         }
     }
+}
 }
 
 @Composable

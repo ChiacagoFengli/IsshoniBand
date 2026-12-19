@@ -4,6 +4,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SoftwarePolicyTest {
+    @Test fun controlsKeepExplicitSelectionAndMigrateInvalidValues() {
+        assertEquals(0, DefaultVideoSeconds)
+        for (v in listOf(0, 2, 3, 4, 6)) assertEquals(v, controlTimeout(v))
+        for (v in listOf(-1, 1, 5, 888)) assertEquals(DefaultVideoSeconds, controlTimeout(v))
+    }
+
     @Test fun screenLifecycle() {
         for (playing in listOf(false, true)) {
             for (mode in ScreenMode.entries) assertFalse(mode.keepsAwake(false, playing))

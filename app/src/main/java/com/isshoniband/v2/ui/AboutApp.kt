@@ -1,0 +1,68 @@
+package com.isshoniband.v2.ui
+
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
+import com.isshoniband.v2.BuildConfig
+import com.isshoniband.v2.R
+
+private const val REPOSITORY = "https://github.com/ChiacagoFengli/IsshoniBand"
+
+@Composable
+internal fun AboutApp(onLicenses: () -> Unit, onDismiss: () -> Unit) {
+    val browser = LocalUriHandler.current
+    val context = LocalContext.current
+    fun visit(suffix: String) {
+        runCatching { browser.openUri(REPOSITORY + suffix) }.onFailure {
+            Toast.makeText(context, "无法打开链接，请检查浏览器。", Toast.LENGTH_SHORT).show()
+        }
+    }
+    SettingsSheet("关于一休尼帮多", onDismiss, closeLabel = "返回") {
+        Column(Modifier.fillMaxWidth().padding(vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Image(painterResource(R.drawable.ic_launcher_foreground), null,
+                Modifier.size(88.dp).background(Color(0xFFFCFDFF), RoundedCornerShape(22.dp)))
+            Text("一休尼帮多", style = MaterialTheme.typography.headlineSmall)
+            SupportingText("IsshoniBand  ·  v${BuildConfig.VERSION_NAME}")
+        }
+        Panel {
+            SettingRow("使用说明", onClick = { visit("#readme") })
+            PanelDivider()
+            SettingRow("检查更新", detail = "在 GitHub 查看发布版本", onClick = { visit("/releases") })
+            PanelDivider()
+            SettingRow("反馈问题", onClick = { visit("/issues") })
+            PanelDivider()
+            SettingRow("项目主页", value = "GitHub", onClick = { visit("") })
+            PanelDivider()
+            SettingRow("开源许可", onClick = onLicenses)
+        }
+    }
+}
+
+@Composable
+internal fun DependencyLicenses(onDismiss: () -> Unit) {
+    val assets = LocalContext.current.assets
+    val notes = remember(assets) {
+        assets.open("third-party-notices.txt").bufferedReader().use { it.readText() }
+    }
+    SettingsSheet("开源许可", onDismiss, closeLabel = "返回") {
+        SectionLabel("第三方组件")
+        Panel(inset = 16.dp) {
+            SelectionContainer { Text(notes, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+}

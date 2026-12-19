@@ -131,7 +131,7 @@ class HostSongBookTest {
     }
 
     @Test
-    fun 两条主机分轨分别保存草稿_存为曲目后自动找回_删预设清除关联() {
+    fun 两条主机分轨分别保存草稿_打开曲目才恢复编排_删预设清除关联() {
         var book = open()
         book.openFile("A.mp3")
         book.mark(2500, "开始")
@@ -146,6 +146,8 @@ class HostSongBookTest {
         assertEquals("换拍", book.snapshot.items.single().name)
         book = open()
         book.openFile("A.mp3")
+        assertTrue(book.snapshot.presetName.isEmpty())
+        book.openSong("第一首")
         assertEquals("第一首", book.snapshot.presetName)
         assertEquals(2500L, book.snapshot.items.single().positionMs)
         book.delete("第一首")
@@ -163,12 +165,14 @@ class HostSongBookTest {
         book.mark(42)
         assertEquals(42L, open().snapshot.items.single().positionMs)
         book.save("现场版", Grid())
-        book.openFile("伴奏.mp3")
+        book.choosePart("伴奏.mp3")
         assertEquals("现场版", book.snapshot.presetName)
         assertEquals(42L, book.snapshot.items.single().positionMs)
         book.openFile("")
         assertTrue(book.snapshot.items.isEmpty())
         book.openFile("伴奏.mp3")
+        assertTrue(book.snapshot.items.isEmpty())
+        book.openSong("现场版")
         assertFalse(book.snapshot.items.isEmpty())
     }
 
@@ -203,5 +207,35 @@ class HostSongBookTest {
         assertEquals(3_500_000L, saved.rememberedLoop(Grid(), 0)?.startUs)
         saved.remove(saved.current(b))
         assertEquals(null, saved.rememberedLoop(Grid(), 0))
+    }
+    @Test fun practiceEditsKeepTeamPolicyAndDraftGrid() {
+        for (sample in com.isshoniband.v2.sync.TempoSamples.four) {
+            val book = open()
+            val team = sample.copy(active = false, countOnly = false, countInBars = 2)
+            book.applyPreview(team)
+            assertEquals(team, open().savedGrid)
+            val key = "T" + team.tempoLabel
+            book.save(key, team)
+            val personal = team.forPractice().copy(beatsPerBar = 3)
+            assertTrue(personal.active)
+            book.applyPreview(personal, personal = true)
+            val restored = open()
+            restored.openSong(key)
+            assertEquals(team.copy(beatsPerBar = 3), restored.savedGrid)
+            val countOnly = team.copy(active = true, countOnly = true)
+            restored.applyPreview(countOnly)
+            restored.applyPreview(countOnly.forPractice().copy(countInBars = 1), personal = true)
+            assertEquals(countOnly.copy(countInBars = 1), restored.savedGrid)
+        }
+    }
+
+    @Test fun localBookmarkLimitsMatchExport() {
+        val book = open()
+        val valid = "字".repeat(256)
+        book.mark(1500, valid)
+        val first = book.snapshot.items.single()
+        book.edit(book.current(first), valid + "字", 2000L)
+        book.mark(3000L, valid + "字")
+        assertEquals(first, book.snapshot.items.single())
     }
 }

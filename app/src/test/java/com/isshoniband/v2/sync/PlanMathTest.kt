@@ -84,10 +84,11 @@ class PlanMathTest {
     }
 
     @Test
-    fun 节拍器关_不让位() {
+    fun 节拍器关闭仍保留预备时间() {
         val g = g120.copy(active = false, countInBars = 2, anchorUs = -510_000L)
         val p = PlanMath.planPlay(30_000_000L, g, 0L, 1)
-        assertEquals(30_000_000L, p.positionUs)
+        assertEquals(26_000_000L, p.positionUs)
+        assertFalse(p.clickAllowed(28_000_000.0))
         assertFalse(p.clickAllowed(31_000_000.0))
     }
 

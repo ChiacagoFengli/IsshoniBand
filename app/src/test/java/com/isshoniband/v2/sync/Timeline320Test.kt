@@ -19,8 +19,8 @@ class Timeline320Test {
     }
 
     @Test fun countInStartsOnGridEvenAfterRounding() {
-        for (bpm in listOf(11973, 18100, 12000, 32500, 6011)) {
-            val g = grid.withAutoTempo(bpm)
+        for (tempo in TempoSamples.four) {
+            val g = tempo.copy(anchorUs = grid.anchorUs, countInBars = 1)
             for (k in 0..256L) {
                 val beat = g.beatTimeUs(k).toLong()
                 for (entry in listOf(beat, beat + 1, beat + 12345)) {

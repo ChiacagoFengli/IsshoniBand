@@ -19,7 +19,16 @@ import kotlinx.coroutines.withContext
 import com.isshoniband.v2.audio.HapticScheduler
 import com.isshoniband.v2.audio.RehearsalPlayer
 import com.isshoniband.v2.prefs.LocalPrefs
+import com.isshoniband.v2.sync.BackStep
+import com.isshoniband.v2.sync.VideoMode
+import com.isshoniband.v2.sync.VideoAudio
+import com.isshoniband.v2.sync.IndependentVideo
 import com.isshoniband.v2.sync.Clock
+import com.isshoniband.v2.sync.videoFileGrid
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import com.isshoniband.v2.sync.Grid
 import com.isshoniband.v2.sync.ScorePoint
 import com.isshoniband.v2.prefs.PresetStore
@@ -51,14 +60,20 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         private set
     var trackFile by mutableStateOf<File?>(null)
         private set
+    var mediaSong by mutableStateOf("")
+        private set
     var hasVideo by mutableStateOf(false)
         private set
-    var videoMuted by mutableStateOf(false)
-        private set
-    val trackMuted: Boolean get() = musicMuted || (hasVideo && videoMuted)
+    // 视频自带的音轨只在本次打开期间静音，换回音频时恢复原来的分轨偏好。
+    private var videoMuted by mutableStateOf(false)
+    val trackMuted: Boolean get() = if (hasVideo) videoMuted else musicMuted
 
-    fun muteVideo(mute: Boolean) {
-        videoMuted = mute
+    fun setTrackMuted(mute: Boolean) {
+        if (hasVideo) videoMuted = mute
+        else {
+            musicMuted = mute
+            prefs.audioMuted = mute
+        }
         applyAll()
     }
 
@@ -74,17 +89,18 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
     var audioOffsetMs by mutableIntStateOf(prefs.audioOffsetMs)
         private set
     // null 表示使用默认的 0 秒 = 第 1 小节第 1 拍，直接可以播放。
+    var followCenti by mutableStateOf<Int?>(null)
+        private set
     var savedPoint by mutableStateOf<ScorePoint?>(null)
         private set
-    val scorePoint get() = savedPoint ?: ScorePoint()
-    var trackOffsetUs by mutableLongStateOf(0L)
+    val scorePoint get() = (savedPoint ?: ScorePoint()).inGrid(plan().grid)
+    var trackTiming by mutableStateOf(com.isshoniband.v2.sync.TrackTiming())
         private set
     var musicVolume by mutableIntStateOf(prefs.audioVolume)
         private set
     var musicGainDb by mutableIntStateOf(prefs.audioGainDb)
         private set
-    var musicMuted by mutableStateOf(prefs.audioMuted)
-        private set
+    private var musicMuted by mutableStateOf(prefs.audioMuted)
     var metroVolume by mutableIntStateOf(prefs.metronomeVolume)
         private set
     var metroGainDb by mutableIntStateOf(prefs.metronomeGainDb)
@@ -98,14 +114,123 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         applyAll()
     }
 
-    var metroMuted by mutableStateOf(prefs.metronomeMuted)
-        private set
+    val personal = Session.state.value.personal
+    private var clickChoice by mutableIntStateOf(prefs.clickPreference(personal))
+    val countOnly get() = clickChoice == 1
+    val metroMuted get() = clickChoice == 2
+
+    fun setClickPreference(choice: Int) {
+        clickChoice = choice.coerceIn(0, 2)
+        prefs.saveClickPreference(personal, clickChoice)
+        applyAll()
+    }
+
     var hapticEnabled by mutableStateOf(prefs.hapticEnabled)
         private set
     var hapticStrength by mutableIntStateOf(prefs.hapticStrength)
         private set
     var hapticOffsetMs by mutableIntStateOf(prefs.hapticOffsetMs)
         private set
+
+    // 独立视频仅对当前分轨和当前看谱页面生效，绝不写 Session 的房间计划。
+    private val localVideo = MutableStateFlow<IndependentVideo?>(null)
+    internal val videoPlayback = localVideo.asStateFlow()
+    private var endVideoJob: Job? = null
+    fun independentPlan(): RoomPlan? = localVideo.value?.plan
+    override fun videoAudio(): VideoAudio? = localVideo.value?.audio
+    internal fun currentFilePosition(video: IndependentVideo) = video.head(Clock.nowUs(), plan(), offsetUs())
+    internal fun onRoomPlan(room: RoomPlan) {
+        val current = localVideo.value ?: return
+        if (room.loop != null) linkVideo() else publishVideo(current.roomChanged(room))
+    }
+
+    private fun publishVideo(next: IndependentVideo?) {
+        if (next === localVideo.value) return
+        endVideoJob?.cancel()
+        val wasPlaying = localVideo.value?.playing == true
+        localVideo.value = next
+        if (!wasPlaying && next?.playing == true && Session.controller.value === this) {
+            Session.exchange?.interrupt("本机视频已播放，未完成的传输已取消。")
+        }
+        endVideoJob = if (next != null && next.playing) imports.launch {
+            while (localVideo.value === next) {
+                val now = Clock.nowUs()
+                val room = plan()
+                val remaining = if (next.timing == null) {
+                    next.plan.startAtHostUs + next.durationUs - next.plan.positionUs - now
+                } else {
+                    val end = next.timing.scoreAt(next.durationUs)
+                    (room.hostUsAtTimeline(end) + offsetUs() - now).toLong()
+                }
+                if (remaining <= 0) {
+                    localVideo.compareAndSet(next, next.seek(next.durationUs))
+                    break
+                }
+                delay(((remaining + 999L) / 1000L).coerceIn(1L, 2_000L))
+            }
+        } else null
+    }
+
+    internal fun linkVideo() = publishVideo(null)
+
+    internal fun changeVideoMode(mode: VideoMode): String? {
+        if (mode == VideoMode.SYNC) {
+            linkVideo()
+            return null
+        }
+        val file = trackFile ?: return "视频还没准备好"
+        if (!hasVideo || trackDurationUs <= 0L || loading) return "视频还没准备好"
+        val room = plan()
+        if (Session.state.value.practice != null || room.loop != null) return "请先关闭循环练习"
+        val old = localVideo.value
+        val source = if (old == null) store.videoSource(file, room.grid) else null
+        val now = Clock.nowUs()
+        val offset = offsetUs()
+        val local = old ?: IndependentVideo.detach(room, now - offset, trackTiming,
+            trackDurationUs, source, savedPoint)
+        publishVideo(local.switchTo(mode, now, room, offset, fromSync = old == null))
+        return null
+    }
+
+    internal fun toggleVideo(): String? {
+        val current = localVideo.value ?: return null
+        val room = plan()
+        if (current.mode == VideoMode.BEAT && !room.isPlaying) return "请先启动房间节拍器"
+        val next = current.toggle(Clock.nowUs(), player.videoLeadUs, room, offsetUs())
+        publishVideo(next)
+        return if (!current.playing && !next.playing) "视频太短，无法对齐当前拍点" else null
+    }
+
+    internal fun moveVideo(step: BackStep, forward: Boolean) {
+        val current = localVideo.value ?: return
+        publishVideo(current.move(step, forward, Clock.nowUs(), player.videoLeadUs, plan(), offsetUs()))
+    }
+
+    internal fun scrubVideo(positionUs: Long) {
+        val current = localVideo.value ?: return
+        if (current.mode != VideoMode.FREE) return
+        publishVideo(current.seek(positionUs, current.playing, Clock.nowUs() + player.videoLeadUs))
+    }
+
+    internal fun seekVideo(positionUs: Long) {
+        val current = localVideo.value ?: return
+        publishVideo(current.seek(positionUs))
+    }
+
+    // 直接打开文件时，曲库草稿与房间可能用同一个键。在写入单拍前保留原视频谱拍数。
+    internal fun preserveVideoMeter(file: File, next: Grid) {
+        val before = store.videoSource(file, plan().grid) ?: return
+        if (before.beatsPerBar != next.beatsPerBar) store.setVideoMeter(file, before, before.beatsPerBar)
+    }
+
+    internal fun videoMeter(beats: Int) {
+        val current = localVideo.value ?: return
+        if (current.playing || current.grid.beatsPerBar == beats) return
+        val file = trackFile ?: return
+        val source = store.setVideoMeter(file, current.grid, beats)
+        val grid = videoFileGrid(source, savedPoint, plan().grid)
+        publishVideo(current.copy(plan = current.plan.copy(grid = grid)).roomChanged(plan()))
+    }
 
     // ---------- TimeBase ----------
     override fun plan(): RoomPlan = Session.plan.value
@@ -126,6 +251,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     /** 释放要等线程退出（最多约 1 秒），放后台做，不卡界面 */
     fun release() {
+        linkVideo()
         imports.cancel()
         loadId++
         player.timeBase = null
@@ -142,6 +268,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         // 节拍器静音只压音量，震动照样按拍走
         player.accentEnabled = accentEnabled
         haptics.accentEnabled = accentEnabled
+        player.clickCountOnly = countOnly
         player.clickGain = Gain.linear(metroVolume, metroGainDb, metroMuted)
         haptics.enabled = hapticEnabled
         haptics.strength = hapticStrength / 100f
@@ -151,7 +278,16 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
     // ---------- 分轨 ----------
 
     /** 先在后台打开并解出第一块。快速换歌、清除或离房后丢弃迟到的结果。 */
-    fun loadTrack(file: File, onReady: () -> Unit = {}) {
+    fun loadTrack(
+        file: File,
+        song: String = Session.state.value.let {
+            if (it.role == com.isshoniband.v2.sync.Role.HOST) it.bookmarks.presetName else ""
+        },
+        follow: Boolean? = null,
+        onReady: () -> Unit = {}
+    ) {
+        val songId = Session.state.value.bookmarks.songId
+        if (!Session.canPickTrack(songId) || Session.controller.value !== this || loading) return
         val id = ++loadId
         loading = true
         errorText = ""
@@ -160,11 +296,22 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
             try {
                 withContext(Dispatchers.IO) { pending = TrackSource.open(file) }
                 if (loadId != id || Session.controller.value !== this@RoomController) return@launch
+                if (!Session.canPickTrack(songId)) {
+                    errorText = "房间已换曲或开始播放，请暂停后重新选分轨。"
+                    return@launch
+                }
                 val source = checkNotNull(pending)
-                val point = store.point(file)
-                player.setPreparedSource(source, point?.offsetUs(plan().grid) ?: 0L)
+                val scope = song.takeIf { it.isNotBlank() && store.librarySnapshot().files.containsPart(it, file.name) }.orEmpty()
+                val point = store.point(file, scope)
+                val followSpeed = follow ?: store.speedChoice(file, scope) ?: false
+                val sourceTempo = store.sourceGrid(file)?.let { it.autoBpmCenti ?: it.bpm * 100 }
+                followCenti = sourceTempo.takeIf { followSpeed }
+                linkVideo()
+                player.setPreparedSource(source, (point ?: ScorePoint()).timing(plan().grid, followCenti))
+                if (follow != null && song.isNotEmpty()) store.setSpeed(file, song, follow)
                 pending = null
                 trackFile = file
+                mediaSong = song
                 fileName = file.name
                 loaded = true
                 trackDurationUs = source.durationUs
@@ -187,10 +334,42 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         }
     }
 
+    /** 文件解码中断时只重开当前文件，不换歌、不动本机静音或全队播放。 */
+    internal fun retryDecoder() {
+        val track = trackFile ?: return
+        if (!player.decodeFailed.value || loading || Session.controller.value !== this) return
+        val songId = Session.state.value.bookmarks.songId
+        val id = ++loadId
+        loading = true
+        errorText = ""
+        imports.launch {
+            var replacement: TrackSource? = null
+            try {
+                withContext(Dispatchers.IO) { replacement = TrackSource.open(track) }
+                if (id != loadId || trackFile != track || Session.controller.value !== this@RoomController ||
+                    Session.state.value.bookmarks.songId != songId) return@launch
+                val next = checkNotNull(replacement)
+                player.setPreparedSource(next, trackTiming)
+                replacement = null
+                trackDurationUs = next.durationUs
+                reportTrack()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (id == loadId) errorText = "无法重新打开分轨，暂停后可换一个文件。"
+            } finally {
+                replacement?.release()
+                if (id == loadId) loading = false
+            }
+        }
+    }
+
     fun clearTrack() {
+        linkVideo()
         loadId++
         loading = false
         trackFile = null
+        mediaSong = ""
         hasVideo = false
         videoMuted = false
         errorText = ""
@@ -203,12 +382,19 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         loaded = false
         trackDurationUs = 0L
         savedPoint = null
+        followCenti = null
         updateTiming(plan().grid)
+    }
+
+    internal fun onSongSaved(song: String) {
+        if (trackFile != null) mediaSong = song
     }
 
     fun setPoint(point: ScorePoint?) {
         val file = trackFile ?: return
         if (plan().isPlaying || loading) return
+        if (point == savedPoint) return
+        Session.exchange?.invalidate(file)
         store.setPoint(file, point)
         savedPoint = point
         updateTiming(plan().grid)
@@ -216,14 +402,15 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     fun updateTiming(grid: Grid) {
         val point = scorePoint
-        trackOffsetUs = point.offsetUs(grid)
-        player.trackOffsetUs = trackOffsetUs
+        trackTiming = point.timing(grid, followCenti)
+        player.trackTiming = trackTiming
         reportTrack(grid)
     }
 
     private fun reportTrack(grid: Grid = plan().grid) {
-        val endUs = if (loaded) scorePoint.endUs(trackDurationUs, grid) else 0L
-        Session.reportTrack(fileName, endUs, savedPoint != null)
+        val endUs = if (loaded) trackTiming.endUs(trackDurationUs) else 0L
+        val review = savedPoint?.correctionError(grid) != null
+        Session.reportTrack(fileName, endUs, savedPoint != null && !review, review)
     }
 
     // ---------- 本机参数 ----------
@@ -232,6 +419,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         audioOffsetMs = v.coerceIn(0, 2500)
         prefs.audioOffsetMs = audioOffsetMs
         applyAll()
+        Session.reportOutputLead()
     }
 
     fun updateMusicVolume(v: Int) {
@@ -242,10 +430,6 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         musicGainDb = db.coerceIn(0, 12); prefs.audioGainDb = musicGainDb; applyAll()
     }
 
-    fun updateMusicMuted(m: Boolean) {
-        musicMuted = m; prefs.audioMuted = m; applyAll()
-    }
-
     fun updateMetroVolume(v: Int) {
         metroVolume = v.coerceIn(0, 100); prefs.metronomeVolume = metroVolume; applyAll()
     }
@@ -254,12 +438,9 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         metroGainDb = db.coerceIn(0, 12); prefs.metronomeGainDb = metroGainDb; applyAll()
     }
 
-    fun updateMetroMuted(m: Boolean) {
-        metroMuted = m; prefs.metronomeMuted = m; applyAll()
-    }
-
     fun updateHapticEnabled(on: Boolean) {
         hapticEnabled = on; prefs.hapticEnabled = on; applyAll()
+        Session.reportOutputLead()
     }
 
     fun updateHapticStrength(v: Int) {
@@ -268,5 +449,6 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     fun updateHapticOffset(v: Int) {
         hapticOffsetMs = v.coerceIn(-300, 300); prefs.hapticOffsetMs = hapticOffsetMs; applyAll()
+        Session.reportOutputLead()
     }
 }

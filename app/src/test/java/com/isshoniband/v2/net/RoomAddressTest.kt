@@ -5,6 +5,13 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class RoomAddressTest {
+    @Test fun preferCurrentWifiAndKeepAlternativeWithoutDuplicates() {
+        val active = "192.168.1.46"
+        val hotspot = "192.168.43.1"
+        assertEquals(listOf(active, hotspot), orderedAddresses(listOf(active), listOf(hotspot, active), listOf(hotspot)))
+        assertEquals(emptyList<String>(), orderedAddresses(emptyList(), emptyList(), listOf("")))
+    }
+
     @Test
     fun 直接粘贴备用端口和只填IP都能用() {
         assertEquals(RoomAddress("192.168.1.2", 9097), RoomAddress.parse(" 192.168.1.2:9097\n"))

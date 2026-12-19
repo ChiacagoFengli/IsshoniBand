@@ -45,20 +45,34 @@ class ScoreViewerTest {
         assertFalse(needsScoreSeek(100_000, 100_000, 90_000))
         assertFalse(needsScoreSeek(100_000, 99_000, 90_000))
     }
-    @Test fun scrubbingPausesOnceAndOnlyCommitsOnRelease() {
-        for (playing in listOf(false, true)) {
-            var begins = 0
-            val sent = mutableListOf<Pair<Long, Boolean>>()
-            val seek = RoomScrub({ begins++; playing }, { target, resume -> sent.add(target to resume) })
-            seek.move(.25f, 40_000_000)
-            seek.move(.75f, 40_000_000)
-            assertTrue(sent.isEmpty())
-            assertEquals(1, begins)
-            assertEquals(30_000_000L, seek.preview)
-            seek.finish()
-            seek.finish()
-            assertEquals(listOf(30_000_000L to playing), sent)
-            assertNull(seek.preview)
-        }
+    @Test fun scrubbingRequiresPauseAndRechecksOnRelease() {
+        val sent = mutableListOf<Long>()
+        var running = true
+        val seek = RoomScrub({ !running }, { sent.add(it) })
+        val scale = SongScale(-2_000_000L, 38_000_000L)
+        seek.move(.75f, scale)
+        assertNull(seek.preview)
+        assertEquals(.05f, scale.fraction(0.0), .0001f)
+        running = false
+        seek.move(.25f, scale)
+        seek.move(.75f, scale)
+        assertEquals(28_000_000L, seek.preview)
+        assertTrue(sent.isEmpty())
+        running = true
+        seek.finish()
+        assertTrue(sent.isEmpty())
+        running = false
+        seek.move(.75f, scale)
+        seek.finish()
+        seek.finish()
+        assertEquals(listOf(28_000_000L), sent)
+        assertEquals(0L, scale.target(0f, null))
+        val range = com.isshoniband.v2.sync.PracticeLoop("a", "b", 10_000_000L, 20_000_000L)
+        assertEquals(range.startUs, scale.target(0f, range))
+        assertEquals(range.endUs - 1, scale.target(1f, range))
+        assertEquals("−0:01", fmtTime(-1.0))
+        assertEquals("视频将在 0:26 后进入", scoreEntryLabel(24e6, -2e6))
+        assertEquals("视频将在 0:01 后进入", scoreEntryLabel(24e6, 24e6 - 1))
+        assertNull(scoreEntryLabel(24e6, 24e6))
     }
 }

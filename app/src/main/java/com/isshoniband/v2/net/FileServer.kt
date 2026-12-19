@@ -1,169 +1,84 @@
 package com.isshoniband.v2.net
 
-import android.content.Context
-import android.util.Log
-import com.isshoniband.v2.sync.Session
-import java.io.DataOutputStream
 import java.io.File
-import java.io.FileInputStream
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
-/**
- * 分轨分发（独立端口，不占控制通道）。
- *
- * 限速 1MB/s，保证控制消息随时能挤过去；
- * 一旦进入排练状态（播放中 / 节拍器运行中），立即停止发送。
- */
-class FileServer(private val context: Context) {
+/** 只允许本轮手动发布的文件。停止共享和中断下载都不拥有源文件的删除权。 */
+internal class FileServer(private val paused: () -> Boolean = { false }) {
+    internal data class Offer(val token: String, val files: List<File>, val song: Boolean = false) {
+        fun request(index: Int) = (if (song) SONG_REQUEST else FILE_REQUEST) + token + "/" + index
+    }
+    @Volatile private var listener: ServerSocket? = null
+    private val offers = ConcurrentHashMap<Boolean, Offer>()
+    private val clients = ConcurrentHashMap<Socket, String>()
+    private val generation = AtomicLong()
 
-    private var serverSocket: ServerSocket? = null
-    private var acceptThread: Thread? = null
-
-    @Volatile private var running = false
-
-    @Volatile var sharedFile: File? = null
-    @Volatile var sharedName: String = ""
-
-    fun start(port: Int = PORT) {
-        if (running) return
-        val socket = try {
-            ServerSocket(port)
-        } catch (e: Exception) {
-            Log.w(TAG, "端口 $port 监听失败：${e.message}")
-            return
+    @Synchronized
+    fun publish(item: Offer, current: () -> Boolean = { true }): Int {
+        check(current() && !paused())
+        val server = listener ?: ServerSocket(0).also {
+            listener = it
+            Thread({ acceptLoop(it) }, "band-shares").start()
         }
-        serverSocket = socket
-        running = true
-        acceptThread = Thread({ acceptLoop() }, "band-files").apply {
-            priority = Thread.NORM_PRIORITY
-            start()
-        }
-        Log.i(TAG, "分发服务监听 $port")
+        val old = offers.put(item.song, item)
+        if (old != null) closeToken(old.token)
+        return server.localPort
     }
 
-    private fun acceptLoop() {
-        val server = serverSocket ?: return
-        while (running) {
-            val socket = try {
-                server.accept()
-            } catch (_: Exception) {
-                break
-            }
-            Thread({ serve(socket) }, "band-file-conn").start()
+    private fun closeToken(token: String) {
+        clients.forEach { (socket, key) -> if (key == token) runCatching { socket.close() } }
+    }
+
+    /** 计划开始时双方都打断 I/O。即使马上暂停，旧连接也不能继续。 */
+    fun interrupt() {
+        generation.incrementAndGet()
+        clients.keys.forEach { socket -> runCatching { socket.close() } }
+    }
+
+    @Synchronized
+    fun withdraw(song: Boolean? = null, token: String? = null) {
+        if (song == null) offers.clear()
+        else {
+            val old = offers[song] ?: return
+            if (token != null && old.token != token) return
+            offers.remove(song)
+            closeToken(old.token)
+        }
+        if (offers.isEmpty()) {
+            val server = listener
+            listener = null
+            runCatching { server?.close() }
+            interrupt()
         }
     }
 
-    private fun serve(socket: Socket) {
-        try {
-            socket.tcpNoDelay = true
-            val input = socket.getInputStream()
-            val request = readLine(input) ?: return
-            if (!request.startsWith(FILE_REQUEST)) {
-                socket.getOutputStream().write("ERR 主机版本为 $APP_VERSION，请使用相同版本。\n".toByteArray())
-                return
+    private fun acceptLoop(server: ServerSocket) {
+        while (listener === server) {
+            val socket = try { server.accept() } catch (_: Exception) { return }
+            val epoch = generation.get()
+            fun open() = generation.get() == epoch && listener === server && !paused()
+            if (clients.size >= 16 || !open()) {
+                runCatching { socket.close() }
+                continue
             }
-            val name = request.removePrefix(FILE_REQUEST)
-
-            val file = sharedFile
-            if (Session.isRehearsing) {
-                Log.w(TAG, "拒绝分发：排练中")
-                socket.getOutputStream().write("ERR 排练中，分发已暂停\n".toByteArray())
-                socket.getOutputStream().flush()
-                return
-            }
-            if (file == null || !file.exists()) {
-                Log.w(TAG, "拒绝分发：主机还没共享分轨（请求 $name）")
-                socket.getOutputStream().write("ERR 主机还没选分轨\n".toByteArray())
-                socket.getOutputStream().flush()
-                return
-            }
-            if (name != sharedName) {
-                Log.w(TAG, "拒绝分发：名字不匹配 请求=[$name] 共享=[$sharedName]")
-                socket.getOutputStream().write("ERR 文件名不匹配\n".toByteArray())
-                socket.getOutputStream().flush()
-                return
-            }
-
-            val size = file.length()
-            val stream = try {
-                FileInputStream(file)
-            } catch (_: Exception) {
-                null
-            }
-            if (stream == null || size <= 0) {
-                Log.w(TAG, "打开文件失败 size=$size")
-                socket.getOutputStream().write("ERR 主机打不开这个文件\n".toByteArray())
-                return
-            }
-
-            val out = DataOutputStream(socket.getOutputStream())
-            out.write("OK $size\n".toByteArray())
-            out.flush()
-            Log.i(TAG, "开始分发 $name（$size 字节）")
-
-            val buffer = ByteArray(CHUNK)
-            var sent = 0L
-            val start = System.currentTimeMillis()
-
-            stream.use { s ->
-                while (running && !Session.isRehearsing) {
-                    val n = s.read(buffer)
-                    if (n <= 0) break
-                    out.write(buffer, 0, n)
-                    sent += n
-
-                    // 限速：按已发送量推算应当耗时
-                    val expectedMs = sent * 1000 / RATE_BYTES_PER_SEC
-                    val elapsedMs = System.currentTimeMillis() - start
-                    if (expectedMs > elapsedMs) {
-                        try {
-                            Thread.sleep(expectedMs - elapsedMs)
-                        } catch (_: InterruptedException) {
-                            break
-                        }
+            clients[socket] = ""
+            Thread({
+                try {
+                    socket.use { link ->
+                        link.soTimeout = 8000
+                        if (!open()) return@use
+                        val command = readFileRequest(link) ?: return@use
+                        val item = offers[command.startsWith(SONG_REQUEST)] ?: return@use
+                        clients[socket] = item.token
+                        serveOffer(link, item, command) { open() && offers[item.song] === item }
                     }
-                }
-            }
-            out.flush()
-            Log.i(TAG, "分发结束 $name，共 $sent 字节")
-        } catch (e: Exception) {
-            Log.w(TAG, "分发中断：${e.message}")
-        } finally {
-            try {
-                socket.close()
-            } catch (_: Exception) {
-            }
+                } catch (_: Exception) {
+                    // 接收方退出或开始排练会关闭连接。
+                } finally { clients.remove(socket) }
+            }, "band-file-conn").start()
         }
-    }
-
-    private fun readLine(input: java.io.InputStream): String? {
-        val out = java.io.ByteArrayOutputStream()
-        while (true) {
-            val b = input.read()
-            if (b == -1) {
-                return if (out.size() == 0) null else String(out.toByteArray(), Charsets.UTF_8)
-            }
-            if (b == '\n'.code) return String(out.toByteArray(), Charsets.UTF_8)
-            if (b != '\r'.code) out.write(b)
-        }
-    }
-
-    fun stop() {
-        running = false
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
-        }
-        serverSocket = null
-        acceptThread = null
-        Log.i(TAG, "分发服务停止")
-    }
-
-    companion object {
-        const val PORT = 9091
-        private const val CHUNK = 64 * 1024
-        private const val RATE_BYTES_PER_SEC = 1024 * 1024
-        private const val TAG = "IsshoniFile"
     }
 }

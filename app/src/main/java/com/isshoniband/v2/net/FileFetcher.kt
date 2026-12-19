@@ -1,114 +1,117 @@
 package com.isshoniband.v2.net
 
 import android.content.Context
-import android.util.Log
-import com.isshoniband.v2.audio.AudioDecoder
+import com.isshoniband.v2.audio.*
+import com.isshoniband.v2.prefs.*
 import java.io.File
-import java.io.FileOutputStream
-import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.file.Files
 
-/**
- * 从主机拉取分轨，存到 App 私有目录 filesDir/tracks/。
- */
-class FileFetcher(private val context: Context) {
+internal enum class ReceiveAs { SAVE, USE, COLLECT, SONG }
 
-    fun fetch(
-        host: String,
-        name: String,
-        onProgress: (received: Long, total: Long) -> Unit,
-        onDone: (File?, String?) -> Unit
-    ) {
-        Thread({
-            var socket: Socket? = null
-            var pending: File? = null
-            try {
-                require(name.isNotBlank() && name !in setOf(".", "..") && !name.endsWith(".part") &&
-                    name.none { it == '/' || it == '\\' || it.isISOControl() }) { "分轨文件名无效" }
-                val s = Socket()
-                s.connect(InetSocketAddress(host, FileServer.PORT), 4000)
-                s.tcpNoDelay = true
-                s.soTimeout = 15_000
-                socket = s
+/** 临时文件全部校验后才移入曲库。放弃本轮接收不删除原有文件。 */
+internal class IncomingParts(private val target: File, private val waves: WaveCache) {
+    constructor(app: Context) : this(File(app.filesDir, "tracks"), waveformCache(app))
+    @Volatile private var active: Socket? = null
+    @Volatile private var cancelled = false
+    private val temps = mutableListOf<File>()
+    private val prepared = mutableListOf<File>()
+    private val hashes = mutableListOf<String>()
 
-                s.getOutputStream().apply {
-                    write("$FILE_REQUEST$name\n".toByteArray())
-                    flush()
-                }
-
-                val input = s.getInputStream()
-                val header = readLine(input)
-                if (header == null || !header.startsWith("OK ")) {
-                    onDone(null, header?.removePrefix("ERR ") ?: "主机没有响应")
-                    return@Thread
-                }
-                val size = header.substring(3).trim().toLongOrNull() ?: 0L
-                if (size <= 0) {
-                    onDone(null, "文件大小异常")
-                    return@Thread
-                }
-
-                val dir = File(context.filesDir, "tracks").apply { mkdirs() }
-                val base = File(dir, name)
-                val suffix = if (base.extension.isBlank()) "" else ".${base.extension}"
-                var target = base
-                var index = 2
-                while (target.exists()) target = File(dir, "${base.nameWithoutExtension} (${index++})$suffix")
-                val temp = File.createTempFile("fetch-", ".part", dir)
-                pending = temp
-
-                val buffer = ByteArray(64 * 1024)
-                var received = 0L
-
-                FileOutputStream(temp).use { fos ->
-                    while (received < size) {
-                        val n = input.read(buffer, 0, minOf(buffer.size.toLong(), size - received).toInt())
-                        if (n <= 0) break
-                        fos.write(buffer, 0, n)
-                        received += n
-                        onProgress(received, size)
-                    }
-                    fos.flush()
-                }
-
-                if (received != size) {
-                    temp.delete()
-                    onDone(null, "传输不完整")
-                    return@Thread
-                }
-
-                AudioDecoder.validate(temp)
-                java.nio.file.Files.move(temp.toPath(), target.toPath())
-
-                Log.i(TAG, "下载完成 $name（$size 字节）")
-                onDone(target, null)
-            } catch (e: Exception) {
-                Log.w(TAG, "下载失败：${e.message}")
-                onDone(null, e.message ?: "下载失败")
-            } finally {
-                pending?.delete()
-                try {
-                    socket?.close()
-                } catch (_: Exception) {
-                }
-            }
-        }, "band-fetch").start()
+    fun cancel() {
+        cancelled = true
+        runCatching { active?.close() }
     }
 
-    private fun readLine(input: InputStream): String? {
-        val out = java.io.ByteArrayOutputStream()
-        while (true) {
-            val b = input.read()
-            if (b == -1) {
-                return if (out.size() == 0) null else String(out.toByteArray(), Charsets.UTF_8)
+    fun discard() {
+        cancel()
+        temps.forEach { it.delete() }
+    }
+
+    fun fetch(
+        listing: ShareListing, address: String, indices: List<Int>, reuse: (File, PackedTrack) -> Boolean,
+        current: () -> Boolean, validate: (File) -> Unit = { AudioDecoder.validate(it) },
+        progress: (Int, Int) -> Unit
+    ) {
+        fun valid() = !cancelled && current()
+        require(listing.validated() != null)
+        check(target.isDirectory || target.mkdirs()) { "无法打开曲库。" }
+        val data = listing.subset(indices)
+        data.tracks.forEachIndexed { order, item ->
+            check(valid())
+            val hash = checkNotNull(item.sha256)
+            val found = waves.matching(target, item.bytes, hash, ::valid) {
+                it !in prepared && reuse(it, item)
             }
-            if (b == '\n'.code) return String(out.toByteArray(), Charsets.UTF_8)
-            if (b != '\r'.code) out.write(b)
+            check(valid())
+            hashes += hash
+            if (found != null) {
+                prepared += found
+                progress(order, 100)
+                return@forEachIndexed
+            }
+            require(target.usableSpace > item.bytes + 4_194_304L) { "手机剩余空间不足。" }
+            val temp = File.createTempFile("room-", ".part", target)
+            temps += temp
+            // 内容相同但本机定位有差异时，保留本机版本，避免覆盖或再次联网下载。
+            val local = waves.matching(target, item.bytes, hash, ::valid)
+                ?: prepared.getOrNull(hashes.dropLast(1).indexOf(hash))
+            val actual = writeHashed(temp) { output ->
+                check(valid())
+                if (local != null) {
+                    local.inputStream().use { src ->
+                        val buffer = ByteArray(65536)
+                        while (valid()) {
+                            val count = src.read(buffer)
+                            if (count < 0) break
+                            output.write(buffer, 0, count)
+                        }
+                    }
+                } else Socket().use { socket ->
+                    active = socket
+                    check(valid())
+                    socket.soTimeout = 15000
+                    socket.connect(InetSocketAddress(address, listing.port), 4000)
+                    transferOffer(socket, listing.request(indices[order]), item.bytes, output, ::valid) {
+                        progress(order, it)
+                    }
+                    active = null
+                }
+            }
+            check(valid())
+            require(actual == hash && temp.length() == item.bytes) { "分轨内容校验失败，请对方重新共享。" }
+            if (local == null) validate(temp)
+            check(valid())
+            prepared += temp
         }
     }
 
-    private companion object {
-        const val TAG = "IsshoniFile"
+    /** 只在本机房间状态仍有效的情况下调用，不跨线程修改正在使用的曲目。 */
+    fun commit(data: SongPackage, current: () -> Boolean, save: (List<File>, Set<File>) -> Unit): List<File> {
+        require(prepared.size == data.tracks.size)
+        val added = mutableSetOf<File>()
+        val files = try {
+            val files = prepared.mapIndexed { i, source ->
+                check(!cancelled && current() && source.isFile && source.length() == data.tracks[i].bytes)
+                if (source !in temps) source else {
+                    val file = uniqueMediaFile(target, data.tracks[i].name)
+                    Files.move(source.toPath(), file.toPath())
+                    added += file
+                    file
+                }
+            }
+            check(!cancelled && current())
+            save(files, added)
+            files
+        } catch (failure: Throwable) {
+            added.forEach { it.delete() }
+            throw failure
+        }
+        return files
+    }
+
+    fun index(files: List<File>) {
+        files.forEachIndexed { i, file -> if (file.isFile) waves.register(file, hashes[i]) }
     }
 }

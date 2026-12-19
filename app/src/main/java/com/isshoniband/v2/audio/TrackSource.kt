@@ -23,7 +23,7 @@ class TrackSource private constructor(
     val sampleRate: Int = decoder.sampleRate
     val channels: Int = decoder.channels
     val durationFrames: Long = decoder.durationUs * decoder.sampleRate / 1_000_000L
-    val durationUs: Long = decoder.durationUs
+    val durationUs: Long = decoder.mediaDurationUs
 
     private val ring = PcmRingBuffer(sampleRate * 2, channels)
     // 解码线程在读到 B 时立即把下一轮 A 的样本接在缓冲后面。
@@ -37,6 +37,8 @@ class TrackSource private constructor(
     @Volatile private var requestedFrame = 0L
     @Volatile private var handledGen = -1
     @Volatile private var eof = false
+    @Volatile internal var decodeFailed = false
+        private set
 
     /** 渲染线程专用：下一次 read 读到的文件帧号 */
     var nextFrame = 0L
@@ -46,7 +48,10 @@ class TrackSource private constructor(
         try {
             decodeLoop()
         } catch (e: Exception) {
-            if (running) Log.w(TAG, "音轨解码已停止：${e.message}")
+            if (running) {
+                decodeFailed = true
+                Log.w(TAG, "音轨解码已停止：${e.message}")
+            }
             eof = true
         } finally {
             decoder.close()
@@ -96,11 +101,11 @@ class TrackSource private constructor(
     }
 
     /** 渲染线程调用：读交织 PCM，返回实际帧数 */
-    fun read(dst: ShortArray, frames: Int): Int {
+    fun read(dst: ShortArray, frames: Int, advance: Int = frames): Int {
         if (!isReady) return 0
         val left = window?.let { (it.until - nextFrame).coerceAtLeast(0) } ?: Long.MAX_VALUE
-        val n = ring.read(dst, minOf(left, frames.toLong()).toInt())
-        nextFrame += n
+        val n = ring.read(dst, minOf(left, frames.toLong()).toInt(), advance)
+        nextFrame += minOf(n, advance)
         return n
     }
 

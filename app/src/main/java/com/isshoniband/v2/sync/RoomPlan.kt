@@ -9,8 +9,20 @@ import java.util.Locale
 
 internal val RoomBpmRange = 30..325
 
+internal val CountInBeatRange = 0..96
+internal val BeatsPerBarRange = 1..12
+internal const val MAX_OUTPUT_LEAD_MS = 4000
+
+// 声音要在已排队的 PCM 前预留耳机补偿，震动独立调度，不叠加到声音上。
+internal fun outputLeadMs(audioMs: Int, vibrationEnabled: Boolean, vibrationMs: Int, queueMs: Int = 0): Int =
+    maxOf(audioMs.coerceIn(0, 2500) + queueMs.coerceIn(0, 1500),
+        if (vibrationEnabled) -vibrationMs.coerceIn(-300, 0) else 0)
+
+internal fun startLeadUs(localMs: Int, remoteMs: Int): Long =
+    maxOf(600, maxOf(localMs, remoteMs).coerceIn(0, MAX_OUTPUT_LEAD_MS) + 200) * 1000L
+
 /**
- * 节拍网格。房间共用速度、拍号、节拍器开关和预备小节数。
+ * 节拍网格。房间共用速度、拍号、节拍器开关和预备拍数。
  *
  * 房间中 anchorUs 恒为 0。非零值只用于读取旧曲目和本机文件试听。
  */
@@ -23,7 +35,11 @@ data class Grid(
     val countInBars: Int = 0,
     // 只有识别结果有这个字段。保留旧的 bpm，整数歌单无需迁移。
     val autoBpmCenti: Int? = null,
-    @Transient val previewBeat: Int = 1
+    @Transient val previewBeat: Int = 1,
+    val countOnly: Boolean = false,
+    @Transient val previewRate: Double = 1.0,
+    // 快捷键和旧曲目按小节跟随拍号。逐拍调整后固定总拍数。
+    val countInBeats: Int? = null
 ) {
     val effectiveBpm: Double get() = autoBpmCenti?.takeIf { it in 3000..32500 }?.let { it / 100.0 }
         ?: bpm.coerceAtLeast(1).toDouble()
@@ -34,15 +50,33 @@ data class Grid(
         val safe = centi.coerceIn(3000, 32500)
         return copy(bpm = (safe / 100.0).roundToInt(), autoBpmCenti = safe)
     }
-    val beatUs: Double get() = 60_000_000.0 / effectiveBpm
+    fun forPractice() = copy(active = true, countOnly = false)
+    val beatUs: Double get() = 60_000_000.0 / effectiveBpm * previewRate
+    val singleBeat: Boolean get() = beatsPerBar == 1
+    val meterLabel: String get() = if (singleBeat) "单拍" else "每小节 $beatsPerBar 拍"
+    val totalCountInBeats: Int get() =
+        (countInBeats ?: (countInBars * beatsPerBar)).coerceIn(CountInBeatRange)
+    fun withCountInBeats(beats: Int) = copy(
+        countInBars = 0, countInBeats = beats.coerceIn(CountInBeatRange).takeIf { it > 0 }
+    )
+    val countInLabel: String get() = when {
+        totalCountInBeats == 0 -> "无预备拍"
+        singleBeat || countInBeats != null -> "预备 $totalCountInBeats 拍"
+        else -> "预备 $countInBars 小节"
+    }
+    fun isDownbeat(k: Long) = !singleBeat && posInBar(k) == 0
+    fun withBeats(count: Int): Grid {
+        val n = count.coerceIn(BeatsPerBarRange)
+        return copy(beatsPerBar = n, previewBeat = previewBeat.coerceIn(1, n))
+    }
     val barUs: Double get() = beatUs * beatsPerBar.coerceAtLeast(1)
     val countInUs: Long
-        get() = if (active && countInBars > 0) floor(barUs * countInBars).toLong() else 0L
+        get() = floor(beatUs * totalCountInBeats).toLong()
 
     /** 开始阈值向过去取整，确保首个应响的网格点不会被整数微秒门槛排除。 */
     fun countInStartUs(entryUs: Long): Long {
-        if (!active || countInBars <= 0) return entryUs
-        val first = beatIndexAtOrAfter(entryUs.toDouble()) - countInBars.toLong() * beatsPerBar
+        if (totalCountInBeats == 0) return entryUs
+        val first = beatIndexAtOrAfter(entryUs.toDouble()) - totalCountInBeats
         val preceding = floor(beatTimeUs(first - 1)).toLong()
         return minOf(entryUs - countInUs, floor(beatTimeUs(first)).toLong()).coerceAtLeast(preceding + 1)
     }
@@ -132,8 +166,9 @@ data class RoomPlan(
         startAtHostUs + (tUs - positionUs) + turn * (loop?.periodUs(repeatFromUs) ?: 0L).toDouble()
 
     /** 这个位置的节拍器是否应该响 */
-    fun clickAllowed(tUs: Double, turn: Long = 0): Boolean =
-        grid.active && tUs >= clickEntry(turn) && (loop == null || tUs < loop.endUs)
+    fun clickAllowed(tUs: Double, turn: Long = 0, localCountOnly: Boolean = false): Boolean =
+        grid.active && tUs >= clickEntry(turn) && (loop == null || tUs < loop.endUs) &&
+            (!(grid.countOnly || localCountOnly) || tUs < nominalEntry(turn))
 }
 
 /**
@@ -148,15 +183,16 @@ object PlanMath {
         startAt(loop.startUs, grid, loop, startAtHostUs, epoch, direct = false)
 
     /**
-     * 普通播放从所在小节的起点往前数 N 小节。A/B 保留精确端点，不能把 A 退到区间外。
-     * 播放中拖动、快进与快退直接接着听。所有设备都从同一个时间开始解码自己的文件。
+     * 普通播放从所在小节的起点往前数 N 拍。A/B 保留精确端点，不能把 A 退到区间外。
+     * 播放中快进与快退直接接着听。所有设备都从同一个时间开始解码自己的文件。
      */
     fun startAt(
         targetUs: Long, grid: Grid, range: PracticeLoop?, startAtHostUs: Long, epoch: Long, direct: Boolean
     ): RoomPlan {
         val score = grid.copy(anchorUs = 0L, previewBeat = 1)
-        val loop = range?.takeIf { targetUs in it.startUs until it.endUs }
-        val target = if (direct) targetUs else maxOf(score.barStartUs(targetUs), loop?.startUs ?: 0L)
+        val loop = range
+        val point = loop?.constrain(targetUs) ?: targetUs
+        val target = if (direct) point else maxOf(score.barStartUs(point), loop?.startUs ?: 0L)
         val from = if (direct) target else score.countInStartUs(target)
         return RoomPlan(epoch, PlanState.PLAYING, from, startAtHostUs, from, from, score, loop, target)
     }
@@ -175,7 +211,8 @@ object PlanMath {
     /** 起播前连续按快进/后退，以刚提交的位置为准。 */
     fun skipTarget(plan: RoomPlan, nowHostUs: Long, deltaUs: Long, endUs: Long): Long {
         val now = plan.videoTimeUs(nowHostUs.toDouble()).toLong().coerceAtLeast(0)
-        return (now + deltaUs).coerceIn(0L, endUs.coerceAtLeast(0))
+        val target = (now + deltaUs).coerceIn(0L, endUs.coerceAtLeast(0))
+        return plan.loop?.constrain(target) ?: target
     }
 
     /** 暂停：停在当前位置；预备拍里暂停就停在音乐入口，下次再按播放会重新打预备拍 */

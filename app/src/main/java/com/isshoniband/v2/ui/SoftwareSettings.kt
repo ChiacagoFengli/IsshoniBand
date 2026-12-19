@@ -1,5 +1,6 @@
 package com.isshoniband.v2.ui
 
+import com.isshoniband.v2.BuildConfig
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,13 +25,30 @@ internal object SoftwarePrefs {
     var gestures by mutableStateOf(emptySet<ScoreGesture>())
         private set
 
+    var startFullscreen by mutableStateOf(false)
+        private set
+    var controlsSeconds by mutableIntStateOf(DefaultVideoSeconds)
+        private set
+
     fun init(context: Context) {
         if (::prefs.isInitialized) return
         prefs = context.applicationContext.getSharedPreferences("software", Context.MODE_PRIVATE)
         screenMode = ScreenMode.entries.getOrNull(prefs.getInt("screenMode", 0)) ?: ScreenMode.FOREGROUND
         askAfterImport = prefs.getBoolean("askAfterImport", true)
+        startFullscreen = prefs.getBoolean("video.fullscreen", false)
+        controlsSeconds = controlTimeout(prefs.getInt("video.seconds", DefaultVideoSeconds))
         val names = prefs.getStringSet("gestures", emptySet()).orEmpty()
         gestures = ScoreGesture.entries.filter { it.name in names }.toSet()
+    }
+
+    fun videoMode(fullscreen: Boolean) {
+        startFullscreen = fullscreen
+        prefs.edit().putBoolean("video.fullscreen", fullscreen).apply()
+    }
+
+    fun videoTimeout(seconds: Int) {
+        controlsSeconds = controlTimeout(seconds)
+        prefs.edit().putInt("video.seconds", controlsSeconds).apply()
     }
 
     fun chooseMode(mode: Int) {
@@ -69,7 +87,10 @@ internal fun ScreenAwake(playing: Boolean) {
 }
 
 @Composable
-internal fun SoftwareSettings(mode: Int, onAppearance: () -> Unit, onTry: () -> Unit, onDismiss: () -> Unit) {
+internal fun SoftwareSettings(
+    mode: Int, onAppearance: () -> Unit, onScreen: () -> Unit, onVideo: () -> Unit,
+    onStorage: () -> Unit, onAbout: () -> Unit, onDismiss: () -> Unit
+) {
     SettingsSheet("软件设置", onDismiss) {
         Panel {
             SettingRow(
@@ -81,21 +102,57 @@ internal fun SoftwareSettings(mode: Int, onAppearance: () -> Unit, onTry: () -> 
                 leading = { ColorSample(LocalPalette.current, Modifier.size(22.dp)) },
                 onClick = onAppearance
             )
+            PanelDivider()
+            SettingRow("屏幕常亮", value = SoftwarePrefs.screenMode.label, onClick = onScreen)
+            PanelDivider()
+            val gestures = SoftwarePrefs.gestures
+            SettingRow("视频看谱", detail = when (gestures.size) {
+                0 -> "手势未开启"
+                1 -> gestures.first().label
+                else -> "已启用 ${gestures.size} 种手势"
+            }, onClick = onVideo)
         }
-        SectionLabel("屏幕常亮")
+        SectionLabel("节拍识别")
+        Panel(inset = 12.dp) {
+            SwitchLine("导入后询问节拍识别", SoftwarePrefs.askAfterImport,
+                "关闭后仍可在「编排」中识别并试听。", onChange = SoftwarePrefs::ask)
+        }
+        Panel(Modifier.padding(top = 16.dp)) {
+            SettingRow("存储管理", onClick = onStorage)
+            PanelDivider(16.dp)
+            SettingRow("关于一休尼帮多", value = "v${BuildConfig.VERSION_NAME}", onClick = onAbout)
+        }
+    }
+}
+
+@Composable
+internal fun ScreenSettings(onDismiss: () -> Unit) {
+    SettingsSheet("屏幕常亮", onDismiss, closeLabel = "返回") {
         Panel(inset = 12.dp) {
             Choices(ScreenMode.entries.map { it.label }, SoftwarePrefs.screenMode.ordinal,
                 onSelect = SoftwarePrefs::chooseMode)
             SupportingText("切到后台后恢复系统超时，随时可按电源键锁屏。", Modifier.padding(top = 8.dp))
         }
-        SectionLabel("节拍识别")
+    }
+}
+
+@Composable
+internal fun VideoSettings(onTry: () -> Unit, onDismiss: () -> Unit) {
+    SettingsSheet("视频看谱", onDismiss, closeLabel = "返回") {
+        SectionLabel("进入视频模式时")
         Panel(inset = 12.dp) {
-            SwitchLine("导入音/视频后询问是否识别节拍", SoftwarePrefs.askAfterImport,
-                "关闭后仍可在歌曲设置中识别并试听。", onChange = SoftwarePrefs::ask)
+            Choices(listOf("先显示菜单", "直接全屏"), if (SoftwarePrefs.startFullscreen) 1 else 0) {
+                SoftwarePrefs.videoMode(it == 1)
+            }
+        }
+        SectionLabel("全屏控制条")
+        Panel(inset = 12.dp) {
+            Choices(controlDurations.map { if (it == 0) "常显" else "$it 秒" },
+                controlDurations.indexOf(SoftwarePrefs.controlsSeconds)) { SoftwarePrefs.videoTimeout(controlDurations[it]) }
         }
         SectionLabel("全屏看谱手势")
         Panel(inset = 12.dp) {
-            SupportingText("轻点画面显示播放和全屏按钮。也可从画面内用以下手势直接打开菜单。")
+            SupportingText("控制条默认常显。设置自动隐藏后，轻点画面可以重新显示。以下手势可直接打开菜单。")
             for (gesture in ScoreGesture.entries) {
                 val checked = gesture in SoftwarePrefs.gestures
                 SwitchLine(gesture.label, checked,
@@ -103,7 +160,7 @@ internal fun SoftwareSettings(mode: Int, onAppearance: () -> Unit, onTry: () -> 
                     enabled = true
                 ) { SoftwarePrefs.select(gesture, it) }
             }
-            Button(onClick = onTry, modifier = Modifier.fillMaxWidth(), border = buttonEdge()) {
+            Button(elevation = null, onClick = onTry, modifier = Modifier.fillMaxWidth(), border = buttonEdge()) {
                 Text("试用手势")
             }
         }

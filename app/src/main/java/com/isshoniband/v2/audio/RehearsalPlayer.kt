@@ -1,5 +1,9 @@
 package com.isshoniband.v2.audio
 
+import android.os.Handler
+import android.os.Looper
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTimestamp
@@ -7,6 +11,8 @@ import android.media.AudioTrack
 import android.os.Process
 import android.util.Log
 import com.isshoniband.v2.sync.RoomPlan
+import com.isshoniband.v2.sync.VideoAudio
+import com.isshoniband.v2.sync.TrackTiming
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -38,6 +44,20 @@ internal fun trackFrameAt(timelineUs: Double, offsetUs: Long, sampleRate: Int): 
  * 所以：任意时刻按播放、中途进房、改对齐偏移，都不需要特殊处理，每一块都会自己算对。
  */
 class RehearsalPlayer {
+    private val outputLock = Any()
+    // 输出路由完全交由 Android。只在实际建轨、写入失败时重建 AudioTrack。
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var recovery = 0
+    private val recover = Runnable {
+        if (!running) {
+            stopOutput()
+            startOutput(rate)
+        }
+    }
+    private val issue = MutableStateFlow<Unit?>(null)
+    internal val outputIssue = issue.asStateFlow()
+    private val decodeFailure = MutableStateFlow(false)
+    internal val decodeFailed = decodeFailure.asStateFlow()
 
     /** 播放器从哪里拿房间计划和时钟偏移 */
     interface TimeBase {
@@ -46,6 +66,8 @@ class RehearsalPlayer {
         fun offsetUs(): Double
         /** 时钟是否可信；不可信时只出静音 */
         fun ready(): Boolean
+        /** 仅改变本机文件。节拍和震动始终用房间计划。 */
+        fun videoAudio(): VideoAudio? = null
     }
 
     @Volatile var timeBase: TimeBase? = null
@@ -53,11 +75,21 @@ class RehearsalPlayer {
     /** 本机延迟补偿（毫秒，≥0）：输出链路比系统报告的还慢多少 */
     @Volatile var audioOffsetMs: Int = 0
 
-    /** 乐谱定位（微秒）：正 = 本机文件开头比歌曲起点多出这么长（文件里要往后找） */
-    @Volatile var trackOffsetUs: Long = 0
+    /** 本条输出从写入至预计硬件播放的保守排队时间，未加用户补偿。 */
+    @Volatile var outputQueueLeadMs: Int = 350
+        private set
+
+    /** 最近一块的排队时间，独立视频无须等全队的起播余量。 */
+    @Volatile private var queuedUs: Long = 0
+    internal val videoLeadUs: Long
+        get() = if (musicGain == 0f || !running) 0L else queuedUs + audioOffsetMs * 1000L + 10_000L
+
+    /** 原子切换时间原点和速度，避免在同一块混用两个定位点。 */
+    @Volatile var trackTiming: TrackTiming = TrackTiming()
 
     @Volatile var musicGain: Float = 1f
     @Volatile var accentEnabled = true
+    @Volatile var clickCountOnly = false
     @Volatile var clickGain: Float = 1f
 
     /** 调试信息：最近一次音乐位置误差（毫秒，正 = 文件读得比应有的靠前） */
@@ -72,7 +104,7 @@ class RehearsalPlayer {
     private var source: TrackSource? = null
 
     @Volatile private var running = false
-    private var track: AudioTrack? = null
+    @Volatile private var track: AudioTrack? = null
     private var thread: Thread? = null
     private var rate = DEFAULT_RATE
 
@@ -82,8 +114,17 @@ class RehearsalPlayer {
     val sourceDurationUs: Long get() = source?.durationUs ?: 0L
 
     fun start() {
-        if (running) return
+        if (running || issue.value != null) return
+        recovery = 0
         startOutput(rate)
+    }
+
+    /** 持续写入失败时提供就地重试，沿用房间时钟。 */
+    internal fun retryOutput() {
+        if (issue.value == null) return
+        stopOutput()
+        issue.value = null
+        start()
     }
 
     /**
@@ -92,11 +133,13 @@ class RehearsalPlayer {
      */
     fun setSource(file: File?) = setPreparedSource(file?.let { TrackSource.open(it) })
 
-    internal fun setPreparedSource(newSrc: TrackSource?, fileOffsetUs: Long = 0L) {
+    internal fun setPreparedSource(newSrc: TrackSource?, timing: TrackTiming = TrackTiming()) {
         val old = synchronized(srcLock) {
             val o = source
             source = newSrc
-            trackOffsetUs = fileOffsetUs
+            decodeFailure.value = newSrc?.decodeFailed == true
+            trackTiming = timing
+            phase.reset()
             parkedFrame = Long.MIN_VALUE
             o
         }
@@ -104,7 +147,8 @@ class RehearsalPlayer {
         val wantRate = newSrc?.sampleRate ?: rate
         if (running && wantRate != rate) {
             stopOutput()
-            startOutput(wantRate)
+            rate = wantRate
+            if (issue.value == null) startOutput(wantRate)
         } else if (!running) {
             rate = wantRate
         }
@@ -147,41 +191,72 @@ class RehearsalPlayer {
                 .build()
         } catch (e: Exception) {
             Log.e(TAG, "AudioTrack 创建失败", e)
+            outputFailed()
             return
         }
-        // 系统音量键控制整体音量；软件里的音量 / 增益在混音时做
-        t.setVolume(1f)
-        t.play()
-        track = t
-        running = true
-        thread = Thread({ renderLoop(t, sampleRate) }, "band-render").apply { start() }
-        Log.i(TAG, "输出启动 ${sampleRate}Hz buffer=${bufferBytes}B")
+        try {
+            check(t.state == AudioTrack.STATE_INITIALIZED)
+            outputQueueLeadMs = initialQueueMs(maxOf(bufferBytes / 4, t.bufferSizeInFrames), sampleRate)
+            track = t
+            running = true
+            t.play()
+            thread = Thread({
+                try {
+                    renderLoop(t, sampleRate)
+                } catch (e: Exception) {
+                    Log.w(TAG, "本机声音输出中断", e)
+                } finally {
+                    outputEnded(t)
+                }
+            }, "band-render").apply { start() }
+        } catch (e: Exception) {
+            Log.w(TAG, "无法启动本机声音", e)
+            if (track === t) outputEnded(t)
+            else {
+                runCatching { t.release() }
+                outputFailed()
+            }
+        }
+    }
+
+    private fun outputEnded(t: AudioTrack) {
+        synchronized(outputLock) {
+            if (track !== t || !running) return
+            running = false
+            outputFailed()
+        }
+    }
+
+    private fun outputFailed() {
+        if (recovery < 3) {
+            main.postDelayed(recover, 250L shl recovery++)
+        } else {
+            issue.value = Unit
+        }
     }
 
     private fun stopOutput() {
-        running = false
-        thread?.let {
-            try {
-                it.join(500)
-            } catch (_: InterruptedException) {
-            }
+        val t = synchronized(outputLock) {
+            running = false
+            val previous = track
+            track = null
+            previous
         }
+        main.removeCallbacks(recover)
+        runCatching { t?.pause() }
+        runCatching { t?.flush() }
+        try { thread?.join(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
         thread = null
-        track?.let {
-            try {
-                it.pause()
-                it.flush()
-                it.release()
-            } catch (_: Exception) {
-            }
-        }
-        track = null
+        runCatching { t?.release() }
+        timestampOk = false
     }
 
     // ---------------- 渲染线程 ----------------
 
     /** 分轨已请求定位到的帧（停着时预先定位，按播放后可以立刻精确出声） */
     private var parkedFrame = Long.MIN_VALUE
+    private val phase = FrameStepper()
+    private val fileTiming = TrackTiming()
 
     private class Voice(var buf: FloatArray, var pos: Int, var delay: Int)
 
@@ -194,7 +269,7 @@ class RehearsalPlayer {
         val mix = FloatArray(n * 2)
         val segment = FloatArray(n * 2)
         val out = ShortArray(n * 2)
-        val srcBuf = ShortArray((n * 2 + 64) * 2)      // 最多读 n + 微调量 帧，双声道
+        val srcBuf = ShortArray((n * 12 + 64) * 2)     // 对拍最大比例 325 / 30 × 1.05，双声道
         val scratch = ShortArray(4096)
         val synth = ClickSynth(sampleRate)
         val voices = ArrayList<Voice>(4)
@@ -206,11 +281,18 @@ class RehearsalPlayer {
         var tsNs = 0L
         var lastTsQuery = 0L
         var lastEpoch = Long.MIN_VALUE
-        var lastClickK = Long.MIN_VALUE
+        val clock = RenderClock()
+        val clicks = ClickCursor()
         var lastTurn = Long.MIN_VALUE
         var musicWasSilent = true
+        val videoClock = RenderClock()
+        var previousVideo: RoomPlan? = null
 
-        while (running) {
+        val stableFrames = sampleRate * 2L
+        while (running && track === t) {
+            synchronized(srcLock) {
+                if (source?.decodeFailed == true && !decodeFailure.value) decodeFailure.value = true
+            }
             java.util.Arrays.fill(mix, 0f)
             val now = System.nanoTime()
 
@@ -222,28 +304,49 @@ class RehearsalPlayer {
                 } catch (_: Exception) {
                     false
                 }
-                if (ok && ts.framePosition > 0) {
+                if (ok && ts.framePosition > 0 && ts.framePosition <= written &&
+                    now - ts.nanoTime in -500_000_000L..500_000_000L) {
                     tsFrame = ts.framePosition
                     tsNs = ts.nanoTime
                     timestampOk = true
                 }
             }
-            val presentNs: Double = if (tsFrame >= 0) {
+            val presentNs: Double = if (tsFrame >= 0 && now - tsNs <= 500_000_000L) {
                 tsNs + (written - tsFrame) * 1e9 / sampleRate
             } else {
                 // 还没拿到时间戳：按「缓冲里还没播的帧数」估算（不含硬件延迟，误差由延迟补偿兜）
+                timestampOk = false
                 val head = t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                now + (written - head) * 1e9 / sampleRate
+                val queued = (written - head) and 0xFFFFFFFFL
+                now + queued.coerceAtMost(t.bufferSizeInFrames.toLong()) * 1e9 / sampleRate
             }
 
+            val rawQueueUs = (presentNs - now) / 1000.0
+            var peak = queuePeakMs(outputQueueLeadMs, rawQueueUs)
             val tb = timeBase
             val plan = tb?.plan()
             val ready = tb?.ready() == true
+            queuedUs = rawQueueUs.roundToLong().coerceIn(0L, 1_500_000L)
+            val snapshot = tb?.videoAudio()
+            val video = snapshot?.plan
+            val alignment = snapshot?.timing
+            val roomMusic = video == null || alignment != null
+            val changed = previousVideo !== video
+            if (changed) {
+                videoClock.reset()
+                musicWasSilent = true
+                previousVideo = video
+                synchronized(srcLock) {
+                    phase.reset()
+                    parkedFrame = Long.MIN_VALUE
+                }
+            }
 
             if (tb != null && plan != null && ready && plan.isPlaying) {
                 // 2) 耳朵听到这一帧的本机时刻 → 主机时刻 → 3) 时间轴位置
-                val earLocalUs = presentNs / 1000.0 + audioOffsetMs * 1000.0
-                val firstHostUs = earLocalUs - tb.offsetUs()
+                val estimateUs = presentNs / 1000.0 + audioOffsetMs * 1000.0 - tb.offsetUs()
+                val firstHostUs = clock.blockStart(plan, estimateUs, n * dtUs, now)
+                peak = queuePeakMs(peak, rawQueueUs + (firstHostUs - estimateUs))
                 val window = plan.loop
                 val g = plan.grid
                 var begin = 0
@@ -258,40 +361,34 @@ class RehearsalPlayer {
                     val newPlan = plan.epoch != lastEpoch
                     val wrapped = !newPlan && window != null && turn != lastTurn
                     if (newPlan || wrapped) {
+                        if (newPlan) voices.clear()
                         lastEpoch = plan.epoch
                         lastTurn = turn
-                        // 首块可能已晚于目标几帧。只补最近的拍，不追赶更早的历史。
-                        lastClickK = g.beatIndexAtOrAfter(t0 - 20_000.0) - 1
                     }
-                    if (g.active) {
-                        var k = maxOf(g.beatIndexAtOrAfter(t0 - 20_000.0), lastClickK + 1)
-                        while (true) {
-                            val bt = g.beatTimeUs(k)
-                            if (bt >= t1) break
-                            if (plan.clickAllowed(bt, turn)) {
-                                val off = ((bt - t0) / dtUs).roundToInt().coerceIn(0, frames - 1)
-                                val buf = if (accentEnabled && g.posInBar(k) == 0) synth.accent else synth.normal
-                                if (voices.size >= 4) voices.removeAt(0)
-                                voices.add(Voice(buf, 0, begin + off))
-                            }
-                            lastClickK = k++
-                        }
+                    clicks.render(plan, turn, newPlan || wrapped, t0, t1, clickCountOnly) { k, bt ->
+                        val buf = if (accentEnabled && g.isDownbeat(k)) synth.accent else synth.normal
+                        val off = ((bt - t0) / dtUs).roundToInt().coerceIn(0, frames - 1)
+                        if (voices.size >= 4) voices.removeAt(0)
+                        voices.add(Voice(buf, 0, begin + off))
                     }
-                    synchronized(srcLock) {
+                    if (roomMusic) synchronized(srcLock) {
                         val src = source
                         if (src != null) {
+                            if (newPlan || wrapped || musicWasSilent) phase.reset()
                             val entryUs = plan.musicEntry(turn)
-                            val from = fileFrameFor(entryUs.toDouble(), src)
-                            if (configureLoop(src, plan)) {
+                            val timing = alignment ?: trackTiming
+                            val from = fileFrameFor(entryUs.toDouble(), src, timing)
+                            val wanted = fileFrameFor(maxOf(t0, entryUs.toDouble()), src, timing)
+                            if (configureLoop(src, plan) || changed && abs(src.nextFrame - wanted) > sampleRate / 40) {
                                 parkedFrame = Long.MIN_VALUE
-                                park(src, fileFrameFor(maxOf(t0, entryUs.toDouble()), src))
+                                park(src, wanted)
                             } else if (wrapped) {
                                 parkedFrame = Long.MIN_VALUE
                                 if (src.restartWindow(scratch)) parkedFrame = from else park(src, from)
                             }
                             val target = if (begin == 0) mix else segment
                             if (begin != 0) target.fill(0f)
-                            val played = renderMusic(src, plan, entryUs, t0, dtUs, frames, target, srcBuf, scratch, musicWasSilent)
+                            val played = renderMusic(src, plan, entryUs, t0, dtUs, frames, target, srcBuf, scratch, musicWasSilent, timing)
                             if (begin != 0) target.copyInto(mix, begin * 2, 0, frames * 2)
                             musicWasSilent = !played
                         }
@@ -299,18 +396,43 @@ class RehearsalPlayer {
                     begin += frames
                 }
             } else {
+                clock.reset()
+                voices.clear()
                 lastEpoch = Long.MIN_VALUE
-                musicWasSilent = true
+                if (roomMusic) musicWasSilent = true
                 // 停着：把分轨预先定位到下次开始的地方
-                if (plan != null) {
+                if (plan != null && roomMusic) {
                     synchronized(srcLock) {
                         source?.let {
                             if (configureLoop(it, plan)) parkedFrame = Long.MIN_VALUE
-                            park(it, fileFrameFor(plan.positionUs.toDouble(), it))
+                            park(it, fileFrameFor(plan.positionUs.toDouble(), it, alignment ?: trackTiming))
                         }
                     }
                 }
             }
+
+            // 文件微秒直接映射 PCM。独立开关不清空 AudioTrack，不中断已排队的节拍。
+            if (video != null && alignment == null) {
+                val t0 = if (video.isPlaying) {
+                    val audibleUs = presentNs / 1000.0 + audioOffsetMs * 1000.0
+                    video.timelineAtHostUs(videoClock.blockStart(video, audibleUs, n * dtUs, now))
+                } else video.positionUs.toDouble()
+                synchronized(srcLock) {
+                    source?.let { src ->
+                        if (changed || !video.isPlaying) {
+                            if (src.configureWindow(0L, 0L)) parkedFrame = Long.MIN_VALUE
+                            val wanted = fileFrameFor(maxOf(video.positionUs.toDouble(), t0), src, fileTiming)
+                            if (!video.isPlaying || abs(src.nextFrame - wanted) > sampleRate / 40) park(src, wanted)
+                        }
+                        if (video.isPlaying) {
+                            musicWasSilent = !renderMusic(src, video, video.musicFromUs, t0, dtUs,
+                                n, mix, srcBuf, scratch, musicWasSilent, fileTiming)
+                        }
+                    }
+                }
+            }
+
+            if (peak > outputQueueLeadMs && track === t) outputQueueLeadMs = peak
 
             // click 叠加
             val cg = clickGain
@@ -339,13 +461,21 @@ class RehearsalPlayer {
                 Log.w(TAG, "write 失败：${e.message}")
                 -1
             }
-            if (w < 0) break
+            if (w <= 0) break
             written += w / 2
+            if (written >= stableFrames && recovery != 0) recovery = 0
+            var pos = w
+            while (pos < out.size && running && track === t) {
+                val extra = t.write(out, pos, out.size - pos)
+                if (extra <= 0) return
+                written += extra / 2
+                pos += extra
+            }
         }
     }
 
-    private fun fileFrameFor(timelineUs: Double, src: TrackSource): Long =
-        trackFrameAt(timelineUs, trackOffsetUs, src.sampleRate).roundToLong()
+    private fun fileFrameFor(timelineUs: Double, src: TrackSource, timing: TrackTiming = trackTiming): Long =
+        trackFrameAt(timing.at(timelineUs), 0L, src.sampleRate).roundToLong()
             .coerceAtLeast(0L)
 
     private fun configureLoop(src: TrackSource, plan: RoomPlan): Boolean {
@@ -372,7 +502,8 @@ class RehearsalPlayer {
         mix: FloatArray,
         srcBuf: ShortArray,
         scratch: ShortArray,
-        wasSilent: Boolean
+        wasSilent: Boolean,
+        timing: TrackTiming = trackTiming
     ): Boolean {
         val sr = src.sampleRate
         val bigTol = sr * 30 / 1000                 // 30ms
@@ -383,21 +514,21 @@ class RehearsalPlayer {
         // 发布时间早于实际起播，先静音并把文件定位到预备小节的开头
         var start = ceil((entryUs - t0) / dtUs).toInt().coerceAtLeast(0)
         if (start >= n) {
-            park(src, fileFrameFor(entryUs.toDouble(), src))
+            park(src, fileFrameFor(entryUs.toDouble(), src, timing))
             return false
         }
 
         // 输出第 start 帧时，文件里应当在放的帧
-        var desired = trackFrameAt(t0 + start * dtUs, trackOffsetUs, sr)
+        var desired = trackFrameAt(timing.at(t0 + start * dtUs), 0L, sr)
         if (desired < 0) {
             // 本机文件开头比时间轴晚（对齐偏移为负）：先静音，等到文件开头
-            val lead = ceil(-desired).toInt()
+            val lead = ceil(-desired / timing.rate).toInt()
             if (lead >= n - start) {
                 park(src, 0L)
                 return false
             }
             start += lead
-            desired += lead
+            desired += lead * timing.rate
         }
         if (src.durationFrames > 0 && desired >= src.durationFrames) return false
         if (src.isDrained) {
@@ -411,7 +542,7 @@ class RehearsalPlayer {
         if (!src.isReady) {
             // 还在定位：目标太离谱就重新定位
             val p = src.pendingFrame.toDouble()
-            if (plan.loop == null && (p < desired - deadband || p > desired + maxWait)) {
+            if (plan.loop == null && (p < desired - (if (timing !== trackTiming) sr / 4 else deadband) || p > desired + maxWait)) {
                 src.requestSeek(desired.roundToLong() + seekLead)
                 parkedFrame = Long.MIN_VALUE
             }
@@ -419,7 +550,7 @@ class RehearsalPlayer {
         }
         parkedFrame = Long.MIN_VALUE
 
-        val e = src.nextFrame - desired              // >0：文件读得太靠前（要等），<0：落后（要追）
+        val e = src.nextFrame + phase.fraction - desired              // >0：文件读得太靠前（要等），<0：落后（要追）
         lastMusicErrorMs = e * 1000.0 / sr
         val outN0 = n - start
 
@@ -429,53 +560,56 @@ class RehearsalPlayer {
         }
         if (e >= bigTol || (e > 0 && wasSilent)) {
             // 精确卡点：静音 e 帧后从文件当前位置开始放（起播 / 刚定位 / 偏移改大）
-            val wait = e.roundToInt()
+            val wait = (e / timing.rate).roundToInt()
             if (wait >= outN0) return false
             start += wait
-            return copyMusic(src, start, n - start, n - start, mix, srcBuf, true)
+            return copyMusic(src, start, n - start, timing.rate, mix, srcBuf, true)
         }
         if (e <= -bigTol) {
             val behind = (-e).roundToInt()
             if (behind < src.available() && behind < sr / 2) {
                 src.skip(behind, scratch)
-                return copyMusic(src, start, outN0, outN0, mix, srcBuf, true)
+                return copyMusic(src, start, outN0, timing.rate, mix, srcBuf, true)
             }
             src.requestSeek(desired.roundToLong() + seekLead)
             return false
         }
 
         // 小误差：微调读取速度，最多 ±1 帧 / 200 帧（0.5%），听不出音高变化
-        var consume = outN0
-        if (abs(e) > deadband) {
+        var speed = timing.rate
+        if (outN0 >= 40 && abs(e) > deadband) {
             val maxAdj = (outN0 / 200).coerceAtLeast(1)
             val adj = (abs(e) / 20.0).roundToInt().coerceIn(1, maxAdj)
-            consume = if (e > 0) outN0 - adj else outN0 + adj
+            speed += (if (e > 0) -adj else adj).toDouble() / outN0
         }
-        return copyMusic(src, start, outN0, consume, mix, srcBuf, wasSilent)
+        return copyMusic(src, start, outN0, speed, mix, srcBuf, wasSilent)
     }
 
-    /** 从分轨读 consume 帧，线性插值铺满 outN 帧，加到 mix[start..] */
+    /** 按连续相位读取，跨块保留插值需要的相邻帧。 */
     private fun copyMusic(
         src: TrackSource,
         start: Int,
         outN: Int,
-        consume: Int,
+        speed: Double,
         mix: FloatArray,
         srcBuf: ShortArray,
         fadeIn: Boolean
     ): Boolean {
         if (outN <= 0) return false
         val ch = src.channels.coerceAtLeast(1)
-        val want = consume.coerceAtMost(srcBuf.size / ch)
-        val got = src.read(srcBuf, want)
+        if (fadeIn) phase.reset()
+        val fraction = phase.fraction
+        val consume = phase.advance(outN, speed)
+        val needed = if (fraction == 0.0 && speed == 1.0) outN else
+            maxOf(consume, (fraction + (outN - 1) * speed).toInt() + 2)
+        val got = src.read(srcBuf, needed.coerceAtMost(srcBuf.size / ch), consume)
         if (got <= 0) return false
         val gain = musicGain
         val fadeLen = 96
-        // 读够了就按比例拉伸；缓冲不够（解码跟不上）就 1:1 放能放的部分
-        val ratio = if (got == want) got.toDouble() / outN else 1.0
-        val count = if (got == want) outN else minOf(got, outN)
+        val count = if (got >= consume) outN else ceil((got - fraction) / speed).toInt().coerceIn(0, outN)
+        if (got < consume) phase.reset()
         for (i in 0 until count) {
-            val pos = i * ratio
+            val pos = fraction + i * speed
             val i0 = pos.toInt().coerceAtMost(got - 1)
             val i1 = (i0 + 1).coerceAtMost(got - 1)
             val frac = (pos - i0).toFloat()

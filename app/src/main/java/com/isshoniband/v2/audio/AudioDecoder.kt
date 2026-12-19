@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import java.io.Closeable
 import java.io.File
 import java.io.FileDescriptor
@@ -30,6 +31,9 @@ class AudioDecoder : Closeable {
         private set
     var durationUs = 0L
         private set
+    // 音频帧的上界与可定位的画面终点分开，避免把无声片尾算进循环的 PCM。
+    var mediaDurationUs = 0L
+        private set
     var hasVideo = false
         private set
     var canShowVideo = false
@@ -42,12 +46,14 @@ class AudioDecoder : Closeable {
             throw IllegalArgumentException("无法读取文件，请检查格式和文件是否完整", e)
         }
         var track = -1
+        var video = -1
         for (i in 0 until extractor.trackCount) {
             val f = extractor.getTrackFormat(i)
             val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
             if (track < 0 && mime.startsWith("audio/")) track = i
             if (!hasVideo && mime.startsWith("video/")) {
                 hasVideo = true
+                video = i
                 canShowVideo = runCatching {
                     f.getInteger(MediaFormat.KEY_WIDTH) > 0 && f.getInteger(MediaFormat.KEY_HEIGHT) > 0 &&
                         MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(f) != null
@@ -59,7 +65,29 @@ class AudioDecoder : Closeable {
         val format = extractor.getTrackFormat(track)
         val mime = format.getString(MediaFormat.KEY_MIME)!!
         firstPts = extractor.sampleTime.takeUnless { it == -1L } ?: 0L
-        durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L) else 0L
+        fun length(index: Int) = runCatching {
+            extractor.getTrackFormat(index).getLong(MediaFormat.KEY_DURATION)
+        }.getOrDefault(0L).validDuration()
+        durationUs = length(track)
+        val videoUs = if (canShowVideo) length(video) else 0L
+        val videoStart = if (videoUs == 0L) null else runCatching {
+            // 不在正在解码的音轨上切换选轨，以免改变第一帧。
+            val probe = MediaExtractor()
+            try {
+                probe.setDataSource(fd)
+                probe.selectTrack(video)
+                probe.sampleTime.takeUnless { it == -1L }
+            } finally { probe.release() }
+        }.getOrNull()
+        val fallback = if (durationUs == 0L || (canShowVideo && videoUs == 0L)) runCatching {
+            val reader = MediaMetadataRetriever()
+            try {
+                reader.setDataSource(fd)
+                val ms = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                if (ms != null && ms in 1..MAX_MEDIA_US / 1000L) ms * 1000L else 0L
+            } finally { reader.release() }
+        }.getOrDefault(0L) else 0L
+        mediaDurationUs = mediaEndUs(durationUs, firstPts, videoUs, videoStart, fallback)
         try {
             sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)

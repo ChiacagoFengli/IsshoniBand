@@ -42,6 +42,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.sync.BookmarkDraft
 import com.isshoniband.v2.sync.Grid
+import com.isshoniband.v2.sync.scoreTimeUs
+import com.isshoniband.v2.sync.BookmarkNameLimit
+import com.isshoniband.v2.sync.BookmarkArchiveLimitMs
+import com.isshoniband.v2.sync.insideSong
 import kotlin.math.roundToLong
 import com.isshoniband.v2.sync.Session
 
@@ -51,7 +55,11 @@ private val TimeSaver = listSaver<BookmarkTimeInput, String>(
 )
 
 @Composable
-internal fun BookmarkEditor(draft: BookmarkDraft, grid: Grid, roomEndUs: Long, onDismiss: () -> Unit) {
+internal fun BookmarkEditor(
+    draft: BookmarkDraft, grid: Grid, roomEndUs: Long,
+    localSave: ((com.isshoniband.v2.sync.SongBookmark?) -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
     val mark = draft.mark
     var name by rememberSaveable(mark.id) { mutableStateOf(mark.name) }
     var time by rememberSaveable(mark.id, stateSaver = TimeSaver) {
@@ -62,19 +70,28 @@ internal fun BookmarkEditor(draft: BookmarkDraft, grid: Grid, roomEndUs: Long, o
     val meter = grid.beatsPerBar.coerceAtLeast(1)
     val initialK = ((mark.positionMs * 1000.0 - grid.anchorUs) / grid.beatUs).roundToLong().coerceAtLeast(0L)
     var barText by rememberSaveable(mark.id) { mutableStateOf((mark.bar?.toLong() ?: (initialK / meter + 1)).toString()) }
-    var beatText by rememberSaveable(mark.id) { mutableStateOf((mark.beat?.coerceAtMost(meter) ?: (initialK % meter).toInt() + 1).toString()) }
-    val bar = barText.toIntOrNull()?.takeIf { it > 0 }
-    val beat = beatText.toIntOrNull()?.takeIf { it in 1..meter }
-    val micros = if (bar != null && beat != null) grid.beatTimeUs((bar - 1L) * meter + beat - 1L) else null
-    val position = if (!musical) time.toMillisOrNull() else
-        micros?.takeIf { it >= 0 && (roomEndUs <= 0 || it <= roomEndUs) }?.toLong()?.div(1000L)
+    var beatText by rememberSaveable(mark.id) { mutableStateOf((mark.beat ?: (initialK % meter).toInt() + 1).toString()) }
+    val bar = barText.toIntOrNull()?.takeIf { it in 1..1_000_000 }
+    val originalBeat = musical && mark.followsGrid && bar == mark.bar && beatText.toIntOrNull() == mark.beat
+    val beat = beatText.toIntOrNull()?.takeIf { it in 1..meter || originalBeat }
+    val rawMs = time.toMillisOrNull()
+    val micros = if (musical && bar != null && beat != null)
+        if (localSave == null) mark.copy(bar = bar, beat = beat).exactUs(grid)
+        else grid.anchorUs + grid.scoreTimeUs((bar - 1L) * meter + beat.coerceAtMost(meter) - 1)
+    else if (!musical) rawMs?.let { it * 1000L } else null
+    val unchanged = originalBeat || (!musical && !mark.followsGrid && rawMs == mark.positionMs)
+    val exceeds = micros != null && !micros.insideSong(roomEndUs)
+    val position = micros?.takeIf { (unchanged || !exceeds) && it / 1000L <= BookmarkArchiveLimitMs }?.div(1000L)
+    val longName = name.trim().length > BookmarkNameLimit
     val focus = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
     SettingsSheet(
-        title = "编辑书签", onDismiss = onDismiss, canSave = position != null,
+        title = "编辑书签", onDismiss = onDismiss, canSave = position != null && !longName,
         onSave = {
             position?.let { ms ->
-                Session.editBookmark(draft, name, ms, bar.takeIf { musical }, beat.takeIf { musical })
+                if (localSave == null) Session.editBookmark(draft, name, ms, bar.takeIf { musical }, beat.takeIf { musical })
+                else localSave(mark.copy(name = name.trim(), positionMs = ms,
+                    bar = bar.takeIf { musical }, beat = beat.takeIf { musical }))
                 onDismiss()
             }
         }
@@ -82,7 +99,7 @@ internal fun BookmarkEditor(draft: BookmarkDraft, grid: Grid, roomEndUs: Long, o
         SheetColumns(
             first = {
                 SectionLabel("标记位置")
-                Choices(listOf("按时间", "按小节"), if (musical) 1 else 0) { index ->
+                Choices(listOf("按时间", if (grid.singleBeat) "按拍数" else "按小节"), if (musical) 1 else 0) { index ->
                     focus.clearFocus()
                     if (index == 0 && musical && position != null) time = BookmarkTimeInput.from(position)
                     if (index == 1 && !musical && position != null) {
@@ -95,13 +112,15 @@ internal fun BookmarkEditor(draft: BookmarkDraft, grid: Grid, roomEndUs: Long, o
                 Spacer(Modifier.height(8.dp))
                 if (musical) Panel(inset = 14.dp) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TimePart("第几小节", barText, 6, Modifier.weight(1f)) { barText = it }
-                        TimePart("第几拍", beatText, 2, Modifier.weight(1f), last = true) { beatText = it }
+                        TimePart(if (grid.singleBeat) "第几拍" else "第几小节", barText, 6, Modifier.weight(1f),
+                            last = grid.singleBeat) { barText = it; if (grid.singleBeat) beatText = "1" }
+                        if (!grid.singleBeat) TimePart("第几拍", beatText, 2, Modifier.weight(1f), last = true) { beatText = it }
                     }
                     Spacer(Modifier.height(8.dp))
-                    if (position != null) SupportingText("${bookmarkTime(position)} · 跟随速度和拍号")
+                    if (originalBeat && mark.beat!! > meter) SupportingText("当前按第 $meter 拍定位，保留原来的第 ${mark.beat} 拍。")
+                    if (position != null) SupportingText("${bookmarkTime(position)} · 跟随速度和每小节拍数")
                     else Text(when {
-                        bar == null -> "小节从 1 开始"
+                        bar == null -> if (grid.singleBeat) "拍数从 1 开始" else "小节从 1 开始"
                         beat == null -> "拍数请填 1 到 $meter"
                         else -> "这个拍点在歌曲范围之外"
                     }, style = MaterialTheme.typography.bodySmall, color = colors.error)
@@ -117,30 +136,33 @@ internal fun BookmarkEditor(draft: BookmarkDraft, grid: Grid, roomEndUs: Long, o
                         val message = when {
                             time.minutes.isEmpty() || time.seconds.isEmpty() || time.millis.isEmpty() -> "请填完整时间"
                             (time.seconds.toIntOrNull() ?: 60) > 59 -> "秒数应在 0 到 59 之间"
-                            else -> "时间太长了"
+                            exceeds -> if (localSave == null) "超出全队分轨范围" else "超出本机视频范围"
+                            else -> "时间不能超过 24 小时"
                         }
                         Text(message, color = colors.error, style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.padding(top = 8.dp))
                     }
                     Spacer(Modifier.height(10.dp))
-                    StepButtons(listOf(1000, 100, 10), position != null, "毫秒", durationLabels = true) {
+                    StepButtons(listOf(1000, 100, 10), rawMs != null, "毫秒", durationLabels = true) {
                         focus.clearFocus()
                         time = time.shifted(it)
                     }
-                    SupportingText("改速度或拍号时，时间保持不变。", Modifier.padding(top = 8.dp))
+                    SupportingText("改速度或每小节拍数时，时间保持不变。", Modifier.padding(top = 8.dp))
                 }
                 Spacer(Modifier.height(12.dp))
             },
             second = {
+                if (exceeds && unchanged) SupportingText("超出当前时长，可保留原位置改名。")
                 SectionLabel("段落名")
                 Panel(inset = 14.dp) {
                     OutlinedTextField(
-                        value = name, onValueChange = { name = it }, colors = fieldColors(),
+                        value = name, onValueChange = { name = it }, colors = fieldColors(), isError = longName,
                         modifier = Modifier.fillMaxWidth().semantics { contentDescription = "段落名，选填" },
                         singleLine = true, placeholder = { Text("留空时只显示时间") },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = { focus.clearFocus() })
                     )
+                    if (longName) Text("段落名最多 ${BookmarkNameLimit} 字", color = colors.error)
                 }
                 Spacer(Modifier.height(8.dp))
                 TextButton(onClick = { focus.clearFocus(); deleting = true }) {
@@ -152,7 +174,7 @@ internal fun BookmarkEditor(draft: BookmarkDraft, grid: Grid, roomEndUs: Long, o
     }
     if (deleting) {
         ConfirmDeletion("书签", mark.name.ifBlank { bookmarkTime(mark.positionMs) }, onDismiss = { deleting = false }) {
-            Session.deleteBookmark(draft)
+            if (localSave == null) Session.deleteBookmark(draft) else localSave(null)
             onDismiss()
         }
     }

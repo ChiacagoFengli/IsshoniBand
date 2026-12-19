@@ -15,6 +15,16 @@ class ClockSync {
     private data class Sample(val rttUs: Long, val offsetUs: Double)
 
     private val samples = ArrayDeque<Sample>()
+    private val candidates = ArrayDeque<Sample>()
+    private var roomId = ""
+
+    /** IP 可以复用，只有同一次建房的重连才能继承时钟。 */
+    @Synchronized
+    fun connectRoom(id: String) {
+        if (id.isBlank() || id != roomId) reset()
+        roomId = id
+        candidates.clear()
+    }
 
     /**
      * @param t1 客户端发出
@@ -27,7 +37,23 @@ class ClockSync {
         val rtt = (t4 - t1) - (t3 - t2)
         if (rtt < 0 || rtt > 3_000_000) return
         val offset = ((t1 - t2) + (t4 - t3)) / 2.0
-        samples.addLast(Sample(rtt, offset))
+        val next = Sample(rtt, offset)
+        val best = samples.minByOrNull { it.rttUs }
+        // 允许单程排队引起的误差。单个离群点不替换低延迟样本，也不让演奏停下。
+        if (samples.size >= READY_SAMPLES && best != null &&
+            kotlin.math.abs(offset - best.offsetUs) > 100_000.0 + (rtt + best.rttUs) / 2.0) {
+            val first = candidates.firstOrNull()
+            if (first != null && kotlin.math.abs(first.offsetUs - offset) > 30_000.0 + (rtt + first.rttUs) / 2.0)
+                candidates.clear()
+            candidates.addLast(next)
+            if (candidates.size < 3) return
+            samples.clear()
+            samples.addAll(candidates)
+            candidates.clear()
+            return
+        }
+        candidates.clear()
+        samples.addLast(next)
         while (samples.size > WINDOW) samples.removeFirst()
     }
 
@@ -43,6 +69,8 @@ class ClockSync {
 
     @Synchronized
     fun reset() {
+        roomId = ""
+        candidates.clear()
         samples.clear()
     }
 

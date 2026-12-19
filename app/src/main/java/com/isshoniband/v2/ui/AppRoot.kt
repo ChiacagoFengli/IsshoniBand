@@ -13,15 +13,15 @@ fun AppRoot(context: Context) {
     SoftwarePrefs.init(context)
     val state by Session.state.collectAsState()
     val plan by Session.plan.collectAsState()
-    ScreenAwake(state.screen == SessionState.SCREEN_ROOM && plan.isPlaying)
+    val controller by Session.controller.collectAsState()
+    val video = controller?.videoPlayback?.collectAsState()?.value
+    ScreenAwake(state.screen == SessionState.SCREEN_ROOM && (plan.isPlaying || video?.playing == true))
 
     LaunchedEffect(Unit) { Session.init(context) }
 
     when (state.screen) {
         SessionState.SCREEN_JOIN -> JoinScreen(state)
         SessionState.SCREEN_ROOM -> RoomScreen(state, context)
-        SessionState.SCREEN_LIBRARY -> LibraryScreen()
-        SessionState.SCREEN_PRESETS -> PresetScreen(context)
         else -> HomeScreen(state)
     }
 }

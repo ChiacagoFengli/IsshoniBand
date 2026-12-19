@@ -2,11 +2,8 @@ package com.isshoniband.v2.ui
 
 import android.content.res.Configuration
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -34,20 +31,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -58,9 +44,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 
-/** 只在同一行避开悬浮按键，显隐时正文不会移动。 */
+/** 固定导航按钮预留的区域，同时供节拍器标题和曲库页签使用。 */
 @Composable
 internal fun Modifier.besideNavigationCapsule(roomDeck: Boolean = false): Modifier {
     if (LocalConfiguration.current.orientation != Configuration.ORIENTATION_LANDSCAPE) return this
@@ -83,36 +68,9 @@ internal fun NavigationScaffold(
 ) {
     androidx.activity.compose.BackHandler(onBack = onBack)
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    var visible by remember(landscape) { mutableStateOf(true) }
-    var touching by remember(landscape) { mutableStateOf(false) }
-    var releases by remember(landscape) { mutableIntStateOf(0) }
-    val timeout = LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(
-        originalTimeoutMillis = 4000L, containsIcons = true, containsText = true, containsControls = true
-    ) ?: 4000L
-    LaunchedEffect(landscape, touching, releases, timeout) {
-        if (landscape && !touching) {
-            delay(timeout)
-            visible = false
-        }
-    }
-
-    val observeTouch = if (landscape) Modifier.pointerInput(Unit) {
-        // 在子控件之前观察触摸。第一次点击仍交给原按钮或滑杆处理。
-        awaitEachGesture {
-            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-            touching = true
-            visible = true
-            do {
-                val event = awaitPointerEvent(PointerEventPass.Initial)
-            } while (event.changes.any { it.pressed })
-            touching = false
-            releases++
-        }
-    } else Modifier
-
     val colors = MaterialTheme.colorScheme
     Scaffold(
-        modifier = Modifier.fillMaxSize().then(observeTouch),
+        modifier = Modifier.fillMaxSize(),
         contentWindowInsets = WindowInsets.safeDrawing,
         containerColor = colors.background,
         topBar = {
@@ -139,87 +97,66 @@ internal fun NavigationScaffold(
         },
         bottomBar = bottomBar
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-            content()
-            if (landscape && visible && anchorToRoomDeck) {
-                RoomLeaveCapsule(Modifier.matchParentSize(), backLabel, backDescription, onBack)
-            } else if (landscape && visible) {
-                Surface(
-                    onClick = onBack,
-                    shape = CircleShape,
-                    shadowElevation = 3.dp,
-                    color = colors.surface,
-                    modifier = Modifier.align(Alignment.TopStart).padding(start = 16.dp, top = 8.dp)
-                        .semantics { contentDescription = backDescription }
-                ) {
-                    val diameter = capsuleDiameter()
-                    Row(
-                        Modifier.padding(end = 12.dp).clearAndSetSemantics {},
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        // 正方形紧贴胶囊起始端。内圆、箭头与外弧共用同一个中心。
-                        Canvas(Modifier.size(diameter)) {
-                            drawCircle(colors.primaryContainer, size.minDimension / 2f - 4.dp.toPx())
-                            val half = 6.dp.toPx()
-                            val tip = center - Offset(half, 0f)
-                            fun line(end: Offset) {
-                                drawLine(colors.onPrimaryContainer, tip, end, 1.8.dp.toPx(), StrokeCap.Round)
-                            }
-                            line(center + Offset(half, 0f))
-                            line(center + Offset(-0.08f * half, -0.92f * half))
-                            line(center + Offset(-0.08f * half, 0.92f * half))
-                        }
-                        Text(backLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                    }
+        BoxWithConstraints(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+            val scale = LocalDensity.current.fontScale
+            val anchored = landscape && anchorToRoomDeck &&
+                roomLandscapeSplit(maxWidth, maxHeight, scale)
+            if (!landscape) {
+                content()
+            } else if (anchored) {
+                // 双栏的节拍器独立固定，导航和它共用圆角圆心。
+                content()
+                val diameter = roomCapsuleDiameter()
+                val inset = roomCapsuleInset(diameter)
+                NavigationCapsule(Modifier.align(Alignment.TopStart).padding(
+                    start = roomLandscapeDeckStart(maxWidth, maxHeight, scale) + inset,
+                    top = RoomLandscapeTopPadding + inset
+                ), diameter, backLabel, backDescription, onBack)
+            } else if (anchorToRoomDeck) {
+                // 极矮、极窄窗口的节拍器会滚走，离开按钮独占固定行，不遮住滚动中的控件。
+                Column(Modifier.fillMaxSize()) {
+                    NavigationCapsule(Modifier.padding(start = 16.dp, top = 4.dp),
+                        roomCapsuleDiameter(), backLabel, backDescription, onBack)
+                    Box(Modifier.fillMaxWidth().weight(1f)) { content() }
                 }
+            } else {
+                content()
+                NavigationCapsule(Modifier.align(Alignment.TopStart).padding(start = 16.dp, top = 8.dp),
+                    capsuleDiameter(), backLabel, backDescription, onBack)
             }
         }
     }
 }
 
 @Composable
-private fun RoomLeaveCapsule(modifier: Modifier, label: String, description: String, onClick: () -> Unit) {
+private fun NavigationCapsule(
+    modifier: Modifier, diameter: Dp, label: String, description: String, onClick: () -> Unit
+) {
     val colors = MaterialTheme.colorScheme
-    val diameter = roomCapsuleDiameter()
-    val inset = roomCapsuleInset(diameter)
-    val fontScale = LocalDensity.current.fontScale
-    BoxWithConstraints(modifier) {
-        val deckStart = roomLandscapeDeckStart(maxWidth, maxHeight, fontScale)
-        // 非点击 Surface 采用实际直径，避免最小触摸尺寸改变圆弧的位置。
-        Surface(
-            modifier = Modifier.align(Alignment.TopStart)
-                .padding(start = deckStart + inset, top = RoomLandscapeTopPadding + inset)
-                .height(diameter),
-            shape = CircleShape,
-            color = colors.surface,
-            shadowElevation = 3.dp,
-            border = BorderStroke(1.dp, colors.outlineVariant)
+    Surface(
+        modifier = modifier.height(diameter),
+        shape = CircleShape,
+        color = colors.surface,
+        border = BorderStroke(1.dp, colors.outlineVariant)
+    ) {
+        Row(
+            Modifier.clip(CircleShape).clickable(role = Role.Button, onClick = onClick)
+                .semantics { contentDescription = description }
+                .padding(end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            Row(
-                Modifier.clip(CircleShape).clickable(role = Role.Button, onClick = onClick)
-                    .semantics { contentDescription = description }
-                    .padding(end = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Box(Modifier.size(diameter).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
-                    Box(
-                        Modifier.size(diameter - 8.dp).background(colors.surfaceVariant, CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null,
-                            modifier = Modifier.size(17.dp), tint = colors.onSurface
-                        )
-                    }
+            Box(Modifier.size(diameter).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.size(diameter - 8.dp).background(colors.primaryContainer, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null,
+                        modifier = Modifier.size(17.dp), tint = colors.onPrimaryContainer)
                 }
-                Text(
-                    label, Modifier.clearAndSetSemantics {}, color = colors.onSurface,
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis
-                )
             }
+            Text(label, Modifier.clearAndSetSemantics {}, color = colors.onSurface,
+                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

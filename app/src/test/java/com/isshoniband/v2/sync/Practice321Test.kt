@@ -28,9 +28,13 @@ class Practice321Test {
         }
     }
 
-    @Test fun outsideAuditionDoesNotChangeRange() {
+    @Test fun loopStaysLockedUntilDisabled() {
         for (t in listOf(0L, 59_999_999L, 90_000_000L, 120_000_000L)) {
-            val free = PlanMath.startAt(t, g, range, 1, 2, true)
+            val locked = PlanMath.startAt(t, g, range, 1, 2, true)
+            assertEquals(range, locked.loop)
+            assertEquals(if (t < range.startUs) range.startUs else range.endUs - 1, locked.positionUs)
+            assertTrue(PlanMath.skipTarget(locked, 1, 15_000_000, 120_000_000) in range)
+            val free = PlanMath.startAt(t, g, null, 1, 2, true)
             assertNull(free.loop)
             assertEquals(t, free.positionUs)
         }

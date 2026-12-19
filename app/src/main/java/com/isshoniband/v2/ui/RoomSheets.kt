@@ -1,6 +1,6 @@
 package com.isshoniband.v2.ui
 
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -8,16 +8,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -25,7 +20,8 @@ import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.audio.Gain
 import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.rehearsal.RoomController
-import com.isshoniband.v2.sync.Grid
+import com.isshoniband.v2.prefs.DevicePreset
+import com.isshoniband.v2.sync.CountInBeatRange
 import com.isshoniband.v2.sync.RoomBpmRange
 import com.isshoniband.v2.sync.RoomPlan
 import com.isshoniband.v2.sync.Session
@@ -39,42 +35,41 @@ private val BpmSliderRange = RoomBpmRange.first.toFloat()..300f
 internal fun SongSheet(
     plan: RoomPlan,
     selectedSong: String,
-    store: PresetStore,
     currentTrack: String,
     onPreview: () -> Unit,
     onReference: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    tempoOnly: Boolean = false
 ) {
     val grid = plan.grid
     val locked = plan.isPlaying
-    SettingsSheet("歌曲设置", onDismiss) {
+    SettingsSheet(if (tempoOnly) "节拍器编排" else "编排", onDismiss) {
         if (locked) {
             Notice("暂停后可调整节拍和乐谱定位。")
             Spacer(Modifier.height(12.dp))
         }
-        Panel {
+        if (!Session.state.value.personal) Panel {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                SwitchLine("全队节拍器", grid.active, "关闭后，全队的拍声和震动都会停止。", enabled = !locked) {
-                    Session.setGrid(grid.copy(active = it))
+                SectionLabel("全队节拍器")
+                Choices(listOf("各自选择", "仅限预备拍", "全部关闭"),
+                    if (!grid.active) 2 else if (grid.countOnly) 1 else 0, !locked) {
+                    Session.setGrid(grid.copy(active = it != 2, countOnly = it == 1))
                 }
+                if (!grid.active || grid.countOnly) SupportingText(
+                    when {
+                        !grid.active -> "拍声和震动已关，音视频仍按预备时长起播。"
+                        grid.totalCountInBeats == 0 -> "未设预备拍，不会听到拍声。"
+                        else -> "进入正式段后，拍声和震动停止。"
+                    }, Modifier.padding(vertical = 8.dp)
+                )
             }
         }
         SheetColumns(
             first = {
                 SectionLabel("速度")
                 Panel(inset = 14.dp) {
-                    Row(
-                        Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
-                    ) {
-                        Text(
-                            grid.tempoLabel, style = MaterialTheme.typography.displaySmall,
-                            modifier = Modifier.alignByBaseline()
-                        )
-                        Text(
-                            "BPM", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.alignByBaseline()
-                        )
+                    TempoInput(grid, !locked, Modifier.fillMaxWidth(), large = true) {
+                        Session.setGrid(Session.plan.value.grid.withManualTempo(it))
                     }
                     Slider(
                         value = grid.effectiveBpm.toFloat().coerceIn(BpmSliderRange),
@@ -82,32 +77,49 @@ internal fun SongSheet(
                         valueRange = BpmSliderRange, enabled = !locked, colors = sliderColors(),
                         modifier = Modifier.fillMaxWidth().semantics { contentDescription = "每分钟拍数" }
                     )
-                    StepButtons(listOf(10, 1), !locked, "BPM") { delta ->
-                        Session.setGrid(Session.plan.value.grid.stepTempo(delta))
+                    Row(Modifier.fillMaxWidth()) {
+                        for (step in listOf(-10, -1, 1, 10)) {
+                            TempoStep(step, grid, Modifier.weight(1f), enabled = !locked, filled = true) {
+                                Session.setGrid(Session.plan.value.grid.stepTempo(it))
+                            }
+                        }
                     }
                 }
             },
             second = {
-                SectionLabel("拍号与预备拍")
+                SectionLabel("每小节拍数与预备拍")
                 Panel(inset = 14.dp) {
-                    Text("每小节 ${grid.beatsPerBar} 拍", style = MaterialTheme.typography.titleSmall)
-                    StepButtons(listOf(1), !locked, "拍") { delta ->
-                        Session.setGrid(grid.copy(beatsPerBar = grid.beatsPerBar + delta))
+                    BeatsPerBarPicker(grid, !locked) { count ->
+                        Session.setGrid(Session.plan.value.grid.withBeats(count))
                     }
                     Spacer(Modifier.height(8.dp))
-                    SupportingText("预备拍", Modifier.padding(bottom = 6.dp))
+                    val beats = grid.totalCountInBeats
+                    SupportingText("预备拍 · 共 $beats 拍",
+                        Modifier.padding(bottom = 6.dp))
                     val bars = listOf(0, 1, 2, 4)
                     Choices(
-                        labels = bars.map { if (it == 0) "无" else "$it 小节" },
-                        selected = bars.indexOf(grid.countInBars), enabled = !locked && grid.active
-                    ) { Session.setGrid(grid.copy(countInBars = bars[it])) }
+                        labels = bars.map { if (it == 0) "无" else if (grid.singleBeat) "$it 拍" else "$it 小节" },
+                        selected = bars.indexOfFirst { it * grid.beatsPerBar == beats }, enabled = !locked
+                    ) { Session.setGrid(Session.plan.value.grid.copy(countInBars = bars[it], countInBeats = null)) }
+                    Row(Modifier.fillMaxWidth()) {
+                        for (step in listOf(-1, 1)) {
+                            androidx.compose.material3.TextButton(
+                                onClick = {
+                                    val current = Session.plan.value.grid
+                                    Session.setGrid(current.withCountInBeats(current.totalCountInBeats + step))
+                                },
+                                enabled = !locked && (beats + step) in CountInBeatRange,
+                                colors = textActionColors(), modifier = Modifier.weight(1f)
+                            ) { Text(if (step < 0) "−1 拍" else "+1 拍") }
+                        }
+                    }
                 }
             }
         )
         Spacer(Modifier.height(14.dp))
-        Panel(inset = 14.dp) {
+        if (!tempoOnly) Panel(inset = 14.dp) {
             Button(
-                border = buttonEdge(),
+                elevation = null, border = buttonEdge(),
                 onClick = if (currentTrack.isBlank()) onReference else onPreview,
                 enabled = !locked, modifier = Modifier.fillMaxWidth()
             ) { Text(if (currentTrack.isBlank()) "选参考音轨识别节拍" else "乐谱定位与节拍识别") }
@@ -118,87 +130,126 @@ internal fun SongSheet(
             }
             SupportingText(if (currentTrack.isBlank()) "用完整混音或鼓轨确定歌曲速度。" else "参考音轨 · $currentTrack")
         }
-        SectionLabel("曲目预设")
-        TrackPresetList(store = store, grid = grid, locked = locked, selected = selectedSong)
+        if (selectedSong.isNotBlank()) SupportingText("已自动保存到《$selectedSong》", Modifier.padding(top = 12.dp))
     }
 }
 
 @Composable
-private fun TrackPresetList(store: PresetStore, grid: Grid, locked: Boolean, selected: String) {
-    var tracks by remember { mutableStateOf(store.tracks()) }
-    var save by remember { mutableStateOf(false) }
-    if (tracks.isNotEmpty()) {
-        Panel {
-            tracks.forEachIndexed { index, preset ->
-                if (index > 0) PanelDivider(16.dp)
-                val next = preset.grid(grid.active).copy(anchorUs = 0L)
-                PresetRow(
-                    name = preset.name, detail = preset.summary(),
-                    selected = selected == preset.name && grid == next, enabled = !locked,
-                    onClick = { Session.selectSong(preset.name) },
-                    onDelete = {
-                        Session.deleteSong(preset.name)
-                        tracks = store.tracks()
-                    }
-                )
+internal fun TrackSoundSwitch(ctrl: RoomController) {
+    val colors = MaterialTheme.colorScheme
+    MaterialTheme(colorScheme = colors.copy(primary = colors.secondary, onPrimary = colors.onSecondary)) {
+        SwitchLine(if (ctrl.hasVideo) "视频声音" else "分轨音乐", !ctrl.trackMuted) {
+            ctrl.setTrackMuted(!it)
+        }
+    }
+}
+
+@Composable
+internal fun AccentSwitch(ctrl: RoomController) {
+    SwitchLine("首拍重音", ctrl.accentEnabled) { if (it != ctrl.accentEnabled) ctrl.toggleAccent() }
+}
+
+internal fun clickSummary(grid: com.isshoniband.v2.sync.Grid, muted: Boolean, countOnly: Boolean, volume: Int) = when {
+    !grid.active -> "全队节拍器已关"
+    muted -> "本机节拍声已关"
+    volume == 0 -> "节拍音量为零"
+    (grid.countOnly || countOnly) && grid.totalCountInBeats == 0 -> "未设预备拍，本曲无拍声"
+    grid.countOnly || countOnly -> "节拍声仅在预备拍响起"
+    else -> "节拍声全程播放"
+}
+
+@Composable
+internal fun RoomSoundControls(
+    ctrl: RoomController,
+    plan: RoomPlan,
+    selectedDevice: DevicePreset?,
+    onMix: () -> Unit,
+    onDevice: () -> Unit,
+    showAccent: Boolean
+) {
+    val grid = plan.grid
+    Panel {
+        Column(Modifier.padding(15.dp)) {
+            Text("本机节拍声", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(10.dp))
+            Choices(
+                listOf("全程播放", "仅预备拍", "关闭"),
+                if (ctrl.metroMuted) 2 else if (ctrl.countOnly) 1 else 0,
+                onSelect = ctrl::setClickPreference
+            )
+            val hint = when {
+                !ctrl.personal && !grid.active -> "编排已关拍声，本机偏好保留。"
+                !ctrl.metroMuted && (grid.countOnly || ctrl.countOnly) && grid.totalCountInBeats == 0 -> "当前曲目未设预备拍，不会响起节拍声。"
+                !ctrl.personal && grid.countOnly && !ctrl.metroMuted -> "编排仅开启了预备拍。"
+                !ctrl.metroMuted && ctrl.metroVolume == 0 -> "节拍音量为零，可在下方调整。"
+                else -> ""
             }
+            if (hint.isNotEmpty()) SupportingText(hint, Modifier.padding(top = 6.dp))
+            if (showAccent && !grid.singleBeat) AccentSwitch(ctrl)
         }
-        if (locked) SupportingText("暂停后可套用曲目预设。", Modifier.padding(top = 8.dp))
-        Spacer(Modifier.height(8.dp))
+        PanelDivider(16.dp)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val compact = maxWidth < 310.dp * LocalDensity.current.fontScale
+            val track = if (ctrl.hasVideo) "视频" else "分轨"
+            val levels = "$track ${ctrl.musicVolume}% · 节拍 ${ctrl.metroVolume}%"
+            SettingRow(
+                "音量与震动", detail = if (compact) levels else "",
+                value = if (compact) "" else levels, onClick = onMix
+            )
+        }
     }
-    FilledTonalButton(border = buttonEdge(secondary = true), onClick = { save = true }, modifier = Modifier.fillMaxWidth()) {
-        Text("存为曲目预设")
-    }
-    if (save) {
-        NameDialog(
-            title = "保存曲目预设",
-            detail = String.format(
-                Locale.US, "%s BPM · 每小节 %d 拍 · 预备 %d 小节",
-                grid.tempoLabel, grid.beatsPerBar, grid.countInBars
-            ),
-            placeholder = "歌名",
-            onSave = { name ->
-                Session.saveSong(name)
-                tracks = store.tracks()
-                save = false
-            },
-            onDismiss = { save = false }
-        )
+    Spacer(Modifier.height(12.dp))
+    Panel {
+        val summary = deviceSummary(selectedDevice, ctrl.audioOffsetMs, ctrl.hapticOffsetMs)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val compact = maxWidth < 330.dp * LocalDensity.current.fontScale || summary.length > 16
+            SettingRow(
+                "延迟补偿", Symbol.Headphones, detail = if (compact) summary else "",
+                value = if (compact) "" else summary, onClick = onDevice
+            )
+        }
     }
 }
 
 @Composable
-internal fun MySettingsSheet(ctrl: RoomController, store: PresetStore, onDismiss: () -> Unit) {
-    var showDevice by remember { mutableStateOf(false) }
-    val selectedDevice = remember(store, showDevice) { store.activeDevice() }
-    SettingsSheet("本机设置", onDismiss) {
-        SupportingText("这里只调自己听到的声音。手机音量键控制总音量。", Modifier.padding(horizontal = 4.dp))
-        if (ctrl.hasVideo) {
-            SwitchLine("视频静音", ctrl.videoMuted, "关闭后，视频声音跟随下方的分轨音量。", onChange = ctrl::muteVideo)
-        }
+internal fun RoomDeviceSheet(ctrl: RoomController, store: PresetStore, onDismiss: () -> Unit) {
+    DeviceSettingsDialog(
+        store = store,
+        audioOffset = ctrl.audioOffsetMs,
+        hapticOffset = ctrl.hapticOffsetMs,
+        onAudioOffsetChange = ctrl::updateAudioOffset,
+        onHapticOffsetChange = ctrl::updateHapticOffset,
+        onDismiss = onDismiss
+    )
+}
+
+@Composable
+internal fun MySettingsSheet(ctrl: RoomController, onDismiss: () -> Unit) {
+    SettingsSheet("音量与震动", onDismiss) {
+        SupportingText("只影响本机，手机音量键控制总音量。", Modifier.padding(horizontal = 4.dp))
         SheetColumns(
             first = {
                 MixerChannel(
-                    "分轨音乐", ctrl.musicMuted, ctrl.musicVolume, ctrl.musicGainDb,
-                    ctrl::updateMusicMuted, ctrl::updateMusicVolume, ctrl::updateMusicGain
+                    if (ctrl.hasVideo) "视频声音" else "分轨音乐", ctrl.musicVolume, ctrl.musicGainDb,
+                    ctrl::updateMusicVolume, ctrl::updateMusicGain
                 )
             },
             second = {
                 MixerChannel(
-                    "节拍器", ctrl.metroMuted, ctrl.metroVolume, ctrl.metroGainDb,
-                    ctrl::updateMetroMuted, ctrl::updateMetroVolume, ctrl::updateMetroGain
+                    "节拍器", ctrl.metroVolume, ctrl.metroGainDb,
+                    ctrl::updateMetroVolume, ctrl::updateMetroGain
                 )
             }
         )
         Spacer(Modifier.height(14.dp))
-        Panel {
-            SettingRow(
-                "设备设置", Symbol.Headphones, detail = ctrl.deviceSummary(selectedDevice),
-                onClick = { showDevice = true }
-            )
-        }
-        if (ctrl.hapticEnabled && !ctrl.haptics.supportsAccent) {
-            SupportingText("这台手机的震动只有一种力度。", Modifier.padding(top = 10.dp))
+        Panel(inset = 14.dp) {
+            SwitchLine("节拍震动", ctrl.hapticEnabled, onChange = ctrl::updateHapticEnabled)
+            if (ctrl.hapticEnabled) {
+                MiniSlider("震动力度", ctrl.hapticStrength, onValueChange = ctrl::updateHapticStrength)
+                if (!ctrl.haptics.supportsAccent) {
+                    SupportingText("这台手机的震动只有一种力度。")
+                }
+            }
         }
         SupportingText(
             String.format(
@@ -208,38 +259,21 @@ internal fun MySettingsSheet(ctrl: RoomController, store: PresetStore, onDismiss
             Modifier.padding(start = 4.dp, top = 16.dp)
         )
     }
-    if (showDevice) {
-        DeviceSettingsDialog(
-            store = store,
-            audioOffset = ctrl.audioOffsetMs,
-            hapticOffset = ctrl.hapticOffsetMs,
-            hapticEnabled = ctrl.hapticEnabled,
-            hapticStrength = ctrl.hapticStrength,
-            metroVolume = ctrl.metroVolume,
-            onAudioOffsetChange = ctrl::updateAudioOffset,
-            onHapticOffsetChange = ctrl::updateHapticOffset,
-            onHapticEnabledChange = ctrl::updateHapticEnabled,
-            onHapticStrengthChange = ctrl::updateHapticStrength,
-            onMetroVolumeChange = ctrl::updateMetroVolume,
-            onDismiss = { showDevice = false }
-        )
-    }
 }
 
 @Composable
 private fun MixerChannel(
-    title: String, muted: Boolean, volume: Int, gain: Int,
-    onMute: (Boolean) -> Unit, onVolume: (Int) -> Unit, onGain: (Int) -> Unit
+    title: String, volume: Int, gain: Int, onVolume: (Int) -> Unit, onGain: (Int) -> Unit
 ) {
     Spacer(Modifier.height(14.dp))
     Panel(inset = 14.dp) {
-        SwitchLine(title, !muted) { onMute(!it) }
-        MiniSlider("音量", volume, enabled = !muted, onValueChange = onVolume)
+        Text(title, style = MaterialTheme.typography.titleSmall)
+        MiniSlider("音量", volume, onValueChange = onVolume)
         SupportingText("增益（dB）", Modifier.padding(bottom = 8.dp))
         val steps = Gain.STEPS_DB
         Choices(
             labels = steps.map { if (it == 0) "原声" else "+$it" },
-            selected = steps.indexOf(gain), enabled = !muted
+            selected = steps.indexOf(gain)
         ) { onGain(steps[it]) }
     }
 }

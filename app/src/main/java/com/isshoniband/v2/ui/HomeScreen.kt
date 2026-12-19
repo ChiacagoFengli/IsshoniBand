@@ -1,5 +1,6 @@
 package com.isshoniband.v2.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,14 +13,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
@@ -39,7 +39,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -47,13 +53,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.isshoniband.v2.BuildConfig
 import com.isshoniband.v2.prefs.LocalPrefs
 import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.sync.Session
 import com.isshoniband.v2.sync.SessionState
 
-private enum class HomePanel { CREATE, NAME, DEVICE, TEST, SOFTWARE, APPEARANCE, TRIAL }
+private enum class HomePanel { NAME, TOOLS, TRANSFER, INBOX, LIBRARY, STORAGE, FILES, DEVICE, TEST, PRESETS, SOFTWARE, APPEARANCE, DISPLAY, VIDEO, TRIAL, ABOUT, LICENSES }
 
 @Composable
 fun HomeScreen(state: SessionState) {
@@ -63,132 +68,169 @@ fun HomeScreen(state: SessionState) {
     var panel by rememberSaveable { mutableStateOf<HomePanel?>(null) }
     var audioOffset by remember { mutableIntStateOf(prefs.audioOffsetMs) }
     var hapticOffset by remember { mutableIntStateOf(prefs.hapticOffsetMs) }
-    var hapticEnabled by remember { mutableStateOf(prefs.hapticEnabled) }
-    var hapticStrength by remember { mutableIntStateOf(prefs.hapticStrength) }
-    var metroVolume by remember { mutableIntStateOf(prefs.metronomeVolume) }
+    val desk = if (panel == HomePanel.TRANSFER || panel == HomePanel.INBOX) {
+        remember { com.isshoniband.v2.transfer.TransferDesk(context, store, state.selfName) }
+    } else null
+    androidx.compose.runtime.DisposableEffect(desk) { onDispose { desk?.close() } }
     val selectedDevice = remember(store, panel) { store.activeDevice() }
-    val trackCount = remember { localTracks(context).size }
+    val libraryCount = remember(store, panel) {
+        val songs = store.tracks().size
+        if (songs > 0) "$songs 首曲目" else "${localTracks(context).size} 份分轨"
+    }
     val mode by Appearance.mode.collectAsState()
     val palette = LocalPalette.current
 
-    BoxWithConstraints(
-        modifier = Modifier.fillMaxSize().safeDrawingPadding(),
-        contentAlignment = Alignment.TopCenter
-    ) {
-        val wide = maxWidth >= 620.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.4f)
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val transfer = remember { LibraryExchange(context, store, scope) }
+    if (panel == HomePanel.TRIAL) {
+        ScoreMenuDemo { panel = HomePanel.VIDEO }
+        return
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+        val layout = homeGeometry(maxWidth.value, maxHeight.value, LocalDensity.current.fontScale)
+        val split = layout.dual
         val short = maxHeight < 500.dp
+        val wideOpen = split && panel != null && panel != HomePanel.NAME
+        val amount by androidx.compose.animation.core.animateFloatAsState(
+            if (wideOpen) 1f else 0f, androidx.compose.animation.core.tween(270), label = "首页移位")
+        val selected = if (!wideOpen) null else when (panel) {
+            HomePanel.LIBRARY, HomePanel.FILES -> HomePanel.LIBRARY
+            HomePanel.TOOLS, HomePanel.TRANSFER -> HomePanel.TOOLS
+            HomePanel.PRESETS, HomePanel.DEVICE, HomePanel.TEST -> HomePanel.DEVICE
+            else -> HomePanel.SOFTWARE
+        }
+        fun locked(): Boolean {
+            if (desk?.busy == true) {
+                android.widget.Toast.makeText(context, "请先完成或取消文件传输", android.widget.Toast.LENGTH_SHORT).show()
+                return true
+            }
+            if (!transfer.busy) return false
+            android.widget.Toast.makeText(context, "请先完成或取消曲目包操作", android.widget.Toast.LENGTH_SHORT).show()
+            return true
+        }
+        fun open(next: HomePanel) {
+            if (!locked() && next != panel) {
+                audioOffset = prefs.audioOffsetMs
+                hapticOffset = prefs.hapticOffsetMs
+                panel = next
+            }
+        }
         val start: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(if (short) 10.dp else 14.dp)) {
-                HomeHeader(state.selfName, onName = { panel = HomePanel.NAME })
-                CreateRoomCover(compact = short, onClick = { panel = HomePanel.CREATE })
-                JoinRoomButton()
+                HomeHeader(state.selfName, onName = { open(HomePanel.NAME) })
+                PracticeCovers(short, { if (!locked()) Session.createRoom() }, { if (!locked()) Session.startPractice() })
+                JoinRoomButton { if (!locked()) Session.goJoin() }
                 if (state.error.isNotBlank()) Notice(state.error, error = true)
             }
         }
         val tools: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Panel {
-                    SettingRow("本地曲库", Symbol.Library, value = "$trackCount 条分轨", onClick = Session::goLibrary)
+                    SettingRow("本地曲库", Symbol.Library, value = libraryCount, selected = selected == HomePanel.LIBRARY, onClick = { open(HomePanel.LIBRARY) })
                     PanelDivider()
-                    SettingRow("预设管理", Symbol.Sliders, onClick = Session::goPresets)
-                }
-                Panel {
                     SettingRow(
-                        "设备设置", Symbol.Headphones,
-                        detail = deviceSummary(
-                            selectedDevice, audioOffset, hapticOffset, hapticEnabled, hapticStrength, metroVolume
-                        ),
-                        onClick = { panel = HomePanel.DEVICE }
+                        "耳机与延迟", Symbol.Headphones,
+                        detail = deviceSummary(selectedDevice, audioOffset, hapticOffset),
+                        selected = selected == HomePanel.DEVICE, onClick = { open(HomePanel.DEVICE) }
                     )
                     PanelDivider()
-                    SettingRow("延迟测试", Symbol.Pulse, onClick = { panel = HomePanel.TEST })
+                    SettingRow("辅助小功能", Symbol.Tools, value = "文件传输",
+                        selected = selected == HomePanel.TOOLS, onClick = { open(HomePanel.TOOLS) })
                     PanelDivider()
                     SettingRow(
                         "软件设置",
                         leading = { ColorSample(palette, Modifier.size(22.dp)) },
-                        onClick = { panel = HomePanel.SOFTWARE }
+                        selected = selected == HomePanel.SOFTWARE, onClick = { open(HomePanel.SOFTWARE) }
                     )
                 }
-                Text(
-                    "v${BuildConfig.VERSION_NAME}",
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelSmall
-                )
             }
         }
+        val column = layout.column.dp
+        val slide = (column + layout.gap.dp) / 2
+        val top = layout.top.dp
         ScrollColumn(
-            Modifier.widthIn(max = if (wide) 960.dp else 520.dp).fillMaxWidth(),
-            Modifier.padding(horizontal = if (maxWidth < 360.dp) 16.dp else 20.dp,
-                vertical = if (short) 12.dp else 20.dp),
-            verticalArrangement = Arrangement.spacedBy(22.dp)
+            Modifier.align(Alignment.TopCenter).offset(x = if (split) -slide * amount else 0.dp)
+                .width(column + ScrollGutter * 2).fillMaxHeight(),
+            Modifier.padding(top = top, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(22.dp)
         ) {
-            if (wide) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                    Box(Modifier.weight(1f)) { start() }
-                    Box(Modifier.weight(1f)) { tools() }
+            start()
+            tools()
+        }
+        val detail = if (wideOpen) Modifier.align(Alignment.TopCenter)
+            .offset(x = slide + 24.dp * (1f - amount)).width(column).fillMaxHeight()
+            .padding(top = (top - 9.dp).coerceAtLeast(0.dp), bottom = 8.dp)
+            .graphicsLayer { alpha = amount } else Modifier
+        Box(detail) {
+            androidx.compose.runtime.CompositionLocalProvider(LocalHomeSide provides wideOpen) {
+                val close: () -> Unit = { panel = null }
+                when (panel) {
+                    HomePanel.TOOLS -> SettingsSheet("辅助小功能", close) {
+                        Panel {
+                            SettingRow("文件传输", Symbol.Transfer, detail = "同一 Wi-Fi 下互传文件，无需建房",
+                                onClick = { panel = HomePanel.TRANSFER })
+                        }
+                    }
+                    HomePanel.TRANSFER, HomePanel.INBOX -> {
+                        val inboxOnly = panel == HomePanel.INBOX
+                        TransferSheet(checkNotNull(desk), store, inboxOnly) {
+                            panel = if (inboxOnly) HomePanel.STORAGE else HomePanel.TOOLS
+                        }
+                    }
+                    HomePanel.NAME -> HomeNameDialog(
+                        title = "我的名字", label = "房间里显示的名字", placeholder = "例如，吉他手",
+                        initial = state.selfName, confirm = "保存", onDismiss = close
+                    ) { name ->
+                        Session.setName(name)
+                        close()
+                    }
+                    HomePanel.DEVICE -> DeviceSettingsDialog(
+                        store = store,
+                        audioOffset = audioOffset,
+                        hapticOffset = hapticOffset,
+                        onAudioOffsetChange = {
+                            audioOffset = it
+                            prefs.audioOffsetMs = it
+                        },
+                        onHapticOffsetChange = {
+                            hapticOffset = it
+                            prefs.hapticOffsetMs = it
+                        },
+                        onStartLatencyTest = { panel = HomePanel.TEST },
+                        onManagePresets = { panel = HomePanel.PRESETS },
+                        onDismiss = close
+                    )
+                    HomePanel.TEST -> LatencyTestDialog(onDismiss = {
+                        audioOffset = prefs.audioOffsetMs
+                        hapticOffset = prefs.hapticOffsetMs
+                        panel = HomePanel.DEVICE
+                    })
+                    HomePanel.PRESETS -> PresetScreen(context) {
+                        audioOffset = prefs.audioOffsetMs
+                        hapticOffset = prefs.hapticOffsetMs
+                        panel = HomePanel.DEVICE
+                    }
+                    HomePanel.LIBRARY -> LibraryScreen(transfer, startWithFiles = false, onDismiss = close)
+                    HomePanel.STORAGE -> StorageSettings(onTracks = { panel = HomePanel.FILES }, onInbox = { panel = HomePanel.INBOX },
+                        onDismiss = { panel = HomePanel.SOFTWARE })
+                    HomePanel.FILES -> LibraryScreen(transfer, startWithFiles = true, onDismiss = { panel = HomePanel.STORAGE })
+                    HomePanel.SOFTWARE -> SoftwareSettings(mode,
+                        onAppearance = { panel = HomePanel.APPEARANCE },
+                        onScreen = { panel = HomePanel.DISPLAY },
+                        onVideo = { panel = HomePanel.VIDEO },
+                        onStorage = { panel = HomePanel.STORAGE },
+                        onAbout = { panel = HomePanel.ABOUT }, onDismiss = close)
+                    HomePanel.DISPLAY -> ScreenSettings { panel = HomePanel.SOFTWARE }
+                    HomePanel.VIDEO -> VideoSettings(onTry = { panel = HomePanel.TRIAL }) { panel = HomePanel.SOFTWARE }
+                    HomePanel.ABOUT -> AboutApp(onLicenses = { panel = HomePanel.LICENSES }) { panel = HomePanel.SOFTWARE }
+                    HomePanel.LICENSES -> DependencyLicenses { panel = HomePanel.ABOUT }
+                    HomePanel.APPEARANCE -> AppearanceSheet(mode, onDismiss = { panel = HomePanel.SOFTWARE })
+                    HomePanel.TRIAL -> {
+                        ScoreMenuDemo { panel = HomePanel.VIDEO }
+                    }
+                    null -> Unit
                 }
-            } else {
-                start()
-                tools()
             }
         }
-    }
-
-    val close = { panel = null }
-    when (panel) {
-        HomePanel.CREATE -> HomeNameDialog(
-            title = "创建排练房", label = "房间名", placeholder = "例如，周五排练",
-            initial = "", confirm = "创建", onDismiss = close
-        ) { name ->
-            close()
-            Session.createRoom(name.ifBlank { "排练房" })
-        }
-        HomePanel.NAME -> HomeNameDialog(
-            title = "我的名字", label = "房间里显示的名字", placeholder = "例如，吉他手",
-            initial = state.selfName, confirm = "保存", onDismiss = close
-        ) { name ->
-            Session.setName(name)
-            close()
-        }
-        HomePanel.DEVICE -> DeviceSettingsDialog(
-            store = store,
-            audioOffset = audioOffset,
-            hapticOffset = hapticOffset,
-            hapticEnabled = hapticEnabled,
-            hapticStrength = hapticStrength,
-            metroVolume = metroVolume,
-            onAudioOffsetChange = {
-                audioOffset = it
-                prefs.audioOffsetMs = it
-            },
-            onHapticOffsetChange = {
-                hapticOffset = it
-                prefs.hapticOffsetMs = it
-            },
-            onHapticEnabledChange = {
-                hapticEnabled = it
-                prefs.hapticEnabled = it
-            },
-            onHapticStrengthChange = {
-                hapticStrength = it
-                prefs.hapticStrength = it
-            },
-            onMetroVolumeChange = {
-                metroVolume = it
-                prefs.metronomeVolume = it
-            },
-            onStartLatencyTest = { panel = HomePanel.TEST },
-            onDismiss = close
-        )
-        HomePanel.TEST -> LatencyTestDialog(onDismiss = close)
-        HomePanel.SOFTWARE -> SoftwareSettings(mode, { panel = HomePanel.APPEARANCE }, { panel = HomePanel.TRIAL }, close)
-        HomePanel.APPEARANCE -> AppearanceSheet(mode, onDismiss = { panel = HomePanel.SOFTWARE })
-        HomePanel.TRIAL -> {
-            val exit = { panel = HomePanel.SOFTWARE }
-            ScoreMenuDemo(exit)
-        }
-        null -> Unit
     }
 }
 
@@ -228,66 +270,85 @@ private fun HomeHeader(name: String, onName: () -> Unit) {
 }
 
 @Composable
-private fun CreateRoomCover(compact: Boolean, onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        onClick = onClick,
-        shape = MaterialTheme.shapes.extraLarge,
-        color = colors.primary,
-        contentColor = colors.onPrimary,
-        modifier = Modifier.fillMaxWidth().colorEdge(colors.primary, MaterialTheme.shapes.extraLarge)
-    ) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val discSize = minOf(maxWidth * 0.64f, 276.dp)
-            val scale = LocalDensity.current.fontScale.coerceIn(1f, 1.6f)
-            val visibleDisc = minOf(maxWidth * 0.44f, (maxWidth - 176.dp * scale).coerceAtLeast(0.dp))
-            if (visibleDisc >= 56.dp) {
-                Box(Modifier.matchParentSize()) {
-                    Vinyl(
-                        Modifier.align(Alignment.CenterEnd)
-                            .offset(x = discSize - visibleDisc, y = 8.dp)
-                            .requiredSize(discSize)
-                    )
+private fun PracticeCovers(compact: Boolean, onRoom: () -> Unit, onPractice: () -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val gap = 12.dp
+        val paired = maxWidth >= 264.dp * scale + gap
+        val width = if (paired) (maxWidth - gap) / 2 else maxWidth
+        val tight = width < 155.dp * scale
+        val disc = minOf(width * 0.62f, if (compact) 92.dp else 108.dp)
+        val shape = RoundedCornerShape(32.dp)
+        val colors = MaterialTheme.colorScheme
+        val cover: @Composable (Boolean, Modifier) -> Unit = { personal, modifier ->
+            val fill = if (personal) colors.primary else colors.secondary
+            val ink = if (personal) colors.onPrimary else colors.onSecondary
+            Surface(
+                onClick = if (personal) onPractice else onRoom,
+                shape = shape, color = fill, contentColor = ink,
+                modifier = modifier.colorEdge(fill, shape)
+            ) {
+                Box(Modifier.fillMaxWidth()) {
+                    // 两侧图案中心都距邻边 32 dp，和卡片下方两个圆角同心。
+                    val shift = disc / 2 - 32.dp
+                    if (width >= 128.dp) {
+                        Vinyl(
+                            Modifier.align(Alignment.BottomEnd).offset(x = shift, y = shift).size(disc),
+                            label = if (personal) colors.secondary else colors.primary
+                        )
+                    }
+                    Column(Modifier.fillMaxWidth().padding(horizontal = if (tight) 12.dp else 18.dp)
+                        .padding(top = if (compact) 12.dp else 18.dp)) {
+                        Text(
+                            if (personal) "个人练习" else "创建排练房",
+                            style = if (tight) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(if (personal) "节拍器、伴奏与视频谱" else "和队友同步播放",
+                            style = MaterialTheme.typography.bodySmall)
+                        Spacer(Modifier.height(maxOf(64.dp, disc / 2 + if (compact) 34.dp else 44.dp)))
+                    }
+                    Box(
+                        Modifier.align(Alignment.BottomStart).padding(12.dp).size(40.dp).background(ink, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        BandIcon(if (personal) Symbol.Person else Symbol.People, Modifier.size(24.dp), fill)
+                    }
                 }
             }
-            Column(
-                Modifier.fillMaxWidth()
-                    .padding(end = if (visibleDisc >= 56.dp) visibleDisc else 0.dp)
-                    .padding(start = 20.dp, top = 18.dp, bottom = 18.dp)
-            ) {
-                Text("创建排练房", style = MaterialTheme.typography.headlineSmall)
-                Spacer(Modifier.height(4.dp))
-                Text("我来控制播放和节拍", style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.height(if (compact) 14.dp else 28.dp))
-                Box(
-                    Modifier.size(40.dp).background(colors.onPrimary, CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Filled.Add, null, tint = colors.primary, modifier = Modifier.size(24.dp))
-                }
+        }
+        if (paired) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                cover(false, Modifier.weight(1f))
+                cover(true, Modifier.weight(1f))
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+                cover(false, Modifier.fillMaxWidth())
+                cover(true, Modifier.fillMaxWidth())
             }
         }
     }
 }
 
 @Composable
-private fun JoinRoomButton() {
+private fun JoinRoomButton(join: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        onClick = Session::goJoin,
+        onClick = join,
         shape = MaterialTheme.shapes.large,
-        color = colors.secondary, contentColor = colors.onSecondary,
-        modifier = Modifier.fillMaxWidth().colorEdge(colors.secondary, MaterialTheme.shapes.large)
+        color = colors.surface, contentColor = colors.onSurface,
+        modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             Modifier.padding(horizontal = 18.dp, vertical = 15.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            BandIcon(Symbol.Radio, Modifier.size(28.dp), colors.onSecondary)
+            BandIcon(Symbol.Radio, Modifier.size(28.dp))
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Text("加入排练房", style = MaterialTheme.typography.titleMedium)
-                Text("查找同一 Wi-Fi 下的房间", style = MaterialTheme.typography.bodySmall)
+                SupportingText("查找同一 Wi-Fi 下的房间")
             }
             Icon(Icons.AutoMirrored.Filled.ArrowForward, null)
         }
@@ -295,7 +356,7 @@ private fun JoinRoomButton() {
 }
 
 @Composable
-private fun HomeNameDialog(
+internal fun HomeNameDialog(
     title: String, label: String, placeholder: String, initial: String,
     confirm: String, onDismiss: () -> Unit, onSubmit: (String) -> Unit
 ) {
@@ -312,7 +373,7 @@ private fun HomeNameDialog(
             )
         },
         confirmButton = {
-            Button(border = buttonEdge(), onClick = { onSubmit(text.trim()) }, enabled = initial.isBlank() || text.isNotBlank()) {
+            Button(elevation = null, border = buttonEdge(), onClick = { onSubmit(text.trim()) }, enabled = initial.isBlank() || text.isNotBlank()) {
                 Text(confirm)
             }
         },
