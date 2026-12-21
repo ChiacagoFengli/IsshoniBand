@@ -11,7 +11,8 @@ class VersionGateTest {
     @Test fun discoveryRequiresBothVersions() {
         val current = DiscoveredRoom("Band", "127.0.0.1", 9090, PROTOCOL_VERSION, APP_VERSION)
         assertTrue(current.canJoin)
-        assertEquals("3.4.9", APP_VERSION)
+        assertEquals("3.5.0", APP_VERSION)
+        assertFalse(current.copy(appVersion = "3.4.9").canJoin)
         assertFalse(current.copy(appVersion = "3.4.8").canJoin)
         assertFalse(current.copy(ver = 10).canJoin)
         assertFalse(current.copy(appVersion = "3.4.7").canJoin)
@@ -47,7 +48,7 @@ class VersionGateTest {
         val members = listOf(MemberInfo("host", "鼓", "drum", true, 200_000_000L, true),
             MemberInfo("c1", "唱", "voice", true, 211_000_000L, false, review = true))
         ServerSocket(0, 2, host).use { listener ->
-            for (join in listOf(current, current.copy(appVersion = "3.4.8"), current.copy(appVersion = "3.4.7"), current.copy(appVersion = "3.4.6"), current.copy(appVersion = "3.4.4"), current.copy(ver = 9), current.copy(appVersion = "3.4.5"), current.copy(appVersion = "3.4.3"), current.copy(appVersion = "3.4.2"), current.copy(ver = 5, appVersion = "3.3.0"), current.copy(ver = 4, appVersion = ""),
+            for (join in listOf(current, current.copy(appVersion = "3.4.9"), current.copy(appVersion = "3.4.8"), current.copy(appVersion = "3.4.7"), current.copy(appVersion = "3.4.6"), current.copy(appVersion = "3.4.4"), current.copy(ver = 9), current.copy(appVersion = "3.4.5"), current.copy(appVersion = "3.4.3"), current.copy(appVersion = "3.4.2"), current.copy(ver = 5, appVersion = "3.3.0"), current.copy(ver = 4, appVersion = ""),
                 current.copy(appVersion = "3.3.1-other"), current)) {
                 Socket(host, listener.localPort).use { socket ->
                     listener.accept().use { peer ->

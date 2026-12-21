@@ -192,9 +192,32 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         return null
     }
 
+    /** 画面步进只发布一次本机状态。主机在这里也不能提交房间跳转。 */
+    internal fun rescueVideo(step: BackStep, forward: Boolean): String? {
+        val room = plan()
+        if (!room.isPlaying || !ready() || loading) return "等待房间起拍"
+        if (Session.state.value.practice != null || room.loop != null) return "请先关闭循环练习"
+        val file = trackFile ?: return "视频还没准备好"
+        if (!hasVideo || trackDurationUs <= 0L) return "视频还没准备好"
+        val current = localVideo.value
+        // 连按时第二个事件可能先于重绘到达，沿用上一次移拍结果。
+        if (current != null) {
+            if (current.following) moveVideo(step, forward)
+            return null
+        }
+        val source = store.videoSource(file, room.grid)
+        val now = Clock.nowUs()
+        val offset = offsetUs()
+        val local = IndependentVideo.detach(room, now - offset, trackTiming, trackDurationUs, source, savedPoint)
+        val moved = local.rescue(step, forward, now, room, offset) ?: return "这一步超出视频范围"
+        publishVideo(moved)
+        return null
+    }
+
     internal fun toggleVideo(): String? {
         val current = localVideo.value ?: return null
         val room = plan()
+        if (current.following) return "已跟随房间启停，切换自由可单独暂停"
         if (current.mode == VideoMode.BEAT && !room.isPlaying) return "请先启动房间节拍器"
         val next = current.toggle(Clock.nowUs(), player.videoLeadUs, room, offsetUs())
         publishVideo(next)
@@ -214,7 +237,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     internal fun seekVideo(positionUs: Long) {
         val current = localVideo.value ?: return
-        publishVideo(current.seek(positionUs))
+        publishVideo(current.jump(positionUs, plan(), Clock.nowUs(), offsetUs()))
     }
 
     // 直接打开文件时，曲库草稿与房间可能用同一个键。在写入单拍前保留原视频谱拍数。

@@ -36,6 +36,7 @@ internal fun SongSheet(
     plan: RoomPlan,
     selectedSong: String,
     currentTrack: String,
+    personal: Boolean,
     onPreview: () -> Unit,
     onReference: () -> Unit,
     onDismiss: () -> Unit,
@@ -48,7 +49,7 @@ internal fun SongSheet(
             Notice("暂停后可调整节拍和乐谱定位。")
             Spacer(Modifier.height(12.dp))
         }
-        if (!Session.state.value.personal) Panel {
+        if (!personal) Panel {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                 SectionLabel("全队节拍器")
                 Choices(listOf("各自选择", "仅限预备拍", "全部关闭"),

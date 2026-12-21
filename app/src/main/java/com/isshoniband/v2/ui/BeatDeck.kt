@@ -100,7 +100,8 @@ internal fun BeatDeck(
     isHost: Boolean,
     modifier: Modifier = Modifier,
     embeddedControls: Boolean = false,
-    metronomeOnly: Boolean = false
+    metronomeOnly: Boolean = false,
+    looping: Boolean = false
 ) {
     // 进度条每秒刷新约 30 次。只在拍点或阶段变化时重画面板。
     var timeMode by rememberSaveable(metronomeOnly) { mutableStateOf(metronomeOnly) }
@@ -164,7 +165,7 @@ internal fun BeatDeck(
                 )
                 if (pinned) Spacer(Modifier.weight(1.5f)) else Spacer(Modifier.height(16.dp))
                 if (pinned) {
-                    TransportControls(isHost, plan.isPlaying, compact = compactTransport)
+                    TransportControls(isHost, plan.isPlaying, compact = compactTransport, looping = looping)
                 } else if (!landscape) {
                     caption()
                 }
@@ -320,6 +321,7 @@ internal fun BeatPads(count: Int, active: Int, accentEnabled: Boolean, maxDiamet
 @Composable
 internal fun TransportControls(
     isHost: Boolean, playing: Boolean, compact: Boolean,
+    looping: Boolean = false,
     onStop: () -> Unit = Session::rewind,
     onPlayPause: () -> Unit = { if (playing) Session.pause() else Session.play() }
 ) {
@@ -349,7 +351,7 @@ internal fun TransportControls(
         val diameter = if (width < 118.dp) 48.dp else height
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
             val button = Modifier.weight(1f).height(diameter)
-            TransportButton(button, diameter, neutral, onNeutral, "回到开头", onStop) {
+            TransportButton(button, diameter, neutral, onNeutral, if (looping) "回到 A 点" else "回到开头", onStop) {
                 Canvas(Modifier.size(20.dp, 18.dp)) {
                     val bar = size.width * .15f
                     drawRect(onNeutral, size = androidx.compose.ui.geometry.Size(bar, size.height))
@@ -395,7 +397,7 @@ private fun TransportButton(
         Row(verticalAlignment = Alignment.CenterVertically) {
             EndDisc(diameter, ink, glyph)
             BoxWithConstraints(Modifier.weight(1f).padding(end = 8.dp), contentAlignment = Alignment.Center) {
-                val shown = if (label.length > 2 && maxWidth < 48.dp) "起点" else label
+                val shown = if (label.length > 2 && maxWidth < 48.dp) (if (label.contains("A")) "A 点" else "起点") else label
                 val font = with(LocalDensity.current) { minOf(15.sp.toDp(), maxWidth / (shown.length + 0.2f)).coerceAtLeast(1.dp).toSp() }
                 Text(shown, style = MaterialTheme.typography.titleSmall, fontSize = font,
                     lineHeight = font * 1.3f, maxLines = 1)

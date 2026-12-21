@@ -26,6 +26,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.ui.platform.LocalContext
+import android.widget.Toast
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
@@ -195,12 +198,21 @@ private fun RoomTimeline(
         Text(fmtTime(shown), color = colors.legible(colors.primary), style = MaterialTheme.typography.labelMedium)
         Text(fmtTime(endUs.toDouble()), color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
     }
-    if (host) BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        val count = if (plan.grid.singleBeat) 4 else 6
-        val width = ((maxWidth - 8.dp) / count).coerceIn(36.dp, 48.dp)
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            StepKeys(plan.grid, false, Session::stepBy, colors.onSurface, width)
-            StepKeys(plan.grid, true, Session::stepBy, colors.onSurface, width)
+    if (host) {
+        val context = LocalContext.current
+        val step: (com.isshoniband.v2.sync.BackStep, Boolean) -> Unit = { amount, forward ->
+            Session.stepBy(amount, forward)?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+        }
+        // 给预告保留一行高度，播放和暂停时步进键不跳动。
+        Box(Modifier.fillMaxWidth().heightIn(min = 24.dp), contentAlignment = Alignment.Center) {
+            if (!plan.isPlaying) Text(startHint(plan.grid, shown.toLong(), range),
+                style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+        }
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StepKeys(plan.grid, false, step, colors.onSurface, 48.dp)
+                StepKeys(plan.grid, true, step, colors.onSurface, 48.dp)
+            }
         }
     }
     val myEnd = ctrl.trackTiming.endUs(ctrl.trackDurationUs)

@@ -51,6 +51,7 @@ import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.rehearsal.RoomController
 import com.isshoniband.v2.sync.Clock
 import com.isshoniband.v2.sync.VideoMode
+import com.isshoniband.v2.sync.videoFileGrid
 import com.isshoniband.v2.sync.BookmarkDraft
 import com.isshoniband.v2.sync.Role
 import com.isshoniband.v2.sync.RoomPlan
@@ -234,16 +235,27 @@ fun RoomScreen(state: SessionState, context: Context) {
             else Toast.makeText(context, error, Toast.LENGTH_SHORT).show()
         }
         val toggleRoom: () -> Unit = {
-            if (Session.plan.value.isPlaying) Session.pause()
-            else if (ctrl.independentPlan() == null) Session.playFromVideo()
-            else Session.play()
+            if (Session.plan.value.isPlaying) Session.pause() else Session.play()
         }
+        val room = ScoreRoom(plan, position, displayPosition, isHost, state.personal, ctrl.accentEnabled,
+            statusText(state, plan.isPlaying), if (issue != null) ctrl.player::retryOutput else null)
         val viewer = if (local != null) {
-            independentControls(local, ctrl, plan, state.bookmarks, store, video, changeMode)
+            independentControls(local, ctrl, room, state.bookmarks, store, video, changeMode)
         } else {
+            val rescue = plan.isPlaying && state.practice == null
+            val stepGrid = if (rescue) remember(video, plan.grid, ctrl.savedPoint) {
+                videoFileGrid(store.videoSource(video, plan.grid), ctrl.savedPoint, plan.grid)
+            } else plan.grid
             val playback = ScorePlayback(isHost, displayPosition, state.roomEndUs, state.bookmarks, state.practice,
-                seek, toggleRoom, Session::stepBy, changeMode,
-                grid = plan.grid, trackStartUs = ctrl.trackTiming.scoreAt(0L))
+                seek, toggleRoom, { step, forward ->
+                    // 不按第二次读取的播放状态切换作用对象，避免恰逢起拍时误跳全队。
+                    val error = if (rescue) {
+                        ctrl.rescueVideo(step, forward).also { if (it == null) picker.cancel() }
+                    } else if (Session.plan.value === plan && ctrl.independentPlan() == null) {
+                        Session.stepBy(step, forward)
+                    } else null
+                    error?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+                }, changeMode, room, grid = plan.grid, trackStartUs = ctrl.trackTiming.scoreAt(0L), stepGrid = stepGrid)
             VideoPanel(playback, if (isHost || state.bookmarks.items.isNotEmpty()) ({
                 BookmarkSection(state.bookmarks, isHost, ctrl.fileName, plan.grid, isHost && state.members.size == 1,
                     picker, state.roomEndUs, edit = { bookmarkEditor = it })
@@ -320,7 +332,7 @@ fun RoomScreen(state: SessionState, context: Context) {
                 (landscape || maxWidth >= 620.dp * scale.coerceIn(1f, 1.35f))
             val deck: @Composable (Modifier) -> Unit = { modifier ->
                 BeatDeck(plan, position, ctrl.accentEnabled, ctrl::toggleAccent, landscape, isHost, modifier,
-                    embeddedControls = split, metronomeOnly = pureClick)
+                    embeddedControls = split, metronomeOnly = pureClick, looping = state.practice != null)
             }
             val details: @Composable () -> Unit = {
                 Column(Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -355,7 +367,7 @@ fun RoomScreen(state: SessionState, context: Context) {
                     }
                     Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surface) {
                         Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                            TransportControls(isHost, plan.isPlaying, compact = landscape)
+                            TransportControls(isHost, plan.isPlaying, compact = landscape, looping = state.practice != null)
                         }
                     }
                 }
@@ -458,7 +470,7 @@ fun RoomScreen(state: SessionState, context: Context) {
             )
         }
         RoomPanel.SONG -> if (isHost) SongSheet(
-            plan, state.bookmarks.presetName, ctrl.fileName,
+            plan, state.bookmarks.presetName, ctrl.fileName, personal = state.personal,
             onPreview = {
                 ctrl.trackFile?.let {
                     close()
@@ -540,14 +552,17 @@ private fun RoomTitle(state: SessionState, modifier: Modifier = Modifier) {
 
 @Composable
 private fun StatusBanner(state: SessionState, playing: Boolean) {
-    val text = when {
+    val text = statusText(state, playing) ?: return
+    Notice(text, error = state.error.isNotBlank())
+}
+
+private fun statusText(state: SessionState, playing: Boolean): String? =
+    when {
         state.error.isNotBlank() -> state.error
         state.role == Role.CLIENT && state.reconnecting -> if (playing) "正在重连，播放继续。" else "正在重连…"
         state.role == Role.CLIENT && state.connected && !state.clockReady -> "正在对时，同步后开始播放。"
-        else -> return
+        else -> null
     }
-    Notice(text, error = state.error.isNotBlank())
-}
 
 @Composable
 private fun RoomSettings(

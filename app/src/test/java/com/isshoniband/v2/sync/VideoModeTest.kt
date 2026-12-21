@@ -87,11 +87,17 @@ class VideoModeTest {
         assertFalse(frozen.playing)
         assertEquals(beat.head(now, room, 0.0), frozen.head(later, pause, 0.0))
         assertTrue(frozen.roomChanged(room).playing)
-        val stopped = beat.toggle(now, 300_000, room)
+        // 已跟随时画面播放键不能单独打断；需要独立暂停可切到自由模式。
+        assertSame(beat, beat.toggle(now, 300_000, room))
+        assertSame(frozen, frozen.toggle(now, 300_000, pause))
+        val free = beat.switchTo(VideoMode.FREE, now, room, 0.0)!!
+        val stopped = free.toggle(now, 300_000, room)
         assertNull(stopped.diff)
         assertFalse(stopped.roomChanged(pause).roomChanged(room).playing)
         assertEquals(stopped.head(now, room, 0.0), stopped.head(later, room, 0.0))
-        val restart = stopped.toggle(later, 300_000, room)
+        val pending = stopped.switchTo(VideoMode.BEAT, later, room, 0.0)!!
+        assertFalse(pending.playing)
+        val restart = pending.toggle(later, 300_000, room)
         assertTrue(restart.playing)
         assertEquals(stopped.position(later).toDouble(), restart.fileNow(later + 300_000, room, 0.0), g.beatUs / 2 + 1.0)
         val rewound = beat.roomChanged(RoomPlan(grid = room.grid))

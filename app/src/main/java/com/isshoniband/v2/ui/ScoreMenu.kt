@@ -6,9 +6,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.isshoniband.v2.sync.RoomPlan
-import com.isshoniband.v2.sync.VideoMode
-import com.isshoniband.v2.sync.stepTarget
+import com.isshoniband.v2.sync.*
 
 /** 看谱和试手势共用这一列。收起只隐藏菜单，退出只切换视图。 */
 @Composable
@@ -32,15 +30,24 @@ internal fun ScoreMenu(
             background = MaterialTheme.colorScheme.surface, outer = ScrollGutter,
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             VideoModeSwitch(playback.mode, playback.changeMode, Modifier.fillMaxWidth())
-            if (playback.independent) {
-                Text(if (host) "节拍器" else "节拍器 · 跟随主机", style = MaterialTheme.typography.titleSmall)
-                SupportingText(when {
-                    playback.mode == VideoMode.BEAT && !playing -> if (host) "先启动节拍器，再点画面上的播放键。" else "等主机开始，再点画面上的播放键。"
-                    host -> "这里控制节拍器，视频用画面上的播放键。"
-                    else -> "画面上的播放键只控制本机视频。"
-                })
-            }
-            TransportControls(host, playing, compact = true, onStop = onStop, onPlayPause = onPlayPause)
+            Text(if (host) (if (playback.room.personal) "个人练习" else "全队播放")
+                else "房间节拍器 · 跟随主机", style = MaterialTheme.typography.titleSmall)
+            SupportingText(when {
+                playback.following && !playing ->
+                    if (host) "启动节拍器，视频会自动跟上。" else "等主机继续，视频会自动跟上。"
+                playback.following -> "视频跟随房间启停，进退只调本机。切到自由可单独暂停。"
+                playback.mode == VideoMode.BEAT && !playing ->
+                    if (host) "启动节拍器后，点画面上的播放键进场。" else "等主机起拍，再点本机播放进场。"
+                playback.mode == VideoMode.BEAT -> "点画面上的播放键进场，此后跟随房间启停。"
+                playback.mode == VideoMode.FREE -> "画面上的播放键只控制本机视频。"
+                playback.practice != null -> "循环练习中，回到 A 点后停住。"
+                playback.rescue -> "画面上进退会自动切到对拍，只调整本机视频。"
+                else -> "同步播放时，画面上进退可单独调整本机视频。"
+            })
+            TransportControls(host, playing, compact = true, looping = playback.practice != null,
+                onStop = onStop, onPlayPause = onPlayPause)
+            if (!playing && host) SupportingText(startHint(playback.room.plan.grid,
+                playback.room.plan.positionUs, playback.practice))
             Panel(inset = 12.dp) {
                 SwitchLine("视频声音", !muted) { onMute(!it) }
             }
@@ -54,66 +61,71 @@ internal fun ScoreMenu(
 
 @Composable
 internal fun ScoreMenuDemo(exit: () -> Unit) {
-    var playing by remember { mutableStateOf(false) }
+    val duration = 180_000_000L
+    var plan by remember { mutableStateOf(RoomPlan()) }
+    var local by remember { mutableStateOf<IndependentVideo?>(null) }
     var mute by remember { mutableStateOf(false) }
     var accent by remember { mutableStateOf(true) }
     val position = remember { mutableDoubleStateOf(0.0) }
-    val plan = remember(playing) {
-        if (playing) com.isshoniband.v2.sync.PlanMath.planPlay(0, RoomPlan().grid, 0, 1) else RoomPlan()
+    val currentFile = remember { mutableDoubleStateOf(0.0) }
+    fun publish(next: RoomPlan) {
+        plan = next
+        local = local?.roomChanged(next)
+        position.doubleValue = next.positionUs.toDouble()
     }
-    LaunchedEffect(playing) {
-        while (playing) {
-            kotlinx.coroutines.delay(100)
-            position.doubleValue = (position.doubleValue + 100_000.0) % 180_000_000.0
-        }
+    val toggle: () -> Unit = {
+        val now = Clock.nowUs()
+        publish(if (plan.isPlaying) PlanMath.planPause(plan, now, plan.epoch + 1)
+            else PlanMath.planPlay(plan.positionUs, plan.grid, now, plan.epoch + 1))
     }
+    LaunchedEffect(local, plan) {
+        do {
+            val now = Clock.nowUs()
+            position.doubleValue = plan.videoTimeUs(now.toDouble())
+            if (position.doubleValue >= duration) publish(PlanMath.planStop(plan, plan.epoch + 1))
+            local?.let {
+                currentFile.doubleValue = it.head(now, plan, 0.0).toDouble()
+                if (it.playing && currentFile.doubleValue >= duration) local = it.seek(duration)
+            }
+            if (!plan.isPlaying && local?.playing != true) break
+            kotlinx.coroutines.delay(33)
+        } while (true)
+    }
+    fun detached(now: Long) = IndependentVideo.detach(plan, now.toDouble(), TrackTiming(), duration, plan.grid, null)
+    val video = local
     val seek = remember {
-        RoomScrub(allowed = { !playing }, submit = { target ->
-            position.doubleValue = target.toDouble()
-        })
+        RoomScrub({ !plan.isPlaying }) { publish(PlanMath.planSeek(plan, it, plan.epoch + 1)) }
     }
-    val toggle = { playing = !playing }
-    var mode by remember { mutableStateOf(VideoMode.SYNC) }
-    val unlinked = mode != VideoMode.SYNC
-    var diff by remember { mutableLongStateOf(0L) }
-    val filePosition = remember { mutableDoubleStateOf(0.0) }
-    var filePlaying by remember { mutableStateOf(false) }
-    LaunchedEffect(unlinked, filePlaying) {
-        while (unlinked && filePlaying) {
-            kotlinx.coroutines.delay(100)
-            filePosition.doubleValue = (filePosition.doubleValue + 100_000.0) % 180_000_000.0
-        }
+    val fileSeek = remember {
+        RoomScrub({ local?.mode == VideoMode.FREE }) { local = local?.seek(it, local?.playing == true, Clock.nowUs()) }
     }
-    val fileSeek = remember { RoomScrub({ mode == VideoMode.FREE }) { filePosition.doubleValue = it.toDouble() } }
-    val current = if (unlinked) filePosition else position
-    val controls = ScorePlayback(true, current, 180_000_000L,
-        com.isshoniband.v2.sync.RoomBookmarks(), null, if (unlinked) fileSeek else seek,
-        { if (unlinked) filePlaying = !filePlaying else toggle() },
+    val current = if (video == null) position else currentFile
+    val controls = ScorePlayback(true, current, duration, RoomBookmarks(), null,
+        if (video == null) seek else fileSeek,
+        {
+            if (local != null) local = local?.toggle(Clock.nowUs(), 0, plan) else toggle()
+        },
         { step, forward ->
-            if (mode == VideoMode.BEAT) {
-                val delta = step.beats(plan.grid) * if (forward) 1L else -1L
-                val next = current.doubleValue + plan.grid.beatUs * delta
-                if (next in 0.0..180_000_000.0) {
-                    diff += delta
-                    current.doubleValue = next
+            val now = Clock.nowUs()
+            val active = local
+            when {
+                active != null -> local = active.move(step, forward, now, 0L, plan)
+                plan.isPlaying -> local = detached(now).rescue(step, forward, now, plan, 0.0)
+                else -> {
+                    val target = plan.roomStep(plan.positionUs, step, forward, duration, null)
+                    if (target is RoomStep.Move) publish(PlanMath.planSeek(plan, target.targetUs, plan.epoch + 1))
                 }
-            } else current.doubleValue = plan.grid.stepTarget(current.doubleValue.toLong(), step, forward,
-                if (unlinked) filePlaying else playing, maximumUs = 180_000_000L).toDouble()
+            }
         },
         { next ->
-            if (!unlinked) {
-                filePosition.doubleValue = position.doubleValue
-                filePlaying = playing
-            }
-            if (next == VideoMode.BEAT) {
-                diff = kotlin.math.round((filePosition.doubleValue - position.doubleValue) / plan.grid.beatUs).toLong()
-                filePosition.doubleValue = position.doubleValue + diff * plan.grid.beatUs
-            }
-            mode = next
-        }, mode = mode, diff = diff)
-    ScoreViewer(null, { current.doubleValue }, if (unlinked) filePlaying else playing, 0, SoftwarePrefs.gestures, exit, controls) { close ->
-        ScoreMenu(close, exit, true, playing, mute, { mute = it },
-            { playing = false; position.doubleValue = 0.0 }, toggle, controls, trial = true) {
+            val now = Clock.nowUs()
+            local = (local ?: detached(now)).switchTo(next, now, plan, 0.0, fromSync = local == null)
+        },
+        ScoreRoom(plan, position, position, host = true, personal = false, accent = accent),
+        mode = video?.mode ?: VideoMode.SYNC, diff = video?.diff, trackStartUs = video?.timing?.scoreAt(0) ?: 0.0)
+    ScoreViewer(null, { current.doubleValue }, video?.playing ?: plan.isPlaying, 0, SoftwarePrefs.gestures, exit, controls) { close ->
+        ScoreMenu(close, exit, true, plan.isPlaying, mute, { mute = it },
+            { publish(PlanMath.planStop(plan, plan.epoch + 1)) }, toggle, controls, trial = true) {
             BeatDeck(plan, position, accent, { accent = !accent }, landscape = false, isHost = true)
             SupportingText("手势试用 · 这里的操作不会改变排练房设置。")
         }

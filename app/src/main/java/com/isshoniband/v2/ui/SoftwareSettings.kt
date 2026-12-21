@@ -3,6 +3,7 @@ package com.isshoniband.v2.ui
 import com.isshoniband.v2.BuildConfig
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,8 +28,22 @@ internal object SoftwarePrefs {
 
     var startFullscreen by mutableStateOf(false)
         private set
+    var followOrientation by mutableStateOf(false)
+        private set
     var controlsSeconds by mutableIntStateOf(DefaultVideoSeconds)
         private set
+
+    private var landscapeLayout by mutableStateOf(ControlLayout())
+    private var portraitLayout by mutableStateOf(ControlLayout())
+
+    fun layout(landscape: Boolean) = if (landscape) landscapeLayout else portraitLayout
+
+    fun saveLayouts(landscape: ControlLayout, portrait: ControlLayout) {
+        prefs.edit().putString("score.layout.landscape", landscape.encode())
+            .putString("score.layout.portrait", portrait.encode()).apply()
+        landscapeLayout = landscape
+        portraitLayout = portrait
+    }
 
     fun init(context: Context) {
         if (::prefs.isInitialized) return
@@ -36,7 +51,10 @@ internal object SoftwarePrefs {
         screenMode = ScreenMode.entries.getOrNull(prefs.getInt("screenMode", 0)) ?: ScreenMode.FOREGROUND
         askAfterImport = prefs.getBoolean("askAfterImport", true)
         startFullscreen = prefs.getBoolean("video.fullscreen", false)
+        followOrientation = prefs.getBoolean("video.rotate", false)
         controlsSeconds = controlTimeout(prefs.getInt("video.seconds", DefaultVideoSeconds))
+        landscapeLayout = ControlLayout.read(prefs.getString("score.layout.landscape", null))
+        portraitLayout = ControlLayout.read(prefs.getString("score.layout.portrait", null))
         val names = prefs.getStringSet("gestures", emptySet()).orEmpty()
         gestures = ScoreGesture.entries.filter { it.name in names }.toSet()
     }
@@ -44,6 +62,11 @@ internal object SoftwarePrefs {
     fun videoMode(fullscreen: Boolean) {
         startFullscreen = fullscreen
         prefs.edit().putBoolean("video.fullscreen", fullscreen).apply()
+    }
+
+    fun rotate(enabled: Boolean) {
+        followOrientation = enabled
+        prefs.edit().putBoolean("video.rotate", enabled).apply()
     }
 
     fun videoTimeout(seconds: Int) {
@@ -106,7 +129,7 @@ internal fun SoftwareSettings(
             SettingRow("屏幕常亮", value = SoftwarePrefs.screenMode.label, onClick = onScreen)
             PanelDivider()
             val gestures = SoftwarePrefs.gestures
-            SettingRow("视频看谱", detail = when (gestures.size) {
+            SettingRow("全屏模式设置", detail = "拍点、按钮布局 · " + when (gestures.size) {
                 0 -> "手势未开启"
                 1 -> gestures.first().label
                 else -> "已启用 ${gestures.size} 种手势"
@@ -137,8 +160,16 @@ internal fun ScreenSettings(onDismiss: () -> Unit) {
 }
 
 @Composable
-internal fun VideoSettings(onTry: () -> Unit, onDismiss: () -> Unit) {
-    SettingsSheet("视频看谱", onDismiss, closeLabel = "返回") {
+internal fun VideoSettings(onTry: () -> Unit, onEdit: () -> Unit, onDismiss: () -> Unit) {
+    SettingsSheet("全屏模式设置", onDismiss, closeLabel = "返回") {
+        SectionLabel("拍点与按钮")
+        Panel {
+            SettingRow("编辑全屏布局", Symbol.Sliders, detail = "分组调整位置、大小和透明度，横竖屏分别保存", onClick = onEdit)
+            PanelDivider(12.dp)
+            Column(Modifier.padding(horizontal = 12.dp)) {
+                SwitchLine("跟随设备旋转", SoftwarePrefs.followOrientation, "关闭时看谱优先使用横屏。", onChange = SoftwarePrefs::rotate)
+            }
+        }
         SectionLabel("进入视频模式时")
         Panel(inset = 12.dp) {
             Choices(listOf("先显示菜单", "直接全屏"), if (SoftwarePrefs.startFullscreen) 1 else 0) {

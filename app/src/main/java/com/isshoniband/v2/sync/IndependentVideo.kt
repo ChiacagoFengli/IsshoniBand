@@ -13,6 +13,8 @@ internal data class IndependentVideo(
     val grid get() = plan.grid
     val playing get() = plan.isPlaying
     val audio = VideoAudio(plan, timing)
+    // 零拍差同样表示已经进场。暂停只冻结房间时钟，不解除这份映射。
+    val following get() = mode == VideoMode.BEAT && diff != null
     fun position(nowUs: Long) = plan.videoTimeUs(nowUs.toDouble()).toLong().coerceIn(0L, durationUs)
 
     fun fileNow(nowUs: Long, room: RoomPlan, offsetUs: Double): Double =
@@ -75,6 +77,7 @@ internal data class IndependentVideo(
 
     fun toggle(nowUs: Long, leadUs: Long, room: RoomPlan = RoomPlan(), offsetUs: Double = 0.0): IndependentVideo {
         val pos = head(nowUs, room, offsetUs)
+        if (following) return this
         if (playing && pos < durationUs) return seek(pos)
         val from = if (pos == durationUs) 0L else pos
         if (mode == VideoMode.FREE) return seek(from, true, nowUs + leadUs)
@@ -97,6 +100,21 @@ internal data class IndependentVideo(
         }
         val target = grid.stepTarget(pos, step, forward, playing, maximumUs = durationUs)
         return if (target == pos) this else seek(target, playing && pos < durationUs, nowUs + leadUs)
+    }
+
+    /** 已进场时按最近的整拍定位书签，移动音画但不自行暂停。 */
+    fun jump(fileUs: Long, room: RoomPlan, nowUs: Long, offsetUs: Double): IndependentVideo {
+        if (!following) return seek(fileUs)
+        return snap(fileUs, room, nowUs - offsetUs).takeIf { it.following } ?: this
+    }
+
+    /** 严格同步时用同一个时钟样本完成对拍和步进。边界失败时连模式都不改。 */
+    fun rescue(step: BackStep, forward: Boolean, nowUs: Long, room: RoomPlan, offsetUs: Double): IndependentVideo? {
+        if (!room.isPlaying || room.loop != null) return null
+        val locked = switchTo(VideoMode.BEAT, nowUs, room, offsetUs, fromSync = true) ?: return null
+        if (!locked.following) return null
+        val moved = locked.move(step, forward, nowUs, 0, room, offsetUs)
+        return moved.takeIf { it.diff != locked.diff }
     }
 
     fun back(step: BackStep, nowUs: Long, leadUs: Long) = move(step, false, nowUs, leadUs)

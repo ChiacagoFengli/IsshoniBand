@@ -81,3 +81,21 @@ internal fun SongBookmark.inVideoGrid(fromMeter: Int, grid: Grid): SongBookmark 
     return mapped.copy(positionMs = mapped.fileUs(grid).coerceAtLeast(0L) / 1000L)
 }
 
+
+/** 房间步进与本机视频移拍分开。播放时不能让抵达曲尾的前进操作变成全队暂停。 */
+internal sealed interface RoomStep {
+    data object Inactive : RoomStep
+    data object End : RoomStep
+    data class Move(val targetUs: Long) : RoomStep
+}
+
+internal fun RoomPlan.roomStep(
+    positionUs: Long, step: BackStep, forward: Boolean, endUs: Long, practice: PracticeLoop?
+): RoomStep {
+    if (endUs <= 0) return RoomStep.Inactive
+    val target = grid.stepTarget(positionUs.coerceAtMost(endUs), step, forward, isPlaying,
+        practice?.startUs ?: 0L, practice?.let { it.endUs - 1 } ?: endUs)
+    if (isPlaying && forward && practice == null && target >= endUs) return RoomStep.End
+    if (if (forward) target <= positionUs else target >= positionUs) return RoomStep.Inactive
+    return RoomStep.Move(target)
+}

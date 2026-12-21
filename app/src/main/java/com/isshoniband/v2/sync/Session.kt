@@ -115,8 +115,6 @@ object Session {
 
     private val clockSync = ClockSync()
     private val epochCounter = AtomicLong(0)
-    // 视频明确选拍后只在该次暂停计划上精确继续，其他入口仍按整小节和预备拍起播。
-    @Volatile private var videoResumePlan: RoomPlan? = null
 
     private val _state = MutableStateFlow(SessionState())
     val state = _state.asStateFlow()
@@ -716,15 +714,7 @@ object Session {
     fun play() {
         if (!isHost() || _controller.value?.loading == true) return
         val cur = _plan.value
-        if (cur.isPlaying) return
-        startFrom(cur.positionUs, direct = cur === videoResumePlan)
-    }
-
-    @Synchronized
-    internal fun playFromVideo() {
-        if (!isHost() || _controller.value?.loading == true || _plan.value.isPlaying) return
-        val current = _plan.value
-        startFrom(current.positionUs, direct = current === videoResumePlan)
+        if (!cur.isPlaying) startFrom(cur.positionUs, direct = false)
     }
 
     private fun startFrom(targetUs: Long, direct: Boolean) {
@@ -753,7 +743,7 @@ object Session {
             else PlanMath.planSeek(cur, range.startUs, epoch).copy(state = PlanState.PAUSED))
     }
 
-    /** 进度条仅在暂停时接受定位。视频按拍回退可在播放时直接跳转。 */
+    /** 进度条仅在暂停时接受定位。房间步进在播放时直接跳转，暂停时只记录位置。 */
     @Synchronized
     fun seekTo(positionUs: Long) {
         if (!isHost() || _plan.value.isPlaying) return
@@ -769,18 +759,18 @@ object Session {
     }
 
     @Synchronized
-    internal fun stepBy(step: BackStep, forward: Boolean) {
-        if (!isHost()) return
+    internal fun stepBy(step: BackStep, forward: Boolean): String? {
+        if (!isHost() || _controller.value?.loading == true) return null
         val plan = _plan.value
-        val position = plan.videoTimeUs(Clock.nowUs().toDouble()).toLong()
         val state = _state.value
-        val end = state.roomEndUs
-        if (end <= 0L || _controller.value?.loading == true) return
-        val target = plan.grid.stepTarget(position.coerceAtMost(end), step, forward, plan.isPlaying,
-            state.practice?.startUs ?: 0L, state.practice?.let { it.endUs - 1 } ?: end)
-        if (if (forward) target > position else target < position) {
-            moveTo(target, plan.isPlaying)
-            if (!plan.isPlaying && plan !== _plan.value) videoResumePlan = _plan.value
+        val now = plan.videoTimeUs(Clock.nowUs().toDouble()).toLong()
+        return when (val stepResult = plan.roomStep(now, step, forward, state.roomEndUs, state.practice)) {
+            RoomStep.Inactive -> null
+            RoomStep.End -> "这一步会到曲尾，已保持播放"
+            is RoomStep.Move -> {
+                moveTo(stepResult.targetUs, plan.isPlaying)
+                null
+            }
         }
     }
 
@@ -830,7 +820,6 @@ object Session {
     }
 
     private fun setPlan(p: RoomPlan) {
-        videoResumePlan = null
         val before = _plan.value.grid
         _plan.value = p
         _controller.value?.onRoomPlan(p)

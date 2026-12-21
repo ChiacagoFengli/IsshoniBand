@@ -61,11 +61,12 @@ internal data class ProjectedMark(val original: SongBookmark, val fileUs: Long)
 @Composable
 internal fun VideoMarkList(
     local: VideoBookmarks, grid: Grid, durationUs: Long, shared: List<ProjectedMark>,
-    onJump: (Long) -> Unit
+    following: Boolean, onJump: (Long) -> Unit
 ) {
     BookmarkSection(local.book, true, "", grid, false, local.picker, durationUs,
         edit = { local.draft = it }, local = local)
-    SupportingText("视频书签保存在本机。点书签仅暂停并定位这段视频。")
+    SupportingText(if (following) "点书签只调整本机到最近的整拍，保持跟随。"
+        else "视频书签保存在本机。点书签仅暂停并定位这段视频。")
     if (shared.isNotEmpty()) {
         Spacer(Modifier.height(10.dp))
         Text("房间书签", style = MaterialTheme.typography.titleSmall)
@@ -89,9 +90,10 @@ internal class VideoPanel(
 
 @Composable
 internal fun independentControls(
-    video: IndependentVideo, ctrl: RoomController, plan: RoomPlan, shared: RoomBookmarks,
+    video: IndependentVideo, ctrl: RoomController, room: ScoreRoom, shared: RoomBookmarks,
     store: PresetStore, file: File, changeMode: (VideoMode) -> Unit
 ): VideoPanel {
+    val plan = room.plan
     val grid = video.grid
     val end = video.durationUs
     val local = remember(ctrl, file, grid) { VideoBookmarks(store, file, ctrl, grid, end) }
@@ -120,9 +122,10 @@ internal fun independentControls(
     }
     val controls = ScorePlayback(true, current, end, markers, null, scrub, {
         ctrl.toggleVideo()?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
-    }, ctrl::moveVideo, changeMode, mode = video.mode, grid = grid, diff = video.diff)
+    }, ctrl::moveVideo, changeMode, room, mode = video.mode, grid = grid, diff = video.diff,
+        trackStartUs = video.timing?.scoreAt(0L) ?: 0.0)
     local.draft?.let { request ->
         BookmarkEditor(request, grid, end, localSave = { local.finish(request, it) }) { local.draft = null }
     }
-    return VideoPanel(controls) { VideoMarkList(local, grid, end, projected, ctrl::seekVideo) }
+    return VideoPanel(controls) { VideoMarkList(local, grid, end, projected, video.following, ctrl::seekVideo) }
 }

@@ -58,7 +58,7 @@ import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.sync.Session
 import com.isshoniband.v2.sync.SessionState
 
-private enum class HomePanel { NAME, TOOLS, TRANSFER, INBOX, LIBRARY, STORAGE, FILES, DEVICE, TEST, PRESETS, SOFTWARE, APPEARANCE, DISPLAY, VIDEO, TRIAL, ABOUT, LICENSES }
+private enum class HomePanel { NAME, TOOLS, TUNER, TRANSFER, INBOX, LIBRARY, STORAGE, FILES, DEVICE, TEST, PRESETS, SOFTWARE, APPEARANCE, DISPLAY, VIDEO, LAYOUT, TRIAL, ABOUT, LICENSES }
 
 @Composable
 fun HomeScreen(state: SessionState) {
@@ -82,6 +82,10 @@ fun HomeScreen(state: SessionState) {
 
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val transfer = remember { LibraryExchange(context, store, scope) }
+    if (panel == HomePanel.LAYOUT) {
+        LayoutEditor { panel = HomePanel.VIDEO }
+        return
+    }
     if (panel == HomePanel.TRIAL) {
         ScoreMenuDemo { panel = HomePanel.VIDEO }
         return
@@ -95,7 +99,7 @@ fun HomeScreen(state: SessionState) {
             if (wideOpen) 1f else 0f, androidx.compose.animation.core.tween(270), label = "首页移位")
         val selected = if (!wideOpen) null else when (panel) {
             HomePanel.LIBRARY, HomePanel.FILES -> HomePanel.LIBRARY
-            HomePanel.TOOLS, HomePanel.TRANSFER -> HomePanel.TOOLS
+            HomePanel.TOOLS, HomePanel.TUNER, HomePanel.TRANSFER -> HomePanel.TOOLS
             HomePanel.PRESETS, HomePanel.DEVICE, HomePanel.TEST -> HomePanel.DEVICE
             else -> HomePanel.SOFTWARE
         }
@@ -134,7 +138,7 @@ fun HomeScreen(state: SessionState) {
                         selected = selected == HomePanel.DEVICE, onClick = { open(HomePanel.DEVICE) }
                     )
                     PanelDivider()
-                    SettingRow("辅助小功能", Symbol.Tools, value = "文件传输",
+                    SettingRow("辅助小功能", Symbol.Tools, detail = "文件传输、吉他调音",
                         selected = selected == HomePanel.TOOLS, onClick = { open(HomePanel.TOOLS) })
                     PanelDivider()
                     SettingRow(
@@ -168,8 +172,12 @@ fun HomeScreen(state: SessionState) {
                         Panel {
                             SettingRow("文件传输", Symbol.Transfer, detail = "同一 Wi-Fi 下互传文件，无需建房",
                                 onClick = { panel = HomePanel.TRANSFER })
+                            PanelDivider()
+                            SettingRow("吉他调音", Symbol.Tuner, detail = "六弦标准调弦，自动识别或手动选弦",
+                                onClick = { panel = HomePanel.TUNER })
                         }
                     }
+                    HomePanel.TUNER -> GuitarTuner { panel = HomePanel.TOOLS }
                     HomePanel.TRANSFER, HomePanel.INBOX -> {
                         val inboxOnly = panel == HomePanel.INBOX
                         TransferSheet(checkNotNull(desk), store, inboxOnly) {
@@ -220,13 +228,12 @@ fun HomeScreen(state: SessionState) {
                         onStorage = { panel = HomePanel.STORAGE },
                         onAbout = { panel = HomePanel.ABOUT }, onDismiss = close)
                     HomePanel.DISPLAY -> ScreenSettings { panel = HomePanel.SOFTWARE }
-                    HomePanel.VIDEO -> VideoSettings(onTry = { panel = HomePanel.TRIAL }) { panel = HomePanel.SOFTWARE }
+                    HomePanel.VIDEO -> VideoSettings(onTry = { panel = HomePanel.TRIAL },
+                        onEdit = { panel = HomePanel.LAYOUT }) { panel = HomePanel.SOFTWARE }
                     HomePanel.ABOUT -> AboutApp(onLicenses = { panel = HomePanel.LICENSES }) { panel = HomePanel.SOFTWARE }
                     HomePanel.LICENSES -> DependencyLicenses { panel = HomePanel.ABOUT }
                     HomePanel.APPEARANCE -> AppearanceSheet(mode, onDismiss = { panel = HomePanel.SOFTWARE })
-                    HomePanel.TRIAL -> {
-                        ScoreMenuDemo { panel = HomePanel.VIDEO }
-                    }
+                    HomePanel.LAYOUT, HomePanel.TRIAL -> Unit
                     null -> Unit
                 }
             }

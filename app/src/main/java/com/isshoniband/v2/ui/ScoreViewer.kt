@@ -108,8 +108,10 @@ internal fun ScoreViewer(
             controller.hide(bars)
         }
         // 视频优先横屏。系统未切换方向时按实际可用窗口排版。
-        if (!activity.isInMultiWindowMode)
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        if (!activity.isInMultiWindowMode) {
+            activity.requestedOrientation = if (SoftwarePrefs.followOrientation) ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
         hideBars()
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -165,7 +167,7 @@ internal fun ScoreViewer(
             }
         }
         Box(stage.then(input))
-        if (candidate == null && playback.trackStartUs > 0) {
+        if (candidate == null && (sidebar || marksOpen) && (playback.trackStartUs > 0 || playback.following)) {
             // 等待状态独立于可自动收起的浮动按钮。
             Box(stage.padding(10.dp), contentAlignment = Alignment.TopCenter) {
                 ScoreEntryNotice(playback)
@@ -203,7 +205,7 @@ internal fun ScoreViewer(
                         }
                     }
                 }
-                buttons -> ScoreFloating(playback, playing, { showButtons() }, { visible = true },
+                else -> ScoreOverlay(playback, playing, buttons, { showButtons() }, { visible = true },
                     if (marks == null) null else { { marksOpen = true } })
             }
         }
@@ -230,7 +232,7 @@ internal fun scoreEntryLabel(startUs: Double, positionUs: Double): String? {
 private fun ScoreEntryNotice(playback: ScorePlayback) {
     val label by remember(playback) {
         derivedStateOf(structuralEqualityPolicy()) {
-            scoreEntryLabel(playback.trackStartUs, playback.seek.preview?.toDouble() ?: playback.position.doubleValue)
+            playback.entryLabel()
         }
     }
     label?.let {
@@ -314,7 +316,7 @@ private fun VideoScore(file: File, timelineUs: () -> Double, playing: Boolean, o
 }
 
 @Composable
-private fun SampleScore() {
+internal fun SampleScore() {
     val ink = Color(0xff293344)
     val accent = MaterialTheme.colorScheme.primaryContainer
     Canvas(Modifier.aspectRatio(16f / 9f).background(Color(0xfffaf8f2))) {
