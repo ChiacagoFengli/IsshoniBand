@@ -432,7 +432,7 @@ internal fun BeatPreview(
                                         if (other == null) {
                                             PreviewPill("两点校正", ::switchPoint,
                                                 Modifier.fillMaxWidth(), enabled = !detecting)
-                                            SupportingText("越往后越偏？再对准后面的一拍，微调这份音视频的速度。")
+                                            SupportingText("再选一个拍点，校正速度")
                                         } else SupportingText("调整两处拍点后，仅本机音视频速度和音高会略变。")
                                     } else SupportingText("只应用 BPM 和每小节拍数，不改参考分轨的定位。")
                                     if (bookmarks.isNotEmpty()) {

@@ -63,7 +63,8 @@ class HostServer(
         @Volatile var located: Boolean = false,
         @Volatile var review: Boolean = false,
         @Volatile var songId: String = "",
-        @Volatile var leadMs: Int = 0
+        @Volatile var leadMs: Int = 0,
+        @Volatile var features: Set<String> = emptySet()
     ) {
         fun readLoop() {
             while (true) {
@@ -117,9 +118,10 @@ class HostServer(
             }
             val response = join.joinResponse(roomName, id).copy(roomId = roomId)
             conn.name = join.name.ifBlank { "成员" }
+            conn.features = localFeatures intersect join.features
             conn.leadMs = join.outputLeadMs.coerceIn(0, MAX_OUTPUT_LEAD_MS)
             if (serverSocket !== server || !conn.link.write(response) || response.type != MsgType.ACCEPTED) {
-                if (response.type == MsgType.REJECTED) listener.onLog("${conn.name} 的版本不一致，已拒绝")
+                if (response.type == MsgType.REJECTED) listener.onLog("${conn.name} 的联机版本不兼容，已拒绝")
                 conn.link.close()
                 return@Thread
             }
@@ -140,7 +142,7 @@ class HostServer(
         }, "band-client-$id").start()
     }
 
-    /** 地址和身份只来自已完成同版握手的连接。 */
+    /** 地址和身份只来自已通过联机兼容检查的连接。 */
     internal fun sharedBy(id: String, incoming: ShareListing): ShareListing? {
         val peer = clients[id] ?: return null
         if (incoming.song) return null
@@ -155,13 +157,13 @@ class HostServer(
                 name = hostName,
                 trackName = hostTrackName,
                 ready = true,
-                endUs = hostEndUs, located = hostLocated, review = hostReview
+                endUs = hostEndUs, located = hostLocated, review = hostReview, features = localFeatures
             )
         )
         val song = currentSongId()
         clients.values.forEach { c ->
-            if (c.songId == song) add(MemberInfo(c.id, c.name, c.trackName, c.ready, c.endUs, c.located, c.review))
-            else add(MemberInfo(c.id, c.name, ready = c.ready))
+            if (c.songId == song) add(MemberInfo(c.id, c.name, c.trackName, c.ready, c.endUs, c.located, c.review, c.features))
+            else add(MemberInfo(c.id, c.name, ready = c.ready, features = c.features))
         }
     }
 
@@ -195,7 +197,8 @@ class HostServer(
         val members = membersSnapshot()
         val endUs = listener.onMembersChanged(members)
         // 先发完这一版快照，再处理失联成员，避免嵌套广播把旧名单送到最后。
-        val message = Msg(type = MsgType.MEMBERS, from = "host", name = roomName, members = members, endUs = endUs, songId = currentSongId())
+        val message = Msg(type = MsgType.MEMBERS, from = "host", name = roomName, members = members,
+            endUs = endUs, songId = currentSongId(), features = members.commonFeatures())
         val failed = clients.values.toList().filterNot { it.link.write(message) }
         failed.forEach { disconnect(it.id) }
     }

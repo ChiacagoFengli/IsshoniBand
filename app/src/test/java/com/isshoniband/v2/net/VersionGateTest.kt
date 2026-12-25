@@ -8,36 +8,50 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VersionGateTest {
-    @Test fun discoveryRequiresBothVersions() {
-        val current = DiscoveredRoom("Band", "127.0.0.1", 9090, PROTOCOL_VERSION, APP_VERSION)
-        assertTrue(current.canJoin)
-        assertEquals("3.5.0", APP_VERSION)
-        assertFalse(current.copy(appVersion = "3.4.9").canJoin)
-        assertFalse(current.copy(appVersion = "3.4.8").canJoin)
-        assertFalse(current.copy(ver = 10).canJoin)
-        assertFalse(current.copy(appVersion = "3.4.7").canJoin)
-        assertFalse(current.copy(appVersion = "3.4.6").canJoin)
-        assertFalse(current.copy(appVersion = "3.4.4").canJoin)
-        assertFalse(current.copy(appVersion = "3.4.5").canJoin)
-        assertFalse(current.copy(ver = 9).canJoin)
-        assertFalse(current.copy(appVersion = "3.4.3").canJoin)
-        assertFalse(current.copy(appVersion = "3.4.2").canJoin)
-        assertFalse(current.copy(ver = 7, appVersion = "3.4.1").canJoin)
-        assertFalse(current.copy(appVersion = "3.4.1").canJoin)
-        assertFalse(current.copy(ver = 6, appVersion = "3.4.0").canJoin)
-        assertFalse(current.copy(ver = 5, appVersion = "3.3.0").canJoin)
-        assertTrue(SONG_REQUEST.contains(APP_VERSION))
-        assertFalse(current.copy(appVersion = "3.2.2").canJoin)
-        assertFalse(current.copy(appVersion = "").canJoin)
-        assertFalse(current.copy(ver = 4).canJoin)
-        assertTrue(FILE_REQUEST.contains(APP_VERSION))
-        val accepted = handshake(MsgType.ACCEPTED, "host")
-        assertNull(accepted.handshakeError())
-        assertNotNull(accepted.copy(ver = 5, appVersion = "3.3.0").handshakeError())
-        assertNotNull(accepted.copy(appVersion = "3.3.1-other").handshakeError())
+    private val compatibleApps = listOf("3.5.1", "3.5.2", "3.5.10", "3.6.0", "3.10.0", "4.0.0")
+    private val unsupported = listOf("3.5.0", "3.4.9", "3.4.8", "3.4.7", "3.4.6", "3.4.5", "3.4.4",
+        "3.4.3", "3.4.2", "3.4.1", "3.4.0", "3.3.0", "3.2.2", "2.99.9", "", "3.3.1-other",
+        "3.5.1-beta", "3.5", "3.5.1.0", "3.-5.1", "3.5.+1", "03.5.1", "3.5.2147483648", "3.5.1 ")
+
+    @Test fun discoveryHandshakeAndRoomSharesUseTheSameFloorAndProtocol() {
+        val room = DiscoveredRoom("Band", "127.0.0.1", 9090, PROTOCOL_VERSION, APP_VERSION)
+        assertTrue(room.canJoin)
+        assertEquals(12, PROTOCOL_VERSION)
+        assertEquals("SONG/12 ", SONG_REQUEST)
+        assertEquals("GET/12 ", FILE_REQUEST)
+        for (protocol in listOf(0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)) {
+            for (app in compatibleApps + unsupported) {
+                val want = protocol == 12 && app in compatibleApps
+                val peer = room.copy(ver = protocol, appVersion = app)
+                assertEquals("$protocol $app", want, peer.canJoin)
+                val request = handshake(MsgType.JOIN, "client").copy(ver = protocol, appVersion = app)
+                assertEquals(want, request.joinResponse("鼓", "c1").type == MsgType.ACCEPTED)
+                val answer = handshake(MsgType.ACCEPTED, "host").copy(ver = protocol, appVersion = app)
+                assertEquals(want, answer.handshakeError() == null)
+                val offer = shareMessage("host", true, "song").copy(ver = protocol, appVersion = app)
+                assertEquals(want, compatible(offer.ver, offer.appVersion))
+            }
+        }
         assertNotNull(Msg(MsgType.ACCEPTED).handshakeError())
         assertNotNull(Msg(MsgType.REJECTED, reason = "请使用 3.2.0").handshakeError())
         assertNotNull(handshake(MsgType.PLAN, "host").handshakeError())
+        assertEquals("请稍候", handshake(MsgType.REJECTED, "host", reason = "请稍候").handshakeError())
+    }
+
+    @Test fun onlyFeaturesSupportedByEveryoneCanBeUsed() {
+        val host = MemberInfo("host", "鼓", features = setOf("a", "b"))
+        val next = MemberInfo("c1", "琴", features = setOf("b", "x"))
+        val base = MemberInfo("c2", "唱")
+        assertEquals(setOf("b"), listOf(host, next).commonFeatures())
+        assertTrue(listOf(host, next, base).commonFeatures().isEmpty())
+        assertTrue(emptyList<MemberInfo>().commonFeatures().isEmpty())
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val older = json.decodeFromString(Msg.serializer(), """{"type":"join","appVersion":"3.5.1","ver":12}""")
+        assertTrue(older.features.isEmpty())
+        val newer = json.decodeFromString(Msg.serializer(),
+            """{"type":"join","appVersion":"3.6.0","ver":12,"features":["x"],"optional":true}""")
+        assertEquals(setOf("x"), newer.features)
+        assertEquals(MsgType.ACCEPTED, newer.joinResponse("鼓", "c1").type)
     }
 
     @Test fun manualOrRepeatJoinAndPlansOverLoopback() {
@@ -48,8 +62,10 @@ class VersionGateTest {
         val members = listOf(MemberInfo("host", "鼓", "drum", true, 200_000_000L, true),
             MemberInfo("c1", "唱", "voice", true, 211_000_000L, false, review = true))
         ServerSocket(0, 2, host).use { listener ->
-            for (join in listOf(current, current.copy(appVersion = "3.4.9"), current.copy(appVersion = "3.4.8"), current.copy(appVersion = "3.4.7"), current.copy(appVersion = "3.4.6"), current.copy(appVersion = "3.4.4"), current.copy(ver = 9), current.copy(appVersion = "3.4.5"), current.copy(appVersion = "3.4.3"), current.copy(appVersion = "3.4.2"), current.copy(ver = 5, appVersion = "3.3.0"), current.copy(ver = 4, appVersion = ""),
-                current.copy(appVersion = "3.3.1-other"), current)) {
+            val joins = listOf(current, current.copy(appVersion = "3.5.2"), current.copy(appVersion = "3.6.0"),
+                current.copy(appVersion = "3.5.0", ver = 11), current.copy(appVersion = "3.5.0"),
+                current.copy(ver = 13), current.copy(ver = 0, appVersion = ""), current.copy(appVersion = "3.5.2"))
+            for (join in joins) {
                 Socket(host, listener.localPort).use { socket ->
                     listener.accept().use { peer ->
                         val client = JsonLineLink(socket, 2000)
@@ -60,7 +76,7 @@ class VersionGateTest {
                         val response = request.joinResponse("room", "c1").copy(roomId = "new-room")
                         assertTrue(server.write(response))
                         val answer = client.read()!!
-                        if (join != current) {
+                        if (join.ver != 12 || join.appVersion !in compatibleApps) {
                             assertEquals(MsgType.REJECTED, answer.type)
                             assertNotNull(answer.handshakeError())
                         } else {

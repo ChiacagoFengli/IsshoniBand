@@ -238,7 +238,8 @@ internal class TransferDesk(private val app: Context, private val store: PresetS
                     "文件名无效或总大小超过 17 GiB。"
                 }
                 val address = InetAddress.getByName(peer.host)
-                check(peer.canJoin && address.localOnly()) { "请连接同一局域网并使用相同版本。" }
+                check(peer.canJoin) { com.isshoniband.v2.net.versionNotice(peer.appVersion) }
+                check(address.localOnly()) { "请连接同一局域网。" }
                 socket.connect(InetSocketAddress(address, peer.port), 6_000)
                 state.update { it.copy(status = "等待 ${peer.name} 接收…") }
                 val result = FilePipe.send(socket, peer.serviceId, device, sources,

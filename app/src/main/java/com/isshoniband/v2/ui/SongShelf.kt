@@ -205,7 +205,7 @@ internal fun SongShelf(
         LibraryNaming(
             title = if (rename) "重命名曲目" else "曲目另存为",
             initial = if (rename) source else catalog.unusedName(source.take(142) + "（副本）"),
-            detail = if (rename) "保留编排、书签和所有分轨。" else "共用分轨、乐谱定位和画面。编排、书签和循环可分别调整。",
+            detail = if (rename) "" else "共用分轨、乐谱定位和画面。编排、书签和循环可分别调整。",
             onDismiss = { naming = null }
         ) { target ->
             when {

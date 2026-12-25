@@ -38,13 +38,12 @@ internal fun StorageSettings(onTracks: () -> Unit, onInbox: () -> Unit, onDismis
     SettingsSheet("存储管理", onDismiss, closeLabel = "返回") {
         val u = used
         Text(u?.let { "共占用 " + sizeText(it.total + mailBytes) } ?: "正在统计…", style = MaterialTheme.typography.titleLarge)
-        SupportingText("统计本机分轨、收件箱、波形和可清理的临时文件。", Modifier.padding(vertical = 10.dp))
+        Spacer(Modifier.height(12.dp))
         Panel {
             SettingRow("本机分轨", detail = "${u?.count ?: 0} 份音视频 · 管理文件",
                 value = u?.let { sizeText(it.media) }.orEmpty(), onClick = onTracks)
             PanelDivider(16.dp)
-            SettingRow("收件箱", detail = "查看、另存或删除已收到的文件",
-                value = sizeText(mailBytes), onClick = onInbox)
+            SettingRow("收件箱", value = sizeText(mailBytes), onClick = onInbox)
             PanelDivider(16.dp)
             SettingRow("波形缓存", detail = "清理后下次定位时重新绘制。",
                 value = "清理 " + sizeText(u?.waves ?: 0L), enabled = action == 0 && (u?.waves ?: 0) > 0,

@@ -57,8 +57,10 @@ internal fun LibraryNaming(
         title = { Text(title) },
         text = {
             ScrollColumn(background = MaterialTheme.colorScheme.surface) {
-                SupportingText(detail)
-                Spacer(Modifier.height(12.dp))
+                if (detail.isNotBlank()) {
+                    SupportingText(detail)
+                    Spacer(Modifier.height(12.dp))
+                }
                 OutlinedTextField(value = value, onValueChange = { value = it; error = null },
                     label = { Text("名称") }, singleLine = true, colors = fieldColors(),
                     isError = error != null, modifier = Modifier.fillMaxWidth())

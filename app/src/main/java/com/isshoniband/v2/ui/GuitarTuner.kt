@@ -88,7 +88,7 @@ internal fun GuitarTuner(close: () -> Unit) {
         }
         Spacer(Modifier.height(12.dp))
         Panel(inset = 12.dp) {
-            SwitchLine("自动识别琴弦", selected == null, "也可以点下方的弦，锁定目标音。") {
+            SwitchLine("自动识别琴弦", selected == null) {
                 selected = if (it) null else target ?: GuitarString.LOW_E
             }
             Spacer(Modifier.height(8.dp))
@@ -115,7 +115,6 @@ internal fun GuitarTuner(close: () -> Unit) {
         }
         Spacer(Modifier.height(12.dp))
         if (!permitted) {
-            SupportingText("仅在此页使用麦克风，声音在手机上处理，不保存、不上传。拒绝授权不影响排练。")
             Button(onClick = { permission.launch(Manifest.permission.RECORD_AUDIO) },
                 modifier = Modifier.fillMaxWidth(), border = buttonEdge(), elevation = null) { Text("允许使用麦克风") }
             if (denied) TextButton(onClick = {
@@ -132,7 +131,6 @@ internal fun GuitarTuner(close: () -> Unit) {
                     else -> "继续收音"
                 })
             }
-            SupportingText("靠近琴弦，先止住其他弦。读数稳定后微调，指针居中为准。离开此页即停止收音。")
         }
     }
 }

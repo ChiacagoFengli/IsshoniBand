@@ -48,7 +48,7 @@ internal fun BeatsPerBarPicker(grid: Grid, enabled: Boolean, onSelect: (Int) -> 
                         open = false
                         if (index + BeatsPerBarRange.first != count) onSelect(index + BeatsPerBarRange.first)
                     }
-                    SupportingText("单拍时每拍一样响，不区分小节。改变拍数不会改变 BPM。")
+                    SupportingText("单拍不区分强弱拍")
                 }
             },
             confirmButton = { TextButton({ open = false }, colors = textActionColors()) { Text("取消") } })

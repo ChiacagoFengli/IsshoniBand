@@ -164,7 +164,7 @@ internal fun VideoSettings(onTry: () -> Unit, onEdit: () -> Unit, onDismiss: () 
     SettingsSheet("全屏模式设置", onDismiss, closeLabel = "返回") {
         SectionLabel("拍点与按钮")
         Panel {
-            SettingRow("编辑全屏布局", Symbol.Sliders, detail = "分组调整位置、大小和透明度，横竖屏分别保存", onClick = onEdit)
+            SettingRow("编辑全屏布局", Symbol.Sliders, detail = "横竖屏分别保存", onClick = onEdit)
             PanelDivider(12.dp)
             Column(Modifier.padding(horizontal = 12.dp)) {
                 SwitchLine("跟随设备旋转", SoftwarePrefs.followOrientation, "关闭时看谱优先使用横屏。", onChange = SoftwarePrefs::rotate)
@@ -183,7 +183,7 @@ internal fun VideoSettings(onTry: () -> Unit, onEdit: () -> Unit, onDismiss: () 
         }
         SectionLabel("全屏看谱手势")
         Panel(inset = 12.dp) {
-            SupportingText("控制条默认常显。设置自动隐藏后，轻点画面可以重新显示。以下手势可直接打开菜单。")
+            SupportingText("轻点画面显示控制条，以下手势打开菜单。")
             for (gesture in ScoreGesture.entries) {
                 val checked = gesture in SoftwarePrefs.gestures
                 SwitchLine(gesture.label, checked,

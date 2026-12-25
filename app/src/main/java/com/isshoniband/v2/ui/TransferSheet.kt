@@ -113,7 +113,7 @@ internal fun TransferSheet(desk: TransferDesk, store: PresetStore, inboxOnly: Bo
                 view.peers.forEachIndexed { index, peer ->
                     if (index > 0) PanelDivider()
                     SettingRow(peer.name, Symbol.Radio, detail = "${peer.shortId()} · ${peer.host}",
-                        value = if (peer.canJoin) "发送" else "版本不同",
+                        value = if (peer.canJoin) "发送" else "版本不兼容",
                         enabled = !view.running && peer.canJoin,
                         onClick = { receiver = peer; choosing = 0 })
                 }

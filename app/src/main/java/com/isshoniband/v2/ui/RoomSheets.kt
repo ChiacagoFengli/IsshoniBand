@@ -227,7 +227,7 @@ internal fun RoomDeviceSheet(ctrl: RoomController, store: PresetStore, onDismiss
 @Composable
 internal fun MySettingsSheet(ctrl: RoomController, onDismiss: () -> Unit) {
     SettingsSheet("音量与震动", onDismiss) {
-        SupportingText("只影响本机，手机音量键控制总音量。", Modifier.padding(horizontal = 4.dp))
+        SupportingText("仅影响本机", Modifier.padding(horizontal = 4.dp))
         SheetColumns(
             first = {
                 MixerChannel(

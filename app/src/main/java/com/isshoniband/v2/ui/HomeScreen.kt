@@ -170,10 +170,10 @@ fun HomeScreen(state: SessionState) {
                 when (panel) {
                     HomePanel.TOOLS -> SettingsSheet("辅助小功能", close) {
                         Panel {
-                            SettingRow("文件传输", Symbol.Transfer, detail = "同一 Wi-Fi 下互传文件，无需建房",
+                            SettingRow("文件传输", Symbol.Transfer, detail = "无需建房",
                                 onClick = { panel = HomePanel.TRANSFER })
                             PanelDivider()
-                            SettingRow("吉他调音", Symbol.Tuner, detail = "六弦标准调弦，自动识别或手动选弦",
+                            SettingRow("吉他调音", Symbol.Tuner,
                                 onClick = { panel = HomePanel.TUNER })
                         }
                     }
@@ -310,9 +310,6 @@ private fun PracticeCovers(compact: Boolean, onRoom: () -> Unit, onPractice: () 
                             if (personal) "个人练习" else "创建排练房",
                             style = if (tight) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge
                         )
-                        Spacer(Modifier.height(3.dp))
-                        Text(if (personal) "节拍器、伴奏与视频谱" else "和队友同步播放",
-                            style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.height(maxOf(64.dp, disc / 2 + if (compact) 34.dp else 44.dp)))
                     }
                     Box(
@@ -353,10 +350,7 @@ private fun JoinRoomButton(join: () -> Unit) {
         ) {
             BandIcon(Symbol.Radio, Modifier.size(28.dp))
             Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Text("加入排练房", style = MaterialTheme.typography.titleMedium)
-                SupportingText("查找同一 Wi-Fi 下的房间")
-            }
+            Text("加入排练房", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             Icon(Icons.AutoMirrored.Filled.ArrowForward, null)
         }
     }

@@ -220,8 +220,7 @@ private fun GroupSettings(
                 Text("不透明度  ${placement.opacity}%")
                 Slider(placement.opacity.toFloat(), { placement = placement.copy(opacity = it.toInt()) },
                     valueRange = 35f..100f, steps = 12, colors = sliderColors())
-                if (fits) SupportingText("按钮触摸区保留最小尺寸，文字保留对比度。")
-                else Text("当前大小会与另一组重叠或超出屏幕，请缩小或先移开。", color = MaterialTheme.colorScheme.error)
+                if (!fits) Text("当前大小会与另一组重叠或超出屏幕，请缩小或先移开。", color = MaterialTheme.colorScheme.error)
             }
         }, confirmButton = {
             TextButton(onClick = { apply(next) }, enabled = fits, colors = textActionColors()) { Text("应用") }

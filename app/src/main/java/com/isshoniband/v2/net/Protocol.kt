@@ -1,12 +1,13 @@
 package com.isshoniband.v2.net
 
 import com.isshoniband.v2.BuildConfig
+import com.isshoniband.v2.ReleaseVersion
 import com.isshoniband.v2.sync.RoomBookmarks
 import com.isshoniband.v2.sync.RoomPlan
 import kotlinx.serialization.Serializable
 
 /**
- * 协议版本。改了消息含义就 +1：版本不一致的设备会被主机拒绝，避免半新半旧地错拍。
+ * 只有不再兼容已有消息语义、计时或传输格式时才升级协议。
  * 3 = 2.2.0：单调时钟微秒 + 整份 RoomPlan 广播。
  * 4 = 3.2.0：小数速度和节拍书签。旧版不能按相同的网格播放。
  * 5 = 3.3.0：时间轴统一为乐谱坐标，握手还要校验完整应用版本。
@@ -17,23 +18,35 @@ import kotlinx.serialization.Serializable
 // 9 = 3.4.5：主机维护目录，所有成员可共享分轨，传输单独校验版本。
 // 10 = 3.4.6：设备上报音频排队余量，共享分轨保留独立的每小节拍数。
 // 11 = 3.4.9：成员快照带当前房名，独立文件传输使用单独的发现与连接。
-const val PROTOCOL_VERSION = 11
+// 12 = 3.5.1 起，同协议的正式版可互联。房内的下载请求只带协议号。
+const val PROTOCOL_VERSION = 12
 internal const val APP_VERSION = BuildConfig.VERSION_NAME
-internal const val SONG_REQUEST = "SONG/$PROTOCOL_VERSION/$APP_VERSION "
-internal const val FILE_REQUEST = "GET/$PROTOCOL_VERSION/$APP_VERSION "
+internal const val SONG_REQUEST = "SONG/$PROTOCOL_VERSION "
+internal const val FILE_REQUEST = "GET/$PROTOCOL_VERSION "
 
-internal fun compatible(ver: Int, version: String) = ver == PROTOCOL_VERSION && version == APP_VERSION
+private val firstCompatible = ReleaseVersion(3, 5, 1)
+internal fun compatible(ver: Int, version: String): Boolean =
+    ver == PROTOCOL_VERSION && ReleaseVersion.parse(version)?.let { it >= firstCompatible } == true
 
-internal fun versionNotice(version: String) = if (version.isBlank())
-    "对方使用旧版或未提供版本，请两台手机都使用 $APP_VERSION。"
-else "版本不一致。本机 $APP_VERSION，对方 $version，请使用相同版本。"
+internal fun versionNotice(version: String): String {
+    val peer = ReleaseVersion.parse(version)
+    return when {
+        peer == null -> "无法确认对方版本，请更新后重试。"
+        peer < firstCompatible -> "对方使用 $version，请对方升级至 3.5.1 或更高版本。"
+        else -> "联机版本不兼容。本机 $APP_VERSION，对方 $version，请检查更新。"
+    }
+}
+
+// 3.5.1 只有基础功能。后续可选功能用固定标识声明，未声明即不支持。
+internal val localFeatures = emptySet<String>()
 
 internal fun handshake(type: String, from: String, name: String = "", reason: String = "") =
-    Msg(type = type, from = from, name = name, reason = reason, ver = PROTOCOL_VERSION, appVersion = APP_VERSION)
+    Msg(type = type, from = from, name = name, reason = reason, ver = PROTOCOL_VERSION, appVersion = APP_VERSION,
+        features = if (type == MsgType.JOIN || type == MsgType.ACCEPTED) localFeatures else emptySet())
 
 internal fun Msg.joinResponse(roomName: String, id: String): Msg =
     if (type == MsgType.JOIN && compatible(ver, appVersion)) handshake(MsgType.ACCEPTED, "host", roomName, id)
-    else handshake(MsgType.REJECTED, "host", reason = "主机版本为 $APP_VERSION，请使用相同版本加入。")
+    else handshake(MsgType.REJECTED, "host", reason = "主机版本为 $APP_VERSION，联机不兼容，请检查更新。")
 
 internal fun Msg.handshakeError(): String? = when {
     !compatible(ver, appVersion) -> versionNotice(appVersion)
@@ -52,8 +65,13 @@ data class MemberInfo(
     /** 这名成员的分轨在房间时间轴上的结束位置（微秒），0 = 没选分轨 */
     val endUs: Long = 0L,
     val located: Boolean = false,
-    val review: Boolean = false
+    val review: Boolean = false,
+    val features: Set<String> = emptySet()
 )
+
+/** 全队操作只允许使用每个在场设备都已声明的功能，成员退出、重连后重新计算。 */
+internal fun List<MemberInfo>.commonFeatures(): Set<String> =
+    if (isEmpty()) emptySet() else map { it.features }.reduce { a, b -> a intersect b }
 
 @Serializable
 data class DiscoveredRoom(
@@ -95,13 +113,15 @@ data class Msg(
     val review: Boolean = false,
     val roomId: String = "",
     // 仅主动分享时提供，普通成员状态不携带文件定位。
-    val share: ShareListing? = null
+    val share: ShareListing? = null,
+    // JOIN / ACCEPTED 为本机支持项，MEMBERS 为全队交集。
+    val features: Set<String> = emptySet()
 )
 
 object MsgType {
     const val ROOM_ENDED = "room.ended"
     const val SONG_OFFER = "song.offer"
-    /** C→H 第一条：name, ver, appVersion */
+    /** C→H 第一条：name, ver, appVersion, features */
     const val JOIN = "join"
     /** H→C：name = 房间名，reason = 分配给你的 id */
     const val ACCEPTED = "accepted"

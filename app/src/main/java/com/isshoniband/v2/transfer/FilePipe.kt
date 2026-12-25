@@ -4,6 +4,7 @@ import com.isshoniband.v2.net.APP_VERSION
 import com.isshoniband.v2.net.PROTOCOL_VERSION
 import com.isshoniband.v2.net.RoomNames
 import com.isshoniband.v2.net.compatible
+import com.isshoniband.v2.net.versionNotice
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.*
@@ -21,7 +22,7 @@ internal data class Offer(
     val bytes: Long get() = files.sumOf { it.size }
 
     fun checked(receiver: String): Offer {
-        require(compatible(protocol, version)) { "请双方都使用 $APP_VERSION。" }
+        require(compatible(protocol, version)) { versionNotice(version) }
         require(target == receiver) { "对方已重新打开文件传输，请重新选择。" }
         require(sender.isNotBlank() && RoomNames.label(sender) == sender)
         require(files.size in 1..MAX_BATCH && files.all { it.valid() } && bytes <= MAX_FILE_BYTES)
@@ -38,6 +39,7 @@ internal fun interface Progress {
 
 /** 一条连接只推送这一批文件。只提供名称和长度，收到明确同意才打开源文件。 */
 internal object FilePipe {
+    private val json = Json { ignoreUnknownKeys = true }
     private const val HEADER_LIMIT = 64 * 1024
     private const val MAGIC = 0x49424631 // IBF1
     private const val ACCEPT = 1
@@ -55,7 +57,7 @@ internal object FilePipe {
              progress: Progress): Receipt {
         val offer = Offer(RoomNames.label(sender).ifBlank { "队友" }, sources.map { it.info },
             target, APP_VERSION, PROTOCOL_VERSION).checked(target)
-        val meta = Json.encodeToString(Offer.serializer(), offer).toByteArray()
+        val meta = json.encodeToString(Offer.serializer(), offer).toByteArray()
         require(meta.size <= HEADER_LIMIT)
         val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 65536))
         val input = DataInputStream(socket.getInputStream())
@@ -69,7 +71,7 @@ internal object FilePipe {
             DENY -> error("对方未接收或等待超时。")
             BUSY -> error("对方正在处理其他文件，请稍后再试。")
             NO_SPACE -> error("对方收件箱空间不足。")
-            BAD_VERSION -> error("请双方都使用 $APP_VERSION。")
+            BAD_VERSION -> error("文件传输版本不兼容，请检查更新。")
             STALE -> error("对方已重新打开文件传输，请重新选择。")
             else -> error("对方无法接收这批文件。")
         }
@@ -104,7 +106,7 @@ internal object FilePipe {
         val length = input.readInt()
         if (length !in 1..HEADER_LIMIT) return null
         val header = ByteArray(length).also { input.readFully(it) }
-        val offer = Json.decodeFromString(Offer.serializer(), header.toString(Charsets.UTF_8))
+        val offer = json.decodeFromString(Offer.serializer(), header.toString(Charsets.UTF_8))
         val result = when {
             !compatible(offer.protocol, offer.version) -> BAD_VERSION
             offer.target != receiver -> STALE

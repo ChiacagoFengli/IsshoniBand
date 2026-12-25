@@ -102,7 +102,9 @@ class FilePipeTest {
 
     @Test fun invalidDigestOrIncompatibleVersionNeverCommitted() {
         val good = offer(listOf(FileInfo("视频.mp4", 3)))
-        for (request in listOf(good, good.copy(protocol = 10), good.copy(version = "3.4.8"))) {
+        for (request in listOf(good, good.copy(protocol = 10), good.copy(version = "3.4.8"),
+            good.copy(protocol = 11, version = "3.5.0"), good.copy(version = "3.5.0"),
+            good.copy(protocol = 13, version = "3.6.0"))) {
             connected({ peer ->
                 val result = runCatching { FilePipe.receive(peer, target, box, { assertEquals(good, it); true }, silent) }
                 if (good == request) assertTrue(result.isFailure) else assertNull(result.getOrThrow())
@@ -121,6 +123,29 @@ class FilePipeTest {
             assertTrue(box.list().isEmpty())
             assertEquals(0, File(temp.root, "inbox").listFiles()!!.size)
         }
+    }
+
+    @Test fun compatibleFutureSenderCanAddOptionalMetadata() {
+        val bytes = "instrumental".toByteArray()
+        val request = offer(listOf(FileInfo("琴.wav", bytes.size.toLong()))).copy(version = "3.6.0")
+        val (_, result) = connected({ peer ->
+            FilePipe.receive(peer, target, box, { assertEquals(request, it); true }, silent)
+        }) { socket ->
+            val header = (Json.encodeToString(Offer.serializer(), request).dropLast(1) +
+                ""","optionalField":true}""").toByteArray()
+            val out = DataOutputStream(socket.getOutputStream())
+            out.writeInt(0x49424631)
+            out.writeInt(header.size)
+            out.write(header)
+            out.flush()
+            assertEquals(1, socket.getInputStream().read())
+            out.write(bytes)
+            out.write(java.security.MessageDigest.getInstance("SHA-256").digest(bytes))
+            out.flush()
+            assertEquals(7, socket.getInputStream().read())
+        }
+        assertEquals(Receipt(1, 0), result)
+        assertArrayEquals(bytes, box.content(box.list().single()).readBytes())
     }
 
     @Test fun namesCountsAndBytesAreBounded() {

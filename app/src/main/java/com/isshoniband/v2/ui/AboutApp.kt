@@ -17,17 +17,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.isshoniband.v2.BuildConfig
 import com.isshoniband.v2.R
-
-private const val REPOSITORY = "https://github.com/ChiacagoFengli/IsshoniBand"
+import com.isshoniband.v2.update.PROJECT_URL
+import com.isshoniband.v2.update.UpdateViewModel
 
 @Composable
 internal fun AboutApp(onLicenses: () -> Unit, onDismiss: () -> Unit) {
+    val updates = viewModel<UpdateViewModel>().updates
     val browser = LocalUriHandler.current
     val context = LocalContext.current
-    fun visit(suffix: String) {
-        runCatching { browser.openUri(REPOSITORY + suffix) }.onFailure {
+    fun open(url: String) {
+        runCatching { browser.openUri(url) }.onFailure {
             Toast.makeText(context, "无法打开链接，请检查浏览器。", Toast.LENGTH_SHORT).show()
         }
     }
@@ -40,17 +42,18 @@ internal fun AboutApp(onLicenses: () -> Unit, onDismiss: () -> Unit) {
             SupportingText("IsshoniBand  ·  v${BuildConfig.VERSION_NAME}")
         }
         Panel {
-            SettingRow("使用说明", onClick = { visit("#readme") })
+            SettingRow("使用说明", onClick = { open("$PROJECT_URL#readme") })
             PanelDivider()
-            SettingRow("检查更新", detail = "在 GitHub 查看发布版本", onClick = { visit("/releases") })
+            SettingRow("检查更新", onClick = updates::check)
             PanelDivider()
-            SettingRow("反馈问题", onClick = { visit("/issues") })
+            SettingRow("反馈问题", onClick = { open("$PROJECT_URL/issues") })
             PanelDivider()
-            SettingRow("项目主页", value = "GitHub", onClick = { visit("") })
+            SettingRow("项目主页", value = "GitHub", onClick = { open(PROJECT_URL) })
             PanelDivider()
             SettingRow("开源许可", onClick = onLicenses)
         }
     }
+    UpdatePrompt(updates, ::open)
 }
 
 @Composable

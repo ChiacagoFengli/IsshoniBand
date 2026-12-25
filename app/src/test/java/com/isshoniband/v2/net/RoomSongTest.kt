@@ -42,14 +42,16 @@ class RoomSongTest {
         return out.toByteArray()
     }
 
-    @Test fun sameVersionOnlyAndRevocationDoesNotDeleteOriginals() {
+    @Test fun protocolOnlyRequestsAndRevocationDoesNotDeleteOriginals() {
         val a = publish(true)
         val b = publish()
         assertEquals(a.port, b.port)
         assertArrayEquals(sender[0].readBytes(), request(a, a.request(0)))
         assertArrayEquals(sender[1].readBytes(), request(b, b.request(1), 1))
-        for (bad in listOf(b.request(0).replace(APP_VERSION, "3.4.4"),
-            b.request(0).replace(APP_VERSION, "3.4.5"), b.request(0).replace("/$PROTOCOL_VERSION/", "/10/"), b.request(0).replace(APP_VERSION, "3.4.8"),
+        assertEquals("GET/12 ${b.token}/1", b.request(1))
+        assertEquals("SONG/12 ${a.token}/0", a.request(0))
+        for (bad in listOf("GET/11/3.5.0 ${b.token}/0", "GET/12/3.5.1 ${b.token}/0",
+            "GET/10 ${b.token}/0", "GET/13 ${b.token}/0",
             b.request(0) + "/0", b.request(7), b.request(-1), FILE_REQUEST + sender[0].name,
             b.request(0).replace("GET/", "SONG/"))) {
             assertTrue(bad, runCatching { request(b, bad) }.isFailure)

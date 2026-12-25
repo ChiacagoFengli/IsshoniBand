@@ -229,7 +229,6 @@ fun LatencyTestDialog(onDismiss: () -> Unit) {
                                     SupportingText("双圈对应重拍。拍声比闪光晚就加，早就减。调整后听几拍再判断。")
                                 } else {
                                     Text("待应用  $draft ms", style = MaterialTheme.typography.headlineSmall)
-                                    SupportingText("点下方应用才会保存，直接关闭会放弃本次调整。")
                                 }
                                 Spacer(Modifier.height(8.dp))
                                 SupportingText("当前 $original ms" + (result?.let { "  ·  建议 ${it.offsetMs} ms" } ?: ""))
