@@ -10,6 +10,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -26,6 +27,11 @@ import com.isshoniband.v2.update.UpdateViewModel
 @Composable
 internal fun AboutApp(onLicenses: () -> Unit, onDismiss: () -> Unit) {
     val updates = viewModel<UpdateViewModel>().updates
+    val help = remember { mutableStateOf(false) }
+    if (help.value) {
+        HelpManual { help.value = false }
+        return
+    }
     val browser = LocalUriHandler.current
     val context = LocalContext.current
     fun open(url: String) {
@@ -42,7 +48,7 @@ internal fun AboutApp(onLicenses: () -> Unit, onDismiss: () -> Unit) {
             SupportingText("IsshoniBand  ·  v${BuildConfig.VERSION_NAME}")
         }
         Panel {
-            SettingRow("使用说明", onClick = { open("$PROJECT_URL#readme") })
+            SettingRow("使用说明", onClick = { help.value = true })
             PanelDivider()
             SettingRow("检查更新", onClick = updates::check)
             PanelDivider()
@@ -60,7 +66,9 @@ internal fun AboutApp(onLicenses: () -> Unit, onDismiss: () -> Unit) {
 internal fun DependencyLicenses(onDismiss: () -> Unit) {
     val assets = LocalContext.current.assets
     val notes = remember(assets) {
-        assets.open("third-party-notices.txt").bufferedReader().use { it.readText() }
+        listOf("third-party-notices.txt", "gp/LICENSE", "gp/Bravura-OFL.txt").joinToString("\n\n") {
+            assets.open(it).bufferedReader().use { reader -> reader.readText() }
+        }
     }
     SettingsSheet("开源许可", onDismiss, closeLabel = "返回") {
         SectionLabel("第三方组件")

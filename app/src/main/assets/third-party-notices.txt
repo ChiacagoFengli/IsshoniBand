@@ -1,3 +1,9 @@
+GP 乐谱使用 alphaTab 1.9.0（MPL 2.0）与 Bravura 乐谱字体（SIL OFL 1.1）。
+alphaTab © Daniel Kuschny and Contributors  ·  Bravura © Steinberg Media Technologies GmbH
+源码 https://github.com/CoderLine/alphaTab/tree/v1.9.0
+发行包 https://www.npmjs.com/package/@coderline/alphatab/v/1.9.0
+组件和字体均取自上述发行包，原许可全文附后。
+
 以下 AndroidX、Kotlin、JetBrains Annotations 和 Guava ListenableFuture 组件采用 Apache License 2.0。
 
 androidx.activity:activity-compose:1.9.3

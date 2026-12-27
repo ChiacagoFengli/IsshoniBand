@@ -140,6 +140,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
     override fun videoAudio(): VideoAudio? = localVideo.value?.audio
     internal fun currentFilePosition(video: IndependentVideo) = video.head(Clock.nowUs(), plan(), offsetUs())
     internal fun onRoomPlan(room: RoomPlan) {
+        watchGpEnd(room)
         val current = localVideo.value ?: return
         if (room.loop != null) linkVideo() else publishVideo(current.roomChanged(room))
     }
@@ -430,8 +431,37 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         reportTrack(grid)
     }
 
+    // A private score can give a solo metronome a finite timeline. It is never a member track.
+    private var gpEndUs = 0L
+    private var gpGrid: Pair<Double, Int>? = null
+    private var gpEndJob: Job? = null
+    internal fun setPracticeScoreLength(endUs: Long) {
+        if (!Session.state.value.personal || Session.controller.value !== this) return
+        val g = plan().grid
+        val key = g.effectiveBpm to g.beatsPerBar
+        if (endUs == gpEndUs && (endUs == 0L || key == gpGrid)) return
+        gpGrid = key
+        gpEndUs = endUs
+        if (!loaded) reportTrack()
+    }
+
+    private fun watchGpEnd(room: RoomPlan) {
+        gpEndJob?.cancel()
+        if (gpEndUs == 0L || loaded || !room.isPlaying || room.loop != null || !Session.state.value.personal) return
+        val end = gpEndUs
+        gpEndJob = imports.launch {
+            val deadline = room.startAtHostUs + end - room.positionUs
+            delay(((deadline - Clock.nowUs() + 999L) / 1000L).coerceAtLeast(1L))
+            if (Session.controller.value === this@RoomController && !loaded && gpEndUs == end)
+                Session.finishPersonalScore(room, end)
+        }
+    }
+
     private fun reportTrack(grid: Grid = plan().grid) {
-        val endUs = if (loaded) trackTiming.endUs(trackDurationUs) else 0L
+        if (gpGrid != (grid.effectiveBpm to grid.beatsPerBar)) gpEndUs = 0L
+        val endUs = if (loaded) trackTiming.endUs(trackDurationUs)
+            else if (Session.state.value.personal) gpEndUs else 0L
+        watchGpEnd(plan())
         val review = savedPoint?.correctionError(grid) != null
         Session.reportTrack(fileName, endUs, savedPoint != null && !review, review)
     }

@@ -517,6 +517,7 @@ object Session {
         if (next === before) return
         if (before.changedSong(next)) exchange?.clear() else exchange?.withdraw(true)
         _state.update { it.copy(bookmarks = next, playingEndUs = if (before.changedSong(next)) 0L else it.playingEndUs) }
+        if (before.changedSong(next) && _state.value.personal) _controller.value?.setPracticeScoreLength(0L)
         refreshPractice()
         if (server == null) return
         netScope?.launch {
@@ -714,7 +715,18 @@ object Session {
     fun play() {
         if (!isHost() || _controller.value?.loading == true) return
         val cur = _plan.value
-        if (!cur.isPlaying) startFrom(cur.positionUs, direct = false)
+        val state = _state.value
+        val scoreEnded = state.personal && _controller.value?.loaded == false && state.roomEndUs > 0L &&
+            cur.positionUs >= state.roomEndUs && state.practice == null
+        if (!cur.isPlaying) startFrom(if (scoreEnded) 0L else cur.positionUs, direct = false)
+    }
+
+    @Synchronized
+    internal fun finishPersonalScore(expected: RoomPlan, endUs: Long) {
+        val state = _state.value
+        if (!state.personal || _plan.value !== expected || !expected.isPlaying || expected.loop != null ||
+            _controller.value?.loaded != false || state.roomEndUs != endUs || endUs <= 0L) return
+        publish(PlanMath.planSeek(expected, endUs, epochCounter.incrementAndGet()))
     }
 
     private fun startFrom(targetUs: Long, direct: Boolean) {

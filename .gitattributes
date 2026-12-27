@@ -1,0 +1,6 @@
+# Keep the unmodified upstream distribution and font byte-identical across platforms.
+app/src/main/assets/gp/alphaTab.min.js -text -diff linguist-vendored
+app/src/main/assets/gp/LICENSE -text -whitespace
+app/src/main/assets/gp/Bravura-OFL.txt -text -whitespace
+app/src/main/assets/gp/Bravura.woff2 binary
+app/src/main/assets/help/*.webp binary

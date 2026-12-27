@@ -1,0 +1,159 @@
+// Run with Node, Playwright and its Chromium. GP_BROWSER_CHANNEL=msedge also works.
+// No network access, user files or songs are needed. Every test builds its own exercise.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright');
+const root = path.join(__dirname, '../app/src/main/assets/gp');
+const tab = require(path.join(root, 'alphaTab.min.js'));
+const origin = 'https://appassets.androidplatform.net/gp/';
+const mime = {
+    'index.html':'text/html', 'reader.js':'application/javascript',
+    'alphaTab.min.js':'application/javascript', 'parse.js':'application/javascript',
+    'Bravura.woff2':'font/woff2', source:'application/octet-stream'
+};
+
+function exercise(change = () => {}) {
+    const settings = new tab.Settings();
+    const input = new tab.importer.AlphaTexImporter();
+    const bars = Array(24).fill('0.6.4 0.6.4 0.6.4 0.6.4');
+    bars.fill('r.1', 7, 11);
+    input.initFromString('\\title "拍位练习" \\track "吉他" \\capo 2 \\tempo 120 ' +
+        bars.join(' | ') + ' \\track "贝斯" \\instrument 33 ' + Array(24).fill('r.1').join(' | '), settings);
+    const score = input.readScore();
+    score.masterBars[0].isRepeatStart = true;
+    score.stylesheet.perTrackMultiBarRest = new Set([0]);
+    score.masterBars[3].repeatCount = 2;
+    change(score);
+    return Buffer.from(new tab.exporter.Gp7Exporter().export(score, settings));
+}
+
+async function open(browser, file, test) {
+    const errors = [];
+    const page = await browser.newPage({
+        viewport:{width:410, height:614}, hasTouch:true, isMobile:true, locale:'zh-CN'
+    });
+    page.on('pageerror', e => errors.push(String(e)));
+    await page.route('**/*', route => {
+        const url = route.request().url();
+        const name = url.slice(origin.length);
+        if (!url.startsWith(origin) || !Object.hasOwn(mime, name)) {
+            errors.push('Unexpected resource ' + url);
+            return route.abort();
+        }
+        return route.fulfill({status:200, contentType:mime[name],
+            body:name === 'source' ? file : fs.readFileSync(path.join(root, name))});
+    });
+    await page.addInitScript(() => {
+        window.audioStarts = 0;
+        for (const name of ['AudioContext', 'webkitAudioContext']) {
+            const Audio = window[name];
+            if (Audio) window[name] = class extends Audio {
+                constructor(...args) { super(...args); window.audioStarts++; }
+            };
+        }
+    });
+    await page.goto(origin + 'index.html');
+    await page.evaluate(() => {
+        const channel = new MessageChannel();
+        window.events = [];
+        window.send = data => channel.port1.postMessage(JSON.stringify(data));
+        channel.port1.onmessage = e => {
+            const message = JSON.parse(e.data);
+            events.push(message);
+            if (message.type === 'hello') send({type:'load', track:0, profile:0, zoom:90});
+        };
+        window.postMessage('gp-start', location.origin, [channel.port2]);
+    });
+    await page.waitForFunction(() => events.some(e => ['error','ready'].includes(e.type)), null, {timeout:25000});
+    const [score, failed] = await page.evaluate(() =>
+        ['score', 'error'].map(type => events.find(e => e.type === type)));
+    await test(page, score, failed);
+    assert.equal(await page.evaluate(() => audioStarts + document.querySelectorAll('audio, video').length), 0);
+    assert.deepEqual(errors, []);
+    await page.close();
+}
+
+async function frame(page, bar, beat = 0) {
+    await page.evaluate(data => send(data), {type:'frame', bar, beat, follow:true, resume:true});
+    const line = page.locator('#line');
+    await line.waitFor({state:bar < 0 ? 'hidden' : 'visible', timeout:3000});
+    if (bar < 0) return;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    const [highlight, marker] = await Promise.all([page.locator('#area').boundingBox(), line.boundingBox()]);
+    assert(highlight && marker && marker.x > highlight.x - 3 && marker.x < highlight.x + highlight.width);
+    assert(marker.y + marker.height > 0 && marker.y < page.viewportSize().height);
+    return marker;
+}
+
+async function checkReader(page, score, failed) {
+    assert(!failed, failed?.message);
+    assert.equal(score.bpm, 120);
+    assert.equal(score.bars.length, 24);
+    assert.deepEqual(score.bars[0], [4,4,1,0,0]);
+    assert.deepEqual(score.bars[3], [4,4,0,2,0]);
+    assert(score.bars.every(b => b[4] === 0));
+    assert.equal(score.tempoChange, false);
+    assert.equal(score.tracks[0].name,'吉他');
+    assert.equal(score.tracks[0].tuning, 'E2 A2 D3 G3 B3 E4');
+    assert.match(score.tracks[0].detail,/变调夹 2 品/);
+    assert(!score.tracks[0].active.includes(7));
+    assert.deepEqual(score.tracks[1].active, []);
+    const first = await frame(page, 1, 2);
+    await frame(page, -1);
+    const after = await frame(page, 1, 2);
+    assert(Math.abs(first.x - after.x) < 1);
+    await page.touchscreen.tap(after.x + 1, after.y + after.height * .4);
+    await page.waitForFunction(() => events.some(e => e.type === 'tap'));
+    const tap = await page.evaluate(() => events.find(e => e.type === 'tap'));
+    assert.equal(tap.bar, 1);
+    assert.equal(tap.beat, 2);
+    await frame(page, 7);
+    await frame(page, 8, 3);
+    await frame(page, 10, 1);
+    await frame(page, 20);
+    assert(await page.evaluate(() => scrollY > 0));
+    await frame(page, 0);
+    await page.setViewportSize({width:720, height:360});
+    await page.waitForFunction(() => events.filter(e => e.type === 'ready').length > 1);
+    await frame(page, 19, 2);
+    for (const [track, profile, zoom] of [[1,0,110], [0,1,55], [0,2,180]]) {
+        const count = await page.evaluate(() => events.filter(e => e.type === 'ready').length);
+        await page.evaluate(data => send(data), {type:'render', track, profile, zoom});
+        await page.waitForFunction(({count, track}) => {
+            const ready = events.filter(e => e.type === 'ready');
+            return ready.length > count && ready.at(-1).track === track;
+        }, {count, track}, {timeout:5000});
+        await frame(page, 6, 1);
+    }
+    assert(!await page.evaluate(() => events.some(e => ['noBounds','error'].includes(e.type))));
+}
+
+async function main() {
+    const browser = await chromium.launch({channel:process.env.GP_BROWSER_CHANNEL, headless:true});
+    try {
+        await open(browser, exercise(), checkReader);
+        await open(browser, exercise(s => {
+            s.masterBars[5].tempoAutomations.push(tab.model.Automation.buildTempoAutomation(false, 0, 132, 2));
+            s.masterBars[3].alternateEndings = 1;
+        }), (_, score) => {
+            assert(score.tempoChange);
+            assert.equal(score.bars[3][4], 1);
+        });
+        await open(browser, exercise(s => {
+            s.masterBars[0].isAnacrusis = true;
+            s.masterBars[1].timeSignatureNumerator = 3;
+        }), (_, score) => {
+            assert.equal(score.bars[0][4], 1);
+            assert.equal(score.bars[1][0], 3);
+        });
+        await open(browser, Buffer.from('PK\u0003\u0004invalid file'), (_, score, failed) => {
+            assert(!score && failed?.message);
+        });
+        console.log('GP reader passed: bars, repeat, rests, cursor, zoom, rotation, tracks, silent mode, invalid file');
+    } finally {
+        await browser.close();
+    }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

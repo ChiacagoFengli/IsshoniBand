@@ -266,7 +266,7 @@ internal fun StepKeys(grid: Grid, forward: Boolean, move: (BackStep, Boolean) ->
 }
 
 @Composable
-private fun StepGroup(
+internal fun StepGroup(
     grid: Grid, forward: Boolean, move: (BackStep, Boolean) -> Unit, color: Color,
     width: Dp, enabled: Boolean, large: Boolean? = null, scope: String = "", iconScale: Float = 1f
 ) {

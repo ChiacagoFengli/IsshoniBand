@@ -146,12 +146,13 @@ internal fun LibraryScreen(transfer: LibraryExchange, startWithFiles: Boolean, o
         }
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.padding(vertical = 6.dp)) {
-                Choices(listOf("曲目", "本机分轨"), tab) { tab = it }
+                Choices(listOf("曲目", "本机分轨", "GP 乐谱"), tab) { tab = it }
             }
             StableLoadingLine(transfer.busy)
             if (transfer.notice.isNotEmpty()) Notice(transfer.notice, error = transfer.failed)
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 if (tab == 0) SongShelf(store, transfer = transfer)
+                else if (tab == 2) GpLibraryPage(enabled = !transfer.busy)
                 else androidx.compose.runtime.key(transfer.revision) { TrackBrowser(readOnly = transfer.busy) }
             }
         }

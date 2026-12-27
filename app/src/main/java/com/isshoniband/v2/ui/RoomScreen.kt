@@ -121,6 +121,8 @@ fun RoomScreen(state: SessionState, context: Context) {
         }
     }
     val songId = state.bookmarks.songId
+    val gpDesk = remember(ctrl, songId) { GpDesk(context, ctrl, songId) }
+    GpWindows(gpDesk, state)
     val roomKey = if (isHost) null else songId
     fun canPick() = Session.controller.value === ctrl && Session.canPickTrack(songId) && !ctrl.loading
     var panel by remember(ctrl, roomKey) { mutableStateOf<RoomPanel?>(null) }
@@ -225,9 +227,22 @@ fun RoomScreen(state: SessionState, context: Context) {
     if (showingScore && video != null) {
         val detached by ctrl.videoPlayback.collectAsState()
         val local = detached
-        val exit = {
+        var confirmSync by remember(video, songId) { mutableStateOf(false) }
+        val leaveVideo = {
             ctrl.linkVideo()
             showingScore = false
+        }
+        val exit: () -> Unit = {
+            if (local?.mode == VideoMode.FREE || (local?.diff ?: 0L) != 0L) confirmSync = true
+            else leaveVideo()
+        }
+        if (confirmSync && local != null) {
+            AlertDialog(onDismissRequest = { confirmSync = false },
+                title = { Text("退出视频并恢复同步？") },
+                text = { Text(if (local.mode == VideoMode.FREE) "本机视频将结束自由播放，声音重新跟随房间。"
+                    else "本机视频的临时拍差将清除。原来的乐谱定位会保留。") },
+                confirmButton = { TextButton(onClick = leaveVideo) { Text("恢复同步并退出") } },
+                dismissButton = { TextButton(onClick = { confirmSync = false }) { Text("继续看视频") } })
         }
         val changeMode: (VideoMode) -> Unit = { mode ->
             val error = ctrl.changeVideoMode(mode)
@@ -344,6 +359,7 @@ fun RoomScreen(state: SessionState, context: Context) {
                         onScore = { showingScore = true }) {
                         panel = RoomPanel.TRACK
                     }
+                    GpRoomButton(gpDesk)
                     settings()
                     if (!state.personal) MembersPanel(state)
                 }

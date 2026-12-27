@@ -1,0 +1,41 @@
+package com.isshoniband.v2.ui
+
+import java.io.File
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
+import org.junit.Assert.*
+import org.junit.Test
+
+class HelpTopicsTest {
+    private val assets = File("src/main/assets/help")
+    private val topics = Json.decodeFromString<List<HelpTopic>>(assets.resolve("topics.json").readText())
+
+    @Test fun manualIsSelfContained() {
+        val ids = topics.map { it.id }.toSet()
+        assertEquals(ids.size, topics.size)
+        assertTrue(ids.containsAll(listOf("start", "gp", "gprepeat", "rescue", "delay", "update")))
+        assertEquals(8, topics.groupBy { it.group }.size)
+        topics.forEach { t ->
+            assertTrue(t.id, t.title.isNotBlank() && t.entry.isNotBlank() && t.caption.isNotBlank())
+            assertTrue(t.id, t.steps.size >= 2 && t.steps.none(String::isBlank) && t.tip.isNotBlank())
+            assertTrue(t.id, t.related.isNotEmpty() && t.id !in t.related && ids.containsAll(t.related))
+            val points = guidePoints(t.art)
+            assertTrue(t.id, points.size in 1..3 && points.all { it.x in 1..99 && it.y in 1..99 && it.label.isNotBlank() })
+            assertTrue(t.id, guideLegend(points).contains("①"))
+            val pic = assets.resolve(t.art + ".webp")
+            assertTrue(t.id, pic.length() > 100)
+            val header = pic.inputStream().use { stream -> ByteArray(12).also { stream.read(it) } }
+            assertEquals("WEBP", String(header, 8, 4, Charsets.US_ASCII))
+        }
+    }
+
+    @Test fun searchFindsFirstActionForCommonQuestions() {
+        mapOf("视频慢一拍" to "rescue", "慢1拍" to "rescue", "没有声音" to "sound",
+            "没声音" to "sound", "第二遍" to "gprepeat", "gp 谱 导入" to "gp",
+            "0 ms" to "delay", "选分轨" to "openpart", "下载更新" to "update",
+            "双指下滑" to "gesture", "GP 定位" to "gpanchor", "两点校正" to "drift"
+        ).forEach { (query, id) -> assertEquals(query, id, topics.searchHelp(query).firstOrNull()?.id) }
+        assertEquals(topics, topics.searchHelp(" "))
+        assertTrue(topics.searchHelp("zzzzzzz").isEmpty())
+    }
+}

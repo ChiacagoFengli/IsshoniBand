@@ -67,7 +67,7 @@ internal fun DeviceControls(
             title = { Text("延迟补偿") },
             text = {
                 SupportingText(
-                    "系统已经补偿了一部分延迟。如果耳机里的拍声还是比大家慢，就把数值调大。换耳机后可以重新测。"
+                    "应用会参考系统报告的播放时间。和外放合拍时保持 0 即可。耳机里仍偏晚时，再试着调大补偿。"
                 )
             },
             confirmButton = { TextButton(colors = textActionColors(), onClick = { showInfo = false }) { Text("知道了") } }
