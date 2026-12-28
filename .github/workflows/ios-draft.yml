@@ -1,0 +1,33 @@
+name: iOS draft checks
+on:
+  push:
+    branches: [dev/ios-3.5.3]
+    paths:
+      - 'iOS/**'
+      - '.github/workflows/ios-draft.yml'
+      - 'app/src/main/assets/gp/**'
+      - 'app/src/main/assets/help/**'
+permissions:
+  contents: read
+concurrency:
+  group: ios-draft-353
+  cancel-in-progress: true
+
+jobs:
+  simulator:
+    runs-on: macos-15
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Compile and run simulator checks
+        run: bash iOS/Tools/test-simulator.sh
+      - name: Collect test records
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ios-simulator-report
+          path: iOS/Report
+          retention-days: 5
+          if-no-files-found: warn
