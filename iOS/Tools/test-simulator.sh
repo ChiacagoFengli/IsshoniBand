@@ -3,7 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p Report
+if [[ -d /Applications/Xcode_26.3.app ]]; then
+  export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+fi
 xcodebuild -version
+xcrun clang -std=c11 -Wall -Wextra -Werror Tools/MixerTests.c IsshoniBand/Audio/Mixer.c -o "${RUNNER_TEMP:-/tmp}/mixer-test"
+"${RUNNER_TEMP:-/tmp}/mixer-test"
 device=$(xcrun simctl list -j devices available | python3 -c '
 import json,sys
 runs=json.load(sys.stdin)["devices"]
