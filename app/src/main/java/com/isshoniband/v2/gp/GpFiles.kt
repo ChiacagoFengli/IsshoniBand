@@ -71,10 +71,18 @@ internal fun validateGp(file: File) {
 @Serializable
 internal data class GpFile(
     val id: String, val name: String, val bytes: Long,
-    val meter: Int = 0, val bpmCenti: Int = 0, val beats: Int = 0
+    val meter: Int = 0, val bpmCenti: Int = 0, val beats: Double = 0.0, val visits: Int = 0
 ) {
-    fun grid() = if (meter in 2..4 && bpmCenti in 3000..32500 && beats in 1..32768)
+    fun grid() = if (meter in 1..4 && bpmCenti in 3000..32500 && beats > 0 && beats <= 8192 * 255 * 4)
         com.isshoniband.v2.sync.Grid(beatsPerBar = meter).withAutoTempo(bpmCenti) else null
+
+    // Used to restore solo practice before the reader opens. Legacy files only
+    // cached whole regular bars. A variable score always has an explicit visit count.
+    fun matches(anchor: GpAlignment): Boolean {
+        if (grid() == null || anchor.offset < -9999 * anchor.meter || !(anchor.offset < beats)) return false
+        if (meter == 1) return anchor.visit in 0 until visits && anchor.beat in 0..254
+        return anchor.meter == meter && anchor.visit in 0 until (beats / meter).toInt() && anchor.beat in 0 until meter
+    }
 }
 
 @Serializable
@@ -205,8 +213,12 @@ internal class GpFiles(context: Context) {
     /** Called only after the parser AND first layout succeeded. Never overwrite an existing document. */
     fun accept(source: GpSource, chart: GpChart? = null): GpSource {
         val course = chart?.course()
-        val metadata = if (course != null && course.warning == null) source.info.copy(meter = course.meter,
-            bpmCenti = kotlin.math.round(chart.bpm * 100).toInt(), beats = course.length) else source.info
+        val metadata = when {
+            course == null -> source.info
+            course.warning != null -> source.info.copy(meter = 0, bpmCenti = 0, beats = 0.0, visits = 0)
+            else -> source.info.copy(meter = course.meter, bpmCenti = kotlin.math.round(chart.bpm * 100).toInt(),
+                beats = course.length, visits = course.order.size)
+        }
         if (!source.pending && source.info != metadata) {
             prefs.edit().putString("file." + source.info.id, json.encodeToString(metadata)).apply()
             return source.copy(info = metadata)

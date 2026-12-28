@@ -49,10 +49,19 @@ onmessage = function (event) {
             }
         }
         if (units > 120000) { postMessage({error:'这份谱的内容太多，请分段导出。'}); return; }
-        // Some legacy files do not flag an incomplete first bar as a pickup.
-        const irregular = bars.map((bar, i) => written[i] > 0 &&
-            Math.abs(written[i] - bar.calculateDuration(false)) > 2);
-        postMessage({ score:alphaTab.model.JsonConverter.scoreToJsObject(score), irregular });
+        // A sparse voice can end before the bar line. The gap is still time in
+        // the score. Only an explicit pickup or a shorter clock span shortens it.
+        const ticks = bars.map((bar, i) => {
+            const nominal = bar.calculateDuration(false);
+            const next = bars[i + 1];
+            const span = next ? next.start - bar.start : nominal;
+            const duration = bar.isAnacrusis ? bar.calculateDuration() : span;
+            if (!Number.isFinite(duration) || duration <= 0) return 0;
+            // If a voice spills across the next bar, the order is ambiguous.
+            if (written[i] > duration + 2) return -1;
+            return Math.round(duration);
+        });
+        postMessage({ score:alphaTab.model.JsonConverter.scoreToJsObject(score), ticks });
     } catch (_) {
         postMessage({error:'无法读取这份 GP 谱，请检查文件是否完整或换个版本导出。'});
     }

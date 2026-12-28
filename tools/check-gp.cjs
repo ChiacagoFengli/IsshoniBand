@@ -29,6 +29,19 @@ function exercise(change = () => {}) {
     return Buffer.from(new tab.exporter.Gp7Exporter().export(score, settings));
 }
 
+function changingMeter() {
+    const settings = new tab.Settings();
+    const input = new tab.importer.AlphaTexImporter();
+    input.initFromString('\\title "变拍练习" \\track "拍位" \\tempo 120 ' +
+        '\\ts 4 4 0.6.8 | \\ts 3 4 0.6.4 0.6.4 0.6.4 | \\ts 6 8 ' +
+        Array(6).fill('0.6.8').join(' ') + ' | \\ts 7 8 r.2 r.4 r.8 | \\ts 4 4 0.6.4 | r.1', settings);
+    const score = input.readScore();
+    score.masterBars[0].isAnacrusis = true;
+    score.masterBars[1].isRepeatStart = true;
+    score.masterBars[2].repeatCount = 2;
+    return Buffer.from(new tab.exporter.Gp7Exporter().export(score, settings));
+}
+
 async function open(browser, file, test) {
     const errors = [];
     const page = await browser.newPage({
@@ -139,19 +152,41 @@ async function main() {
             s.masterBars[3].alternateEndings = 1;
         }), (_, score) => {
             assert(score.tempoChange);
-            assert.equal(score.bars[3][4], 1);
+            assert.equal(score.tempoBar, 6);
+            assert.equal(score.bars[3][4], 5);
         });
         await open(browser, exercise(s => {
             s.masterBars[0].isAnacrusis = true;
             s.masterBars[1].timeSignatureNumerator = 3;
         }), (_, score) => {
-            assert.equal(score.bars[0][4], 1);
+            assert.equal(score.bars[0][4], 0);
             assert.equal(score.bars[1][0], 3);
+            assert.equal(score.bars[1][4], 6); // four written quarters cross a 3/4 bar line
+        });
+        await open(browser, changingMeter(), async (page, score, failed) => {
+            assert(!failed, failed?.message);
+            assert.deepEqual(score.ticks, [480, 2880, 2880, 3360, 3840, 3840]);
+            assert.deepEqual(score.numbers, ['弱起', '1', '2', '3', '4', '5']);
+            assert(score.bars.every(b => b[4] === 0));
+            assert(!score.tempoChange);
+            assert.equal(score.bars[1][2], 1);
+            assert.equal(score.bars[2][3], 2);
+            await frame(page, 0, .49);
+            for (let n = 0; n < 6; n++) {
+                const mark = await frame(page, 2, n * .5);
+                await page.touchscreen.tap(mark.x + 1, mark.y + mark.height * .4);
+                await page.waitForFunction(i => events.filter(e => e.type === 'tap').length > i, n, {timeout:3000});
+                const tap = await page.evaluate(() => events.filter(e => e.type === 'tap').at(-1));
+                assert.deepEqual([tap.bar, tap.beat], [2, n]);
+            }
+            await frame(page, 3, 3.45);
+            await frame(page, 4, 3.9); // a sparse bar still spans four beats
+            assert(!await page.evaluate(() => events.some(e => ['noBounds','error'].includes(e.type))));
         });
         await open(browser, Buffer.from('PK\u0003\u0004invalid file'), (_, score, failed) => {
             assert(!score && failed?.message);
         });
-        console.log('GP reader passed: bars, repeat, rests, cursor, zoom, rotation, tracks, silent mode, invalid file');
+        console.log('GP reader passed: bars, mixed meter, pickup, sparse tails, 6/8 taps, repeat, rests, cursor, zoom, rotation, tracks, silent mode, invalid file');
     } finally {
         await browser.close();
     }

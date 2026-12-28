@@ -21,7 +21,7 @@ import com.isshoniband.v2.sync.SessionState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-internal fun Grid.gpSummary() = tempoLabel.removeSuffix(".00") + " BPM · " + beatsPerBar + "/4"
+internal fun Grid.gpSummary() = tempoLabel.removeSuffix(".00") + " BPM · " + if (singleBeat) "连续拍" else "$beatsPerBar/4"
 
 internal data class GpDocument(
     val source: GpSource, val chart: GpChart, val course: GpCourse, val alignment: GpAlignment?
@@ -106,8 +106,7 @@ internal class GpDesk(context: Context, val controller: RoomController?, private
         val length = when {
             anchor == null || item == null || grid.effectiveBpm != anchor.tempo || grid.beatsPerBar != anchor.meter -> 0L
             doc != null && anchor.fits(grid, doc.course) -> doc.course.endUs(grid, anchor.offset)
-            doc == null && item.grid() != null && item.meter == anchor.meter && anchor.offset in (-9999 * item.meter) until item.beats &&
-                anchor.visit in 0 until item.beats / item.meter && anchor.beat in 0 until item.meter ->
+            doc == null && item.matches(anchor) ->
                 kotlin.math.ceil((item.beats - anchor.offset) * grid.beatUs).toLong()
             else -> 0L
         }

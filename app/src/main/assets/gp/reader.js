@@ -12,14 +12,19 @@
         if (worker) { worker.terminate(); worker = null; }
         send({ type:'error', message: reason });
     }
-    function summary(doc, irregular) {
-        let tempoChange = false;
+    function summary(doc, ticks) {
+        let tempoBar = 0;
+        function changedAt(index) {
+            if (!tempoBar || index + 1 < tempoBar) tempoBar = index + 1;
+        }
         const bars = doc.masterBars.map((m, i) => {
-            if (m.tempoAutomations && m.tempoAutomations.some(a => Math.abs(a.value - doc.tempo) > 0.01)) tempoChange = true;
-            const odd = irregular[i] || m.isFreeTime || m.isAnacrusis || (m.fermata && m.fermata.size) ||
-                (m.directions && m.directions.size) || m.alternateEndings > 0;
+            if (m.tempoAutomations && m.tempoAutomations.some(a => Math.abs(a.value - doc.tempo) > 0.01)) changedAt(i);
+            // A non-zero reason is displayed only in score settings. See GpChart.
+            const reason = m.isFreeTime ? 2 : m.fermata && m.fermata.size ? 3 :
+                m.directions && m.directions.size ? 4 : m.alternateEndings > 0 ? 5 :
+                ticks[i] < 0 ? 6 : ticks[i] > 0 ? 0 : 1;
             return [m.timeSignatureNumerator, m.timeSignatureDenominator, m.isRepeatStart ? 1 : 0,
-                m.repeatCount || 0, odd ? 1 : 0];
+                m.repeatCount || 0, reason];
         });
         const tracks = doc.tracks.map((track, i) => {
             const staff = track.staves[0];
@@ -28,7 +33,7 @@
                 if (v.beats.some(b => b.notes.length > 0 || !b.isRest && !b.isEmpty)) used.add(bar.index);
                 for (const b of v.beats) {
                     if (b.automations && b.automations.some(a => a.type === alphaTab.model.AutomationType.Tempo &&
-                        Math.abs(a.value - doc.tempo) > 0.01)) tempoChange = true;
+                        Math.abs(a.value - doc.tempo) > 0.01)) changedAt(bar.index);
                 }
             }
             const count = staff.tuning ? staff.tuning.length : 0;
@@ -45,7 +50,12 @@
                 active: Array.from(used).sort((a,b) => a-b)
             };
         });
-        return { type:'score', bpm: Number(doc.tempo) || 0, tempoChange, bars, tracks };
+        // alphaTab leaves the pickup unnumbered and starts bar 1 after it.
+        // Keep display text separate from the zero-based lookup index.
+        const numbers = doc.masterBars.map((m, i) =>
+            (m.barNumberText || (m.isAnacrusis ? '弱起' : String(i + 1))).replace(/[\x00-\x1f]/g, '').trim().slice(0,16)
+            || String(i + 1));
+        return { type:'score', bpm: Number(doc.tempo) || 0, tempoChange:tempoBar > 0, tempoBar, bars, ticks, numbers, tracks };
     }
     function pageScale() {
         return Math.min(1,Math.max(.6,(window.innerHeight-16)/207));
@@ -77,7 +87,7 @@
         api.updateSettings();
         api.renderScore(score,[selected]);
     }
-    function loaded(result, initial, irregular) {
+    function loaded(result, initial, ticks) {
         try {
             const settings = new alphaTab.Settings();
             settings.core.engine = 'html5';
@@ -94,7 +104,7 @@
             score = alphaTab.model.JsonConverter.jsObjectToScore(result, settings);
             // Every printed bar needs its own hit area, including consecutive rests.
             if (score.stylesheet) score.stylesheet.perTrackMultiBarRest = null;
-            meta = summary(score, irregular);
+            meta = summary(score, ticks);
             api = new alphaTab.AlphaTabApi(scoreBox,settings);
             api.error.on(() => fail('无法绘制这份谱，请重试或换一份文件。'));
             let first = true;
@@ -138,7 +148,7 @@
         worker.onmessage = e => {
             worker.terminate(); worker = null;
             if (e.data.error) fail(e.data.error);
-            else loaded(e.data.score, initial, e.data.irregular);
+            else loaded(e.data.score, initial, e.data.ticks);
         };
         worker.postMessage(bytes,[bytes]);
     }
@@ -146,7 +156,7 @@
     // Sparse notes, tied notes and a whole bar of rests still occupy their full written time.
     function anchors(box) {
         const end = box.visualBounds.x + box.visualBounds.w;
-        const count = meta.bars[box.index][0];
+        const count = meta.ticks[box.index] / 960;
         const points = new Map();
         for (const bar of box.bars) for (const b of bar.beats) {
             const pos = b.beat.displayStart / 960;
@@ -207,8 +217,10 @@
             const r=box.realBounds;
             if(x<r.x || y<r.y || x>r.x+r.w || y>r.y+r.h) continue;
             let beat=0, dist=Infinity;
-            for(let b=0;b<Math.min(32,meta.bars[i][0]);b++){
-                const d=Math.abs(xAt(box,b)-x);
+            // Frames use quarter notes. Taps select the original printed beat.
+            const unit = 3840 / meta.bars[i][1];
+            for(let b=0;b<meta.bars[i][0] && b*unit<meta.ticks[i];b++){
+                const d=Math.abs(xAt(box,b*unit/960)-x);
                 if(d<dist){ dist=d; beat=b; }
             }
             send({type:'tap',bar:i,beat:beat});return;

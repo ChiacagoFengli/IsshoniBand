@@ -23,7 +23,7 @@ internal fun GpMenus(r: GpReading, state: SessionState?, plan: RoomPlan) {
                 for ((i, t) in doc.chart.tracks.withIndex()) {
                     if (i != 0) PanelDivider(16.dp)
                     val first = t.active.firstOrNull()
-                    val hint = if (first == null) "空声部" else "第 ${first + 1} 小节开始"
+                    val hint = if (first == null) "空声部" else "${doc.course.title(first)}开始"
                     SettingRow("${i + 1}　${t.name}", detail = "${t.detail} · $hint",
                         selected = r.view.track == i, value = if (r.view.track == i) "已选" else "") {
                         r.options(r.view.copy(track = i))
@@ -52,7 +52,7 @@ internal fun GpMenus(r: GpReading, state: SessionState?, plan: RoomPlan) {
                     val point = doc.alignment
                     SettingRow("乐谱定位", Symbol.Align, value = if (r.aligned) "已对齐" else "待核对",
                         detail = if (plan.isPlaying) "暂停后可改" else if (point == null) "在谱面点选要对齐的那一拍"
-                            else doc.course.at((point.visit * doc.course.meter + point.beat).toDouble())?.label().orEmpty(),
+                            else doc.course.point(point.visit, point.beat)?.let(doc.course::at)?.label().orEmpty(),
                         enabled = !plan.isPlaying, onClick = r::alignAt)
                 }
             }
@@ -75,13 +75,13 @@ internal fun GpMenus(r: GpReading, state: SessionState?, plan: RoomPlan) {
                         else "调弦（低到高）  " + track.tuning)
                 }
             }
-            if (r.manual.isNotEmpty()) Notice(r.manual + "，可切换声部和手动翻页。")
+            if (r.manual.isNotEmpty()) SupportingText("手动看谱 · " + r.manual)
             if (track.active.isEmpty()) Notice("当前声部没有音符，可换一个声部。")
             if (r.canNavigate) {
                 SectionLabel("演奏顺序 · ${doc.course.order.size} 小节")
                 Panel(inset = 14.dp) {
                     Text(orderText(doc.course), style = MaterialTheme.typography.bodyMedium)
-                    SupportingText("${doc.course.meter}/4 · 原谱 ${r.gridForScore().tempoLabel} BPM")
+                    SupportingText("原谱 " + r.gridForScore().gpSummary())
                 }
             }
         }
@@ -94,10 +94,12 @@ private fun orderText(course: GpCourse): String {
     val runs = mutableListOf<String>()
     var start = course.order.first()
     var end = start
-    fun append() { runs.add(if (start == end) "${start + 1}" else "${start + 1} 至 ${end + 1}") }
+    fun append() {
+        runs.add(if (start == end) course.number(start) else "${course.number(start)} 至 ${course.number(end)}")
+    }
     for (i in 1 until course.order.size) {
         val n = course.order[i]
-        if (n != end + 1) {
+        if (n != end + 1 || course.number(end) == "弱起" || course.number(n) == "弱起") {
             append()
             if (runs.size >= 24) return runs.joinToString(" → ") + " …"
             start = n
@@ -113,19 +115,23 @@ private fun GpLocation(r: GpReading, doc: GpDocument, state: SessionState?, plan
     val selectOnly = r.pane == GpPane.Locate
     val visits = doc.course.visits.getValue(r.pickedBar)
     val saved = doc.alignment ?: r.desk.suggested(doc.source.info.id)
-    val roomIndex = saved?.let { it.visit * it.meter + it.beat - it.offset }?.coerceAtLeast(0) ?: 0
-    val meter = doc.course.meter
-    var roomBar by remember { mutableStateOf((roomIndex / meter + 1).toString()) }
-    var roomBeat by remember { mutableStateOf((roomIndex % meter + 1).toString()) }
+    val roomIndex = saved?.let { a ->
+        doc.course.point(a.visit, a.beat)?.let { (it - a.offset).roundToInt().coerceAtLeast(0) }
+    } ?: 0
     val canAdopt = state?.personal == true && r.desk.controller?.loaded == false && state.practice == null
     val original = r.gridForScore()
-    val timeDiffers = original.effectiveBpm != plan.grid.effectiveBpm || plan.grid.beatsPerBar != meter
+    val continuous = doc.course.continuous
+    val compatible = doc.course.accepts(plan.grid.beatsPerBar)
+    val timeDiffers = original.effectiveBpm != plan.grid.effectiveBpm || !compatible
     var adopt by remember(canAdopt, timeDiffers) { mutableStateOf(canAdopt && timeDiffers) }
-    val enabled = !plan.isPlaying && (adopt || plan.grid.beatsPerBar == meter)
+    val meter = if (adopt && !continuous) doc.course.meter else plan.grid.beatsPerBar
+    var roomBar by remember(meter) { mutableStateOf((roomIndex / meter + 1).toString()) }
+    var roomBeat by remember(meter) { mutableStateOf((roomIndex % meter + 1).toString()) }
+    val enabled = !plan.isPlaying && (adopt || compatible)
     SettingsSheet(if (selectOnly) "选择遍次" else "乐谱定位", close, closeLabel = "返回") {
         SectionLabel("谱面位置")
         Panel(inset = 14.dp) {
-            Text("第 ${r.pickedBar + 1} 小节 · 第 ${r.pickedBeat + 1} 拍", style = MaterialTheme.typography.titleLarge)
+            Text("${doc.course.title(r.pickedBar)} · 第 ${r.pickedBeat + 1} 拍", style = MaterialTheme.typography.titleLarge)
             if (visits.size > 1) {
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -145,16 +151,16 @@ private fun GpLocation(r: GpReading, doc: GpDocument, state: SessionState?, plan
         Panel(inset = 14.dp) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(value = roomBar, onValueChange = { v -> roomBar = v.filter(Char::isDigit).take(4) },
-                    singleLine = true, label = { Text("小节") }, modifier = Modifier.weight(1f),
+                    singleLine = true, label = { Text(if (meter == 1) "第几拍" else "小节") }, modifier = Modifier.weight(1f),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                OutlinedTextField(value = roomBeat, onValueChange = { v -> roomBeat = v.filter(Char::isDigit).take(1) },
+                if (meter > 1) OutlinedTextField(value = roomBeat, onValueChange = { v -> roomBeat = v.filter(Char::isDigit).take(2) },
                     singleLine = true, label = { Text("拍") }, modifier = Modifier.weight(1f),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
             }
             Spacer(Modifier.height(10.dp))
-            Text("原谱  ${original.tempoLabel} BPM · 每小节 $meter 拍")
+            Text("原谱  ${original.tempoLabel} BPM · " + if (continuous) "四分音符算 1 拍" else original.meterLabel)
             Text("房间  ${plan.grid.tempoLabel} BPM · ${plan.grid.meterLabel}")
-            if (canAdopt && timeDiffers) SwitchLine("个人练习采用原谱速度和拍数", adopt) { adopt = it }
+            if (canAdopt && timeDiffers) SwitchLine(if (continuous) "个人练习采用原谱速度" else "个人练习采用原谱速度和拍数", adopt) { adopt = it }
             if (!enabled) Notice("请先暂停并在编排中核对每小节拍数", true)
             else if (!adopt && timeDiffers) SupportingText("跟随房间速度，原谱和伴奏文件保持原样。")
             SupportingText("请核对前奏、反复和副歌顺序。换声部时定位不变。")

@@ -675,7 +675,7 @@ private fun RoomSettings(
             val anchor = gp.document?.alignment ?: gp.suggested(score.id)
             val valid = anchor != null && anchor.tempo == grid.effectiveBpm && anchor.meter == grid.beatsPerBar
             val warning = gp.document?.course?.warning
-            SettingRow("GP 乐谱定位", Symbol.Align, detail = warning ?: score.name,
+            SettingRow("GP 乐谱定位", Symbol.Align, detail = score.name,
                 value = if (warning != null) "手动" else if (valid) "已对齐" else "待核对",
                 enabled = !ctrl.loading && !plan.isPlaying,
                 onClick = { gp.openSelected(context, locate = true) })

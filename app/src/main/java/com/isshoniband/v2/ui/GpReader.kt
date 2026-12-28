@@ -156,7 +156,6 @@ private fun GpTools(r: GpReading) {
         PanelDivider()
         SettingRow("乐谱设置", Symbol.Sliders, value = r.view.zoom.toString() + "%") { r.pane = GpPane.Settings }
     }
-    if (r.manual.isNotEmpty()) Notice(r.manual + "，请手动翻谱。")
     if (track.active.isEmpty()) Notice("当前声部没有音符，可换一个声部。")
 }
 

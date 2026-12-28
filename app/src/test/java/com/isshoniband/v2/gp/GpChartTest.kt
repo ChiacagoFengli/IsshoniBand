@@ -20,7 +20,7 @@ class GpChartTest {
 
     @Test fun roomHasTwoBarIntroAndTwoVisits() {
         val offset = course.anchor(0, 0, 3, 1)!!
-        assertEquals(-8, offset)
+        assertEquals(-8.0, offset, 0.0)
         assertEquals(24_000_000L, course.endUs(grid, offset))
         val bars = listOf(-1, -1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5)
         repeat(48) { i ->
@@ -36,8 +36,8 @@ class GpChartTest {
 
     @Test fun pickThirdBeatOfSecondVisitAsFirstBeat() {
         val offset = course.anchor(4, 2, 1, 1)!!
-        assertEquals(18, offset)
-        assertEquals(GpPlace(0,2,2,2.0,4), course.at(offset.toDouble()))
+        assertEquals(18.0, offset, 0.0)
+        assertEquals(GpPlace(0,2,2,2.0,4), course.at(offset))
         assertEquals(11_000_000L, course.endUs(grid, offset))
         assertNull(course.anchor(10, 0, 1, 1))
         assertNull(course.anchor(3, 4, 1, 1))
@@ -58,16 +58,128 @@ class GpChartTest {
 
     @Test fun unreliableTimesNeverFollow() {
         for (bars in listOf(
-            listOf(bar(6, 8)), listOf(bar(3),bar()), listOf(bar(odd = 1)), listOf(bar(open = 1)),
+            listOf(bar(5, 7)), listOf(bar(odd = 1)), listOf(bar(open = 1)),
             listOf(bar(count = 99)), listOf(bar(open = 1),bar(open = 1),bar(count = 2)),
             List(500) { if (it == 499) bar(count = 32) else bar() }
         )) {
             val x = chart(bars).copy(tracks = listOf(track.copy(active = emptyList()))).course()
             assertNotNull(x.warning)
-            assertEquals(0L, x.endUs(grid, 0))
+            assertEquals(0L, x.endUs(grid, 0.0))
         }
         assertNotNull(chart().copy(tempoChange = true).course().warning)
         assertNotNull(chart().copy(bpm = Double.NaN).course().warning)
+    }
+
+    private fun variable(bars: List<List<Int>>, ticks: List<Int> = emptyList()) =
+        chart(bars).copy(ticks = ticks, tracks = listOf(track.copy(active = listOf(bars.lastIndex)))).course()
+
+    @Test fun sparseBarsStillUseTheFullDistanceBetweenBarLines() {
+        val c = variable(List(106) { bar() }, List(106) { 3840 })
+        assertNull(c.warning)
+        assertEquals(4, c.meter)
+        assertEquals(424.0, c.length, 0.0)
+        assertEquals(212_000_000L, c.endUs(grid, 0.0))
+        for (i in 0 until 106) {
+            assertEquals(i, c.at(i * 4 + 3.99)!!.bar)
+            assertEquals(i, c.at(i * 4.0)!!.bar)
+        }
+        assertNull(c.at(424.0))
+    }
+
+    @Test fun changingMeterKeepsStrictRoomClockAndPrintedBars() {
+        val c = variable(listOf(bar(), bar(3), bar(), bar(6, 8)))
+        assertNull(c.warning)
+        assertTrue(c.continuous)
+        assertEquals(7.0, c.start(2), 0.0)
+        assertEquals(14.0, c.length, 0.0)
+        assertEquals(1, c.at(6.999)!!.bar)
+        assertEquals(2, c.at(7.0)!!.bar)
+        assertEquals(13.5, c.point(3, 5)!!, 0.0)
+        assertEquals("4 小节 · 6 拍", c.at(13.5)!!.label())
+        assertNull(c.point(3, 6))
+        val offset = c.anchor(3, 1, 3, 4, 4)!!
+        assertEquals(.5, offset, 0.0)
+        assertTrue(GpAlignment(offset, 4, 120.0, 3, 1).fits(grid, c))
+        assertEquals(6_750_000L, c.endUs(grid, offset))
+        assertNull(c.anchor(3, 1, 1, 5, 4))
+        assertEquals(0.5, c.anchor(3, 1, 1, 12, 12)!!, 0.0)
+    }
+
+    @Test fun partialBarsAndRepeatsKeepHalfBeatBoundariesAcrossEveryVisit() {
+        val c = variable(listOf(bar(), bar(7, 8, open = 1), bar(3, count = 2), bar()),
+            listOf(480, 3360, 2880, 1440))
+        assertNull(c.warning)
+        assertEquals(listOf(0, 1, 2, 1, 2, 3), c.order)
+        assertEquals(listOf(0.0, .5, 4.0, 7.0, 10.5, 13.5), c.order.indices.map(c::start))
+        assertEquals(15.0, c.length, 0.0)
+        assertNull(c.point(0, 1))
+        assertNull(c.point(5, 2))
+        assertEquals(2, c.at(7.0)!!.pass)
+        assertEquals(6, c.at(10.499)!!.printedBeat)
+        assertEquals(10.0, c.anchor(3, 6, 1, 1, 4)!!, 0.0)
+        assertEquals(13.5, c.start(c.nextActive(track.copy(active = listOf(3)))[0]), 0.0)
+        for (g in listOf(grid, grid.withAutoTempo(9913), grid.withAutoTempo(32500))) {
+            for (v in c.order.indices) {
+                val us = kotlin.math.floor(c.start(v) * g.beatUs)
+                assertEquals(v, c.at(gpBeat(us, g))!!.visit)
+                assertEquals(v - 1, c.at(gpBeat(us - 1, g))?.visit ?: -1)
+            }
+        }
+    }
+
+    @Test fun fractionalOffsetRescueChangesOnlyThisDevice() {
+        val c = variable(listOf(bar(), bar(3), bar(), bar(), bar()), listOf(480, 2880, 3840, 3840, 3840))
+        val source = grid.copy(beatsPerBar = 1)
+        val map = GpTimeline(source, c, c.anchor(1, 0, 1, 1, 4)!!)
+        val room = PlanMath.startAt(2_625_000L, grid, null, 0, 1, true)
+        val now = room.videoTimeUs(0.0)
+        assertEquals(5.75, map.position(now, grid), 0.0)
+        assertEquals(2_875_000L, map.projected(SongBookmark("intro", 2625), grid))
+        for (step in listOf(BackStep.BEAT, BackStep.FOUR_BARS)) {
+            val moved = map.detach(room, 0, 0.0).rescue(step, true, 0, room, 0.0)!!
+            assertEquals(VideoMode.BEAT, moved.mode)
+            assertEquals(if (step == BackStep.BEAT) 1L else 4L, moved.diff)
+            assertTrue(moved.roomChanged(PlanMath.planPause(room, 0, 2)).following)
+            assertEquals(0L, moved.move(step, false, 0, 0, room).diff)
+            assertEquals(4, room.grid.beatsPerBar)
+            assertEquals(2_625_000L, room.positionUs)
+        }
+    }
+
+    @Test fun savedWholeBeatAlignmentsAndCachedLengthsRemainReadable() {
+        val old = Json.decodeFromString<GpAlignment>("""{"offset":-8,"meter":4,"tempo":120,"visit":0,"beat":0}""")
+        val file = Json.decodeFromString<GpFile>("""{"id":"x","name":"x","bytes":1,"meter":4,"bpmCenti":12000,"beats":40}""")
+        assertTrue(old.fits(grid, course))
+        assertTrue(file.matches(old))
+        assertEquals(grid.effectiveBpm, file.grid()!!.effectiveBpm, 0.0)
+        val mixed = file.copy(meter = 1, beats = 7.5, visits = 3)
+        assertTrue(mixed.grid()!!.singleBeat)
+        assertTrue(mixed.matches(old.copy(offset = 2.5, visit = 2, beat = 5)))
+        assertFalse(mixed.matches(old.copy(offset = 7.5)))
+        assertFalse(mixed.matches(old.copy(visit = 3)))
+    }
+
+    @Test fun pickupIsNotPrintedAsBarOne() {
+        val doc = chart(listOf(bar(), bar(), bar(3))).copy(
+            tracks = listOf(track.copy(active = listOf(1))), ticks = listOf(480, 3840, 2880),
+            numbers = listOf("弱起", "1", "2"))
+        val c = doc.course()
+        assertEquals("弱起 · 1 拍", c.at(.25)!!.label())
+        assertEquals("1 小节 · 1 拍", c.at(.5)!!.label())
+        assertEquals("第 2 小节", c.title(2))
+        assertEquals("第 1 小节有速度变化", doc.copy(tempoChange = true, tempoBar = 2).course().warning)
+    }
+
+    @Test fun unresolvedTimingIdentifiesTheAffectedBar() {
+        val issues = listOf("时值", "自由", "延长", "跳转", "结尾", "声部")
+        issues.forEachIndexed { i, why ->
+            val message = variable(listOf(bar(), bar(odd = i + 1))).warning!!
+            assertTrue(message.contains("第 2 小节") && message.contains(why))
+        }
+        assertTrue(chart().copy(tempoChange = true, tempoBar = 4).course().warning!!.contains("第 4 小节"))
+        assertNotNull(variable(listOf(bar()), listOf(0)).warning)
+        assertNotNull(variable(listOf(bar()), listOf(3841)).warning)
+        assertThrows(IllegalArgumentException::class.java) { variable(listOf(bar()), listOf(960, 960)) }
     }
 
     @Test fun metadataFromOfflineBridge() {
@@ -82,7 +194,7 @@ class GpChartTest {
     @Test fun eachRescueStepPreservesPhaseAndNeverMovesTheRoom() {
         val plan = PlanMath.startAt(10_250_000, grid, null, 0, 1, true)
         for (step in BackStep.entries) for (forward in listOf(false, true)) {
-            val map = GpTimeline(grid, course, 0)
+            val map = GpTimeline(grid, course, 0.0)
             val shifted = map.detach(plan, 0, 0.0).rescue(step, forward, 0, plan, 0.0)!!
             val delta = step.beats(grid) * if (forward) 1 else -1
             assertEquals(VideoMode.BEAT, shifted.mode)
@@ -92,7 +204,7 @@ class GpChartTest {
             assertEquals(10_250_000L, plan.positionUs)
             assertNull(shifted.switchTo(VideoMode.SYNC, 0, plan, 0.0))
         }
-        val map = GpTimeline(grid, course, 0)
+        val map = GpTimeline(grid, course, 0.0)
         for ((us, forward) in listOf(250_000L to false, 19_500_000L to true)) {
             val room = PlanMath.startAt(us, grid, null, 0, 2, true)
             assertNull(map.detach(room, 0, 0.0).rescue(BackStep.BEAT, forward, 0, room, 0.0))
@@ -100,7 +212,7 @@ class GpChartTest {
     }
 
     @Test fun waitToEnterAndPausePreservesOffset() {
-        val map = GpTimeline(grid, course, 0)
+        val map = GpTimeline(grid, course, 0.0)
         val stopped = RoomPlan(grid = grid)
         val waiting = map.detach(stopped, 0, 0.0).switchTo(VideoMode.BEAT, 0, stopped, 0.0, true)!!
         assertFalse(waiting.following)
@@ -119,7 +231,7 @@ class GpChartTest {
     }
 
     @Test fun freeOnlyAdvancesByItsOwnClock() {
-        val map = GpTimeline(grid, course, 0)
+        val map = GpTimeline(grid, course, 0.0)
         val stopped = RoomPlan(grid = grid)
         val free = map.detach(stopped, 0, 0.0).seek(2_750_000).toggle(100, 0)
         assertEquals(9.5, map.filePosition(free.fileNow(2_000_100, stopped, 0.0)), 0.0)
@@ -134,7 +246,7 @@ class GpChartTest {
         val native = grid.withAutoTempo(9931)
         val long = chart(List(150) { bar() }).course()
         for (offset in listOf(-8, 0, 18)) {
-            val map = GpTimeline(native, long, offset)
+            val map = GpTimeline(native, long, offset.toDouble())
             val room = PlanMath.startAt(20_012_345L, roomGrid, null, 800, 9, true)
             val now = 10_800L
             val latency = 131.0
@@ -155,7 +267,7 @@ class GpChartTest {
     }
 
     @Test fun sameVideoClockHandlesFreeSwitchZeroDiffAndLoopGuard() {
-        val map = GpTimeline(grid, course, 4)
+        val map = GpTimeline(grid, course, 4.0)
         val room = PlanMath.startAt(4_250_000, grid, null, 0, 1, true)
         val here = map.detach(room, 0, 0.0)
         val beat = here.switchTo(VideoMode.BEAT, 0, room, 0.0, true)!!
@@ -182,7 +294,7 @@ class GpChartTest {
     }
 
     @Test fun changingGridRequiresNewAlignment() {
-        val a = GpAlignment(-8,4,120.0,0,0)
+        val a = GpAlignment(-8.0,4,120.0,0,0)
         assertTrue(a.fits(grid,course))
         assertTrue(a.fits(grid.copy(active=false,countInBeats=9),course))
         assertFalse(a.fits(grid.copy(beatsPerBar=3),course))

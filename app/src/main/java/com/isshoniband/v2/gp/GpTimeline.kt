@@ -8,8 +8,8 @@ import kotlin.math.roundToLong
  * 这样两种谱能共用 IndependentVideo 的步进、吸附、等待进场和暂停逻辑。
  * 只读它的时钟，不把 GP 接到音频输出或房间分轨上。
  */
-internal class GpTimeline(val source: Grid, val course: GpCourse, val offset: Int) {
-    val durationUs = course.endUs(source, 0)
+internal class GpTimeline(val source: Grid, val course: GpCourse, val offset: Double) {
+    val durationUs = course.endUs(source, 0.0)
     val grid = source.copy(anchorUs = (offset * source.beatUs).roundToLong(), active = false)
     fun position(roomUs: Double, room: Grid, shift: Long = 0) = gpBeat(roomUs, room) + offset + shift
     fun filePosition(us: Double) = gpBeat(us, source)

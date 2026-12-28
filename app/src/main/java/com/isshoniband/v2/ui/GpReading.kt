@@ -3,6 +3,7 @@ package com.isshoniband.v2.ui
 import androidx.compose.runtime.*
 import com.isshoniband.v2.gp.*
 import com.isshoniband.v2.sync.*
+import kotlin.math.floor
 import kotlin.math.roundToInt
 
 internal enum class GpPane { Tracks, Settings, Align, Locate }
@@ -74,7 +75,7 @@ internal class GpReading(
     fun rebuild() {
         val d = doc ?: return
         if (!canNavigate) return
-        val offset = if (aligned) d.alignment!!.offset else 0
+        val offset = if (aligned) d.alignment!!.offset else 0.0
         val source = gridForScore()
         if (clockMap?.offset != offset || clockMap?.source != source)
             clockMap = GpTimeline(source, d.course, offset)
@@ -216,7 +217,7 @@ internal class GpReading(
     override fun picked(bar: Int, beat: Int) {
         val d = doc ?: return
         if (!canNavigate) return
-        if (bar !in d.chart.bars.indices || beat !in 0 until d.course.meter) return
+        if (!d.course.hasBeat(bar, beat)) return
         if (follows && syncRunning) return
         val visits = d.course.visits.getValue(bar)
         pickedBar = bar
@@ -229,7 +230,8 @@ internal class GpReading(
 
     fun locate() {
         val d = doc ?: return
-        seekFile(gridForScore().scoreTimeUs((pickedVisit * d.course.meter + pickedBeat).toLong()))
+        val position = d.course.point(pickedVisit, pickedBeat) ?: return
+        seekFile(floor(position * gridForScore().beatUs).toLong())
         pane = null
         follow()
     }
@@ -242,20 +244,22 @@ internal class GpReading(
         val chosen = if (!follows) d.course.at(cursor) else null
         pickedVisit = chosen?.visit ?: saved?.visit?.takeIf { it in d.course.order.indices } ?: 0
         pickedBar = d.course.order[pickedVisit]
-        pickedBeat = chosen?.beat?.toInt() ?: saved?.beat?.takeIf { it in 0 until d.course.meter } ?: 0
+        pickedBeat = chosen?.printedBeat ?: saved?.beat?.takeIf { d.course.hasBeat(pickedBar, it) } ?: 0
         pane = GpPane.Align
     }
 
     fun align(roomBar: Int, roomBeat: Int, adopt: Boolean) {
         val d = doc ?: return
         if (!desk.current || syncRunning || !canNavigate || !desk.isRoom) return
-        val offset = d.course.anchor(pickedVisit, pickedBeat, roomBar, roomBeat)
+        val useOriginal = adopt && state.personal && desk.controller?.loaded == false && state.practice == null
+        val roomMeter = if (useOriginal && !d.course.continuous) d.course.meter else grid.beatsPerBar
+        val offset = d.course.anchor(pickedVisit, pickedBeat, roomBar, roomBeat, roomMeter)
             ?: return notify("请检查小节与拍号")
-        if (adopt && state.personal && desk.controller?.loaded == false && state.practice == null) {
+        if (useOriginal) {
             val g = gridForScore()
-            Session.setGrid(grid.copy(beatsPerBar = g.beatsPerBar, bpm = g.bpm, autoBpmCenti = g.autoBpmCenti))
+            Session.setGrid(grid.copy(beatsPerBar = roomMeter, bpm = g.bpm, autoBpmCenti = g.autoBpmCenti))
         }
-        if (grid.beatsPerBar != d.course.meter) return notify("请先核对排练房每小节拍数")
+        if (grid.beatsPerBar != roomMeter) return notify("请先核对排练房每小节拍数")
         desk.align(GpAlignment(offset, grid.beatsPerBar, grid.effectiveBpm, pickedVisit, pickedBeat))
         desk.refresh(grid)
         resetSync()

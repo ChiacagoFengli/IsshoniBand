@@ -1,9 +1,14 @@
 package com.isshoniband.v2.gp
 
+import com.isshoniband.v2.sync.BeatsPerBarRange
 import com.isshoniband.v2.sync.Grid
 import kotlinx.serialization.Serializable
 import kotlin.math.ceil
 import kotlin.math.floor
+
+// alphaTab uses 960 ticks per quarter note, regardless of the printed meter.
+private const val QUARTER = 960
+internal data class GpMeasure(val ticks: Int, val unitTicks: Int = QUARTER)
 
 @Serializable
 internal data class GpTrack(
@@ -13,55 +18,109 @@ internal data class GpTrack(
 
 @Serializable
 internal data class GpChart(
-    val bpm: Double, val tempoChange: Boolean, val bars: List<List<Int>>, val tracks: List<GpTrack>
+    val bpm: Double, val tempoChange: Boolean, val bars: List<List<Int>>, val tracks: List<GpTrack>,
+    val ticks: List<Int> = emptyList(), val tempoBar: Int = 0, val numbers: List<String> = emptyList()
 ) {
-    // Each entry is [numerator, denominator, opens repeat, play count, irregular timing].
+    // Each entry is [numerator, denominator, opens repeat, play count, timing issue from reader.js].
     fun course(): GpCourse {
         require(bars.size in 1..2400 && tracks.size in 1..64 && bars.size * tracks.size <= 24000)
         require(bars.all { it.size == 5 && it[0] in 1..255 && it[1] in 1..256 })
         require(tracks.all { t -> t.name.length <= 80 && t.tuning.length <= 80 &&
             t.detail.length <= 120 && t.active.all { it in bars.indices } })
-        val meter = bars.first()[0]
-        fun manual(why: String) = GpCourse(meter, bars.indices.toList(), why)
-        if (tempoChange) return manual("谱中有速度变化")
-        if (bars.any { it[0] != meter || it[1] != bars.first()[1] }) return manual("谱中有拍号变化")
-        if (meter !in 2..4 || bars.first()[1] != 4) return manual("暂不自动跟随 " + meter + "/" + bars.first()[1] + " 拍")
-        if (bars.any { it[4] != 0 }) return manual("含不规则小节、弱起、延长、不同结尾或特殊跳转")
+        require(ticks.isEmpty() || ticks.size == bars.size)
+        require(numbers.isEmpty() || numbers.size == bars.size && numbers.all { it.length in 1..16 })
+        fun title(index: Int) = printedBar(numbers.getOrNull(index) ?: (index + 1).toString())
+        fun manual(why: String) = GpCourse(1, bars.indices.toList(), why, numbers = numbers)
+        if (tempoChange) return manual(if (tempoBar in 1..bars.size) "${title(tempoBar - 1)}有速度变化" else "谱中有速度变化")
         if (!bpm.isFinite() || bpm !in 30.0..325.0) return manual("无法确定谱速")
+        val measures = bars.mapIndexed { i, bar ->
+            val (n, d, _, _, issue) = bar
+            val reason = when (issue) {
+                0 -> null
+                2 -> "是自由时值"
+                3 -> "有延长记号"
+                4 -> "有特殊跳转"
+                5 -> "有不同结尾"
+                6 -> "的声部超出小节线"
+                else -> "的时值不明确"
+            }
+            if (reason != null) return manual("${title(i)}$reason")
+            if (d.countOneBits() != 1) return manual("${title(i)}的拍号无法换算")
+            val unit = QUARTER * 4 / d
+            val span = ticks.getOrNull(i) ?: (n * unit)
+            if (span !in 1..(n * unit)) return manual("${title(i)}的时值与拍号冲突")
+            GpMeasure(span, unit)
+        }
+        // Use a single local pulse for nonuniform scores. The room keeps its own meter.
+        val first = bars.first()[0]
+        val meter = if (first in 2..4 && bars.indices.all { i ->
+                bars[i][0] == first && bars[i][1] == 4 && measures[i].ticks == first * QUARTER
+            }) first else 1
         val order = ArrayList<Int>()
         var start = -1
         var implicitStart = 0
         for ((i, m) in bars.withIndex()) {
             if (m[2] == 1) {
-                if (start >= 0) return manual("有嵌套反复")
+                if (start >= 0) return manual("${title(i)}有嵌套反复")
                 start = i
             }
             order.add(i)
             if (m[3] != 0) {
                 val from = if (start >= 0) start else implicitStart
                 if (m[3] !in 2..32 || from > i || order.size + (i - from + 1) * (m[3] - 1) > 8192)
-                    return manual("反复次数或范围异常")
+                    return manual("${title(i)}反复次数或范围异常")
                 repeat(m[3] - 1) { for (j in from..i) order.add(j) }
                 start = -1
                 implicitStart = i + 1
             }
-            if (order.size > 8192) return manual("反复段过长")
+            if (order.size > 8192) return manual("${title(i)}反复段过长")
         }
-        if (start >= 0) return manual("反复记号未闭合")
-        return GpCourse(meter, order)
+        if (start >= 0) return manual("${title(start)}的反复记号未闭合")
+        return GpCourse(meter, order, measures = measures, numbers = numbers)
     }
 }
 
-internal data class GpPlace(val bar: Int, val pass: Int, val passes: Int, val beat: Double, val visit: Int) {
+private fun printedBar(number: String) = if (number == "弱起") number else "第 $number 小节"
+
+internal data class GpPlace(
+    val bar: Int, val pass: Int, val passes: Int, val beat: Double, val visit: Int,
+    val unitTicks: Int = QUARTER, val number: String = (bar + 1).toString()
+) {
+    val printedBeat get() = floor((beat * QUARTER + 1e-7) / unitTicks).toInt()
     fun label(): String = buildString {
-        append(bar + 1).append(" 小节 · ").append(beat.toInt() + 1).append(" 拍")
+        append(number).append(if (number == "弱起") " · " else " 小节 · ").append(printedBeat + 1).append(" 拍")
         if (passes > 1) append(" · 第 ").append(pass).append(" 遍")
     }
 }
 
 /** A visit is a performed measure. Repeats can have several visits to the same printed bar. */
-internal class GpCourse(val meter: Int, val order: List<Int>, val warning: String? = null) {
-    val length = order.size * meter
+internal class GpCourse(
+    val meter: Int, val order: List<Int>, val warning: String? = null,
+    private val measures: List<GpMeasure> = List(order.size) { GpMeasure(meter * QUARTER) },
+    private val numbers: List<String> = emptyList()
+) {
+    fun number(bar: Int) = numbers.getOrNull(bar) ?: (bar + 1).toString()
+    fun title(bar: Int) = printedBar(number(bar))
+    val continuous get() = meter == 1
+    fun accepts(roomMeter: Int) = roomMeter in BeatsPerBarRange && (continuous || meter == roomMeter)
+    // Prefix sums stay in integral ticks through repeats, pickups and changes of meter.
+    private val starts = LongArray(order.size + 1).also { a ->
+        for (v in order.indices) a[v + 1] = a[v] + measures[order[v]].ticks
+    }
+    val length = starts.last().toDouble() / QUARTER
+    fun start(visit: Int) = starts[visit].toDouble() / QUARTER
+    fun hasBeat(bar: Int, beat: Int): Boolean {
+        val m = measures.getOrNull(bar) ?: return false
+        return beat >= 0 && beat.toLong() * m.unitTicks < m.ticks
+    }
+
+    /** Beat selection is in printed units, transport positions in quarter notes. */
+    fun point(visit: Int, beat: Int): Double? {
+        val bar = order.getOrNull(visit) ?: return null
+        if (!hasBeat(bar, beat)) return null
+        return (starts[visit] + beat * measures[bar].unitTicks).toDouble() / QUARTER
+    }
+
     val visits = order.indices.groupBy { order[it] }
     private val passNumbers = IntArray(order.size).also { a ->
         visits.values.forEach { v -> v.forEachIndexed { i, x -> a[x] = i + 1 } }
@@ -69,9 +128,12 @@ internal class GpCourse(val meter: Int, val order: List<Int>, val warning: Strin
 
     fun at(position: Double): GpPlace? {
         if (position < 0.0 || position >= length || !position.isFinite()) return null
-        val v = floor(position / meter).toInt()
-        val bar = order[v]
-        return GpPlace(bar, passNumbers[v], visits.getValue(bar).size, position - v * meter, v)
+        val tick = floor(position * QUARTER + 1e-7).toLong()
+        val index = starts.binarySearch(tick)
+        val v = if (index < 0) -index - 2 else index
+        val bar = order.getOrNull(v) ?: return null
+        return GpPlace(bar, passNumbers[v], visits.getValue(bar).size, (position - start(v)).coerceAtLeast(0.0),
+            v, measures[bar].unitTicks, number(bar))
     }
 
     fun nextActive(track: GpTrack): IntArray {
@@ -85,26 +147,28 @@ internal class GpCourse(val meter: Int, val order: List<Int>, val warning: Strin
         }
     }
 
-    fun anchor(visit: Int, beat: Int, roomBar: Int, roomBeat: Int): Int? {
-        if (visit !in order.indices || beat !in 0 until meter || roomBar !in 1..9999 || roomBeat !in 1..meter) return null
-        return visit * meter + beat - ((roomBar - 1) * meter + roomBeat - 1)
+    fun anchor(visit: Int, beat: Int, roomBar: Int, roomBeat: Int, roomMeter: Int = meter): Double? {
+        if (!accepts(roomMeter) || roomBar !in 1..9999 || roomBeat !in 1..roomMeter) return null
+        val here = point(visit, beat) ?: return null
+        return here - ((roomBar - 1) * roomMeter + roomBeat - 1)
     }
 
-    fun endUs(grid: Grid, offset: Int): Long =
-        if (warning == null && meter == grid.beatsPerBar && offset < length)
+    fun endUs(grid: Grid, offset: Double): Long =
+        if (warning == null && accepts(grid.beatsPerBar) && offset.isFinite() && offset < length)
             ceil((length - offset) * grid.beatUs).toLong() else 0L
 }
 
-// Room boundaries use floor(microseconds), including at a decimal tempo.
+// The room and score both round down to whole microseconds. Snap to the exact
+// tick at that boundary so a tap on a fractional pickup never lands one bar early.
 internal fun gpBeat(us: Double, grid: Grid): Double {
-    val n = grid.beatIndexAtOrBefore(us + .999999)
-    return if (floor(grid.beatTimeUs(n)) <= us) n + ((us - grid.beatTimeUs(n)) / grid.beatUs).coerceAtLeast(0.0)
-    else (us - grid.anchorUs) / grid.beatUs
+    val raw = (us - grid.anchorUs) / grid.beatUs
+    val next = ceil(raw * QUARTER) / QUARTER
+    return if (floor(grid.anchorUs + next * grid.beatUs) <= us) next else raw
 }
 
 @Serializable
-internal data class GpAlignment(val offset: Int, val meter: Int, val tempo: Double, val visit: Int, val beat: Int) {
+internal data class GpAlignment(val offset: Double, val meter: Int, val tempo: Double, val visit: Int, val beat: Int) {
     fun fits(grid: Grid, course: GpCourse) = course.warning == null && meter == grid.beatsPerBar &&
-        meter == course.meter && tempo == grid.effectiveBpm && visit in course.order.indices &&
-        beat in 0 until meter && offset in (-9999 * meter) until course.length
+        course.accepts(meter) && tempo == grid.effectiveBpm && course.point(visit, beat) != null &&
+        offset >= -9999 * meter && offset < course.length
 }

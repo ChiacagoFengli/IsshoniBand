@@ -42,7 +42,7 @@ internal fun gpPanel(
             at < 0 -> "还等 " + ceil(-at).toInt() + " 拍"
             place == null -> "已到谱尾"
             active != null && active[place.visit] > place.visit ->
-                "休止 · 还等 " + ceil(active[place.visit] * d.course.meter - at).toInt() + " 拍"
+                "休止 · 还等 " + ceil(d.course.start(active[place.visit]) - at).toInt() + " 拍"
             else -> place.label()
         }
     }
