@@ -8,6 +8,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.style.TextOverflow
+import com.isshoniband.v2.gp.GpFile
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -96,6 +101,8 @@ internal fun SongShelf(
 ) {
     val busy = transfer?.busy == true
     var catalog by remember(transfer?.revision) { mutableStateOf(store.librarySnapshot()) }
+    var gpRevision by remember { mutableIntStateOf(0) }
+    var addingGp by remember { mutableStateOf(false) }
     var exporting by rememberSaveable { mutableStateOf("") }
     var pending by remember { mutableStateOf<String?>(null) }
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
@@ -127,14 +134,18 @@ internal fun SongShelf(
             if (catalog.tracks.isEmpty()) {
                 EmptyState(Symbol.Library, "还没有曲目", if (choose == null)
                     "在练习或排练房里点「存为曲目」，也可以导入队友发来的曲目包。"
-                    else "选一份伴奏或视频谱就能开始，稍后还能添加其他分轨。")
+                    else "选伴奏、视频谱或 GP 谱就能开始，稍后还能添加其他分轨。")
             }
             catalog.tracks.asReversed().forEach { song ->
                 key(song.name) {
                     val tracks = catalog.files.parts(song.name)
-                    val count = tracks.size
+                    val scores = remember(catalog, gpRevision, song.name) { store.gp.parts(song.name) }
+                    val count = tracks.size + scores.size
                     val open = expanded == song.name
-                    val parts = if (count == 0) "纯节拍器" else "$count 份分轨"
+                    val parts = if (count == 0) "纯节拍器" else listOfNotNull(
+                        if (tracks.isNotEmpty()) "${tracks.size} 份分轨" else null,
+                        if (scores.isNotEmpty()) "${scores.size} 份 GP 谱" else null
+                    ).joinToString(" · ")
                     Panel {
                         SettingRow(song.name, if (count == 0) Symbol.Metronome else Symbol.Library,
                             detail = "${song.grid().tempoLabel} BPM · ${song.grid().meterLabel} · $parts · ${song.bookmarks.size} 个书签",
@@ -166,9 +177,23 @@ internal fun SongShelf(
                                     }) { Text("移出") }
                                 }
                             }
-                            TextButton(enabled = !busy, colors = textActionColors(), modifier = Modifier.fillMaxWidth(),
-                                onClick = { addingTo = song.name }) { Text("添加分轨") }
-                            if (count != 0) SupportingText("移出后文件仍保留在本机分轨中。", Modifier.padding(horizontal = 16.dp))
+                            for (score in scores) {
+                                Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                    Text(score.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                                    TextButton(enabled = !busy, colors = textActionColors(), onClick = {
+                                        store.gp.detach(score.id, song.name)
+                                        gpRevision++
+                                    }) { Text("移出") }
+                                }
+                            }
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                                TextButton(enabled = !busy, colors = textActionColors(), modifier = Modifier.weight(1f),
+                                    onClick = { addingGp = false; addingTo = song.name }) { Text("添加分轨") }
+                                TextButton(enabled = !busy, colors = textActionColors(), modifier = Modifier.weight(1f),
+                                    onClick = { addingGp = true; addingTo = song.name }) { Text("添加 GP 谱") }
+                            }
+                            if (scores.isNotEmpty()) SupportingText("GP 谱仅在本机，不随曲目包导出。", Modifier.padding(horizontal = 16.dp))
                             PanelDivider()
                             Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), horizontalArrangement = Arrangement.End) {
                                 TextButton(enabled = !busy, onClick = { pending = song.name }) {
@@ -192,7 +217,12 @@ internal fun SongShelf(
             if (delta == null) catalog = store.assignPart(name, file.name, true)
             else mismatch = name to delta
             addingTo = null
-        }, onDismiss = { addingTo = null }, allowPreview = false, hideBound = true, partOf = name)
+        }, onDismiss = { addingTo = null }, allowPreview = false, hideBound = true, partOf = name, startGp = addingGp,
+            onPickGp = { score ->
+                store.gp.attach(score.id, name, select = false)
+                gpRevision++
+                addingTo = null
+            })
     }
     mismatch?.let { (name, delta) ->
         TempoDecision(delta, { mismatch = null }) { follow ->
@@ -205,7 +235,7 @@ internal fun SongShelf(
         LibraryNaming(
             title = if (rename) "重命名曲目" else "曲目另存为",
             initial = if (rename) source else catalog.unusedName(source.take(142) + "（副本）"),
-            detail = if (rename) "" else "共用分轨、乐谱定位和画面。编排、书签和循环可分别调整。",
+            detail = if (rename) "" else "共用原文件和音视频定位。编排、书签、循环和 GP 首拍可分别调整。",
             onDismiss = { naming = null }
         ) { target ->
             when {
@@ -222,7 +252,7 @@ internal fun SongShelf(
     }
     pending?.let { name ->
         AlertDialog(onDismissRequest = { pending = null }, title = { Text("移除《$name》？") },
-            text = { Text("编排和书签将一起移除，原音视频仍会留在本机。") },
+            text = { Text("编排和书签将一起移除，音视频和 GP 文件仍会留在本机。") },
             confirmButton = {
                 TextButton(onClick = {
                     store.deleteTrack(name)
@@ -236,24 +266,50 @@ internal fun SongShelf(
 internal data class NewSongTiming(val grid: com.isshoniband.v2.sync.Grid, val point: com.isshoniband.v2.sync.ScorePoint?)
 
 @Composable
-internal fun NewSongSheet(store: PresetStore, onDone: (String, File?, NewSongTiming?) -> Unit, onDismiss: () -> Unit) {
+private fun NewSongPart(label: String, name: String?, pick: () -> Unit, remove: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = pick, colors = textActionColors(), modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 4.dp)) {
+            Text((if (name == null) "选" else "换") + label)
+            Spacer(Modifier.width(10.dp))
+            Text(name.orEmpty(), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurface)
+        }
+        if (name != null) IconButton(onClick = remove) {
+            Icon(Icons.Filled.Close, "移除" + label, Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+internal fun NewSongSheet(
+    store: PresetStore, onDone: (String, File?, NewSongTiming?, GpFile?) -> Unit, onDismiss: () -> Unit
+) {
     var title by rememberSaveable { mutableStateOf("") }
     var picked by rememberSaveable { mutableStateOf<File?>(null) }
+    var score by remember { mutableStateOf<GpFile?>(null) }
     var draft by remember { mutableStateOf<NewSongTiming?>(null) }
     var step by remember { mutableStateOf("pick") }
     val file = picked
     when {
-        step == "pick" -> TrackPicker(onPick = { next, auto ->
+        step == "pick" || step == "media" || step == "gp" -> TrackPicker(onPick = { next, auto ->
             if (title.isBlank() || title == picked?.nameWithoutExtension?.take(120))
                 title = next.nameWithoutExtension.take(120)
             if (next != picked) draft = null
             picked = next
             step = if (auto) "locate" else "name"
-        }, onDismiss = onDismiss, allowPreview = true, onMetronome = {
-            picked = null
-            draft = null
-            step = "name"
-        })
+        }, onDismiss = { if (step == "pick") onDismiss() else step = "name" }, allowPreview = true,
+            onMetronome = if (step == "pick") ({
+                picked = null
+                score = null
+                draft = null
+                step = "name"
+            }) else null, onPickGp = { gp ->
+                if (title.isBlank() || title == score?.name?.substringBeforeLast('.')?.take(120))
+                    title = gp.name.substringBeforeLast('.').take(120)
+                score = gp
+                step = "name"
+            }, startGp = step == "gp")
         step == "locate" && file != null -> {
             val book = remember(file) { store.previewBook(file.name) }
             BeatPreview(file, book.savedGrid ?: com.isshoniband.v2.sync.Grid(), store.point(file),
@@ -261,25 +317,26 @@ internal fun NewSongSheet(store: PresetStore, onDone: (String, File?, NewSongTim
                 onApply = { grid, point ->
                     draft = NewSongTiming(grid, point)
                     step = "name"
-                }, onDismiss = { step = "pick" })
+                }, onDismiss = { step = "media" })
         }
         else -> {
             val name = store.librarySnapshot().unusedName(title)
-            val back = { step = "pick" }
-            AlertDialog(onDismissRequest = back, title = { Text("为曲目命名") },
+            AlertDialog(onDismissRequest = onDismiss, title = { Text("为曲目命名") },
                 text = {
                     ScrollColumn(background = MaterialTheme.colorScheme.surface) {
                         OutlinedTextField(value = title, onValueChange = { title = it.take(120) }, colors = fieldColors(),
                             label = { Text("曲名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         Spacer(Modifier.height(12.dp))
-                        SupportingText(file?.name ?: "纯节拍器")
+                        NewSongPart("分轨", file?.name, { step = "media" }) { picked = null; draft = null }
                         draft?.let { SupportingText("${it.grid.tempoLabel} BPM · ${it.grid.meterLabel} · ${stamp(it.point?.fileUs ?: 0L)}") }
+                        NewSongPart(" GP 谱", score?.name, { step = "gp" }) { score = null }
+                        if (file == null && score == null) SupportingText("纯节拍器")
                         if (title.isNotBlank() && name != title.trim()) SupportingText("将保存为 $name")
                     }
                 }, confirmButton = {
-                    Button(elevation = null, onClick = { onDone(name, file, draft) },
+                    Button(elevation = null, onClick = { onDone(name, file, draft, score) },
                         enabled = title.isNotBlank(), border = buttonEdge()) { Text("创建并打开") }
-                }, dismissButton = { TextButton(onClick = back) { Text("返回选分轨") } })
+                }, dismissButton = { TextButton(onClick = onDismiss, colors = textActionColors()) { Text("取消") } })
         }
     }
 }

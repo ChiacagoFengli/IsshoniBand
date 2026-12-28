@@ -75,13 +75,23 @@ fun HomeScreen(state: SessionState) {
     val selectedDevice = remember(store, panel) { store.activeDevice() }
     val libraryCount = remember(store, panel) {
         val songs = store.tracks().size
-        if (songs > 0) "$songs 首曲目" else "${localTracks(context).size} 份分轨"
+        if (songs > 0) "$songs 首曲目" else "${localTracks(context).size + store.gp.entries().size} 份分轨"
     }
     val mode by Appearance.mode.collectAsState()
     val palette = LocalPalette.current
 
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val transfer = remember { LibraryExchange(context, store, scope) }
+    // 预览与房内看谱同层，旋转时首页单双栏切换不能销毁读谱器。
+    val library = if (panel == HomePanel.LIBRARY || panel == HomePanel.FILES)
+        rememberLibraryView(startWithFiles = panel == HomePanel.FILES) else null
+    val preview = library?.desk?.showing
+    if (library != null && preview != null) {
+        androidx.compose.runtime.key(preview) {
+            GpPreview(library.desk, preview) { library.desk.showing = null }
+        }
+        return
+    }
     if (panel == HomePanel.LAYOUT) {
         LayoutEditor { panel = HomePanel.VIDEO }
         return
@@ -217,10 +227,10 @@ fun HomeScreen(state: SessionState) {
                         hapticOffset = prefs.hapticOffsetMs
                         panel = HomePanel.DEVICE
                     }
-                    HomePanel.LIBRARY -> LibraryScreen(transfer, startWithFiles = false, onDismiss = close)
+                    HomePanel.LIBRARY -> LibraryScreen(transfer, checkNotNull(library), onDismiss = close)
                     HomePanel.STORAGE -> StorageSettings(onTracks = { panel = HomePanel.FILES }, onInbox = { panel = HomePanel.INBOX },
                         onDismiss = { panel = HomePanel.SOFTWARE })
-                    HomePanel.FILES -> LibraryScreen(transfer, startWithFiles = true, onDismiss = { panel = HomePanel.STORAGE })
+                    HomePanel.FILES -> LibraryScreen(transfer, checkNotNull(library), onDismiss = { panel = HomePanel.STORAGE })
                     HomePanel.SOFTWARE -> SoftwareSettings(mode,
                         onAppearance = { panel = HomePanel.APPEARANCE },
                         onScreen = { panel = HomePanel.DISPLAY },

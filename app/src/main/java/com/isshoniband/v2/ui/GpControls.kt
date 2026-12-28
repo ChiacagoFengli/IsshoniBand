@@ -1,152 +1,126 @@
 package com.isshoniband.v2.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.gp.*
 import com.isshoniband.v2.sync.*
 import kotlin.math.ceil
-import kotlin.math.roundToLong
 
-private val GpDeck = Color(0xff181f2b)
-
+/** Map the GP clock into the exact same controls, layout and bookmark UI as video. */
 @Composable
-internal fun GpControls(r: GpReading, state: SessionState?, plan: RoomPlan) {
-    val d = r.doc ?: return
-    val canFollow = r.aligned && r.connected
-    if (!r.canNavigate) {
-        if (!r.full) Text(r.manual + "，仅看谱", style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.fillMaxWidth().padding(12.dp), textAlign = TextAlign.Center)
-        return
+internal fun gpPanel(
+    r: GpReading, state: SessionState?, room: ScoreRoom, cancelPicker: () -> Unit,
+    roomMarks: (@Composable () -> Unit)?
+): ScorePanel {
+    val plan = room.plan
+    val video = r.local
+    val d = r.doc
+    val map = r.clockMap
+    val kind = if (state == null) ScoreKind.GP_PREVIEW else ScoreKind.GP
+    val ready = r.canNavigate && (r.mode == VideoMode.FREE || r.aligned && r.connected)
+    val change: (VideoMode) -> Unit = {
+        r.switch(it)
+        if (r.mode == it) cancelPicker()
     }
-    val free = r.play.mode == VideoMode.FREE
-    if (!free && !canFollow) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (!r.connected) "等待房间重新同步" else if (plan.isPlaying) "待定位 · 暂停后核对首拍"
-                else "${d.course.meter}/4 · ${r.gridForScore().tempoLabel} BPM", modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.labelLarge)
-            if (!r.full && !r.restricted) TextButton(onClick = { r.switch(VideoMode.FREE) }) { Text("自由") }
-            if (!plan.isPlaying && r.connected) TextButton(onClick = r::alignAt) { Text("乐谱定位") }
+    val active = remember(d?.course, r.view.track) {
+        d?.chart?.tracks?.getOrNull(r.view.track)?.let { d.course.nextActive(it) }
+    }
+    val detail: () -> String? = {
+        val at = r.cursor
+        val place = d?.course?.at(at)
+        when {
+            !ready -> null
+            at < 0 -> "还等 " + ceil(-at).toInt() + " 拍"
+            place == null -> "已到谱尾"
+            active != null && active[place.visit] > place.visit ->
+                "休止 · 还等 " + ceil(active[place.visit] * d.course.meter - at).toInt() + " 拍"
+            else -> place.label()
         }
-        return
     }
-    BoxWithConstraints(Modifier.fillMaxWidth().background(GpDeck).padding(horizontal = 4.dp)) {
-        val wide = maxWidth >= 605.dp
-        val stepWidth = ((maxWidth - 48.dp) / 6).coerceIn(30.dp, 48.dp)
-        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-            if (!r.full) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.widthIn(max = 840.dp)) {
-                if (state != null) VideoModeSwitch(r.play.mode, r::switch,
-                    Modifier.width(if (wide) 200.dp else 150.dp), darkDeck = true)
-                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    GpReadout(r, d, state, plan)
+    if (video == null || map == null) {
+        val rescue = plan.isPlaying && state?.practice == null
+        val seek = remember(r, plan.epoch, state?.practice) {
+            RoomScrub(allowed = {
+                r.host && r.connected && r.mode == VideoMode.SYNC && r.plan === plan && !plan.isPlaying
+            })
+        }
+        SideEffect { r.scrub = seek }
+        val playback = ScorePlayback(r.host && r.connected, room.display, state?.roomEndUs ?: 0,
+            state?.bookmarks ?: RoomBookmarks(), state?.practice, seek, r::togglePlay, { step, forward ->
+                if (r.desk.current && r.mode == VideoMode.SYNC && r.plan === plan && r.connected) {
+                    if (rescue) {
+                        r.move(step, forward)
+                        if (r.mode == VideoMode.BEAT) cancelPicker()
+                    } else if (r.host) Session.stepBy(step, forward)?.let(r.notify)
                 }
-                if (wide) GpKeys(r, plan, 44.dp)
-            }
-            if (!r.full && (free || r.host && state != null && state.roomEndUs > 0L &&
-                    !plan.isPlaying && r.play.mode == VideoMode.SYNC)) {
-                GpSeek(r, d, plan, state, free)
-            }
-            if (!wide || r.full) Row(verticalAlignment = Alignment.CenterVertically) {
-                if (r.full && wide) Box(Modifier.width(236.dp)) { GpReadout(r, d, state, plan) }
-                GpKeys(r, plan, stepWidth)
-            }
+            }, change, room, stepGrid = if (rescue) map?.grid ?: plan.grid else plan.grid,
+            trackStartUs = if (map == null) 0.0 else -map.offset * plan.grid.beatUs,
+            kind = kind, ready = ready, scoreInfo = detail)
+        return ScorePanel(playback, roomMarks)
+    }
+
+    val end = map.durationUs
+    val grid = map.source
+    val id = r.source.info.id
+    val local = remember(r, grid, end) {
+        LocalScoreBookmarks("乐谱", grid, end, r.desk.files.marks(id), r::currentFileUs,
+            { r.seekFile(it) }) { items ->
+            if (r.local == null || !r.desk.current) false
+            else { r.desk.files.marks(id, items); true }
         }
     }
+    val projected = remember(state?.bookmarks, plan.grid, map, r.aligned) {
+        if (!r.aligned) emptyList() else state?.bookmarks?.items.orEmpty().mapNotNull {
+            val us = map.projected(it, plan.grid)
+            if (us in 0L..end) ProjectedMark(it, us) else null
+        }.sortedBy { it.fileUs }
+    }
+    val markers = remember(projected, local.book, state?.bookmarks?.songId) {
+        val items = local.book.items.filter { local.target(it) in 0L..end } +
+            projected.map { SongBookmark(it.original.id, it.fileUs / 1000) }
+        local.book.copy(items = items, songId = state?.bookmarks?.songId.orEmpty())
+    }
+    val seek = remember(r, video) {
+        RoomScrub({ r.desk.current && r.local === video && video.mode == VideoMode.FREE },
+            { r.seekFile(it, drag = true) })
+    }
+    SideEffect { r.scrub = seek }
+    val playback = ScorePlayback(true, r.fileClock, end, markers, null, seek, r::togglePlay,
+        r::move, change, room, mode = video.mode, grid = grid, diff = video.diff,
+        trackStartUs = video.timing?.scoreAt(0L) ?: 0.0, kind = kind, ready = ready, scoreInfo = detail)
+    local.draft?.let { request ->
+        BookmarkEditor(request, grid, end, localSave = { local.finish(request, it) }) { local.draft = null }
+    }
+    return ScorePanel(playback) { ScoreMarkList(local, grid, end, projected, video.following) { r.seekFile(it) } }
 }
 
+/** Unverified timing must never start the room or present a fake cursor. */
 @Composable
-private fun GpReadout(r: GpReading, doc: GpDocument, state: SessionState?, plan: RoomPlan) {
-    val track = doc.chart.tracks[r.view.track]
-    val active = remember(doc.course, track) { doc.course.nextActive(track) }
-    val cursor = r.cursor
-    val where = doc.course.at(cursor)
-    val waiting = r.play.mode == VideoMode.BEAT && !r.play.joined
-    val label = when {
-        waiting -> if (plan.isPlaying) "点播放进场" else "等待起拍"
-        cursor < 0 -> "还等 " + ceil(-cursor).toInt() + " 拍"
-        where == null -> "已到谱尾"
-        else -> where.label()
-    }
-    val info = when {
-        r.play.mode == VideoMode.FREE -> "自由 · ${r.gridForScore().tempoLabel} BPM"
-        r.play.joined -> "拍差 " + (if (r.play.shift > 0) "+" else "") + r.play.shift
-        !plan.isPlaying -> (if (r.host && state?.personal == false) "全队 · " else "") +
-            startHint(plan.grid, r.previewRoom ?: plan.positionUs, state?.practice)
-        plan.isPlaying && r.roomPoint < plan.targetUs && plan.loop == null ->
-            "预备 " + ceil((plan.targetUs - r.roomPoint) / plan.grid.beatUs).toInt() + " 拍"
-        where != null && active[where.visit] > where.visit ->
-            "休止 · 还等 " + ceil(active[where.visit] * doc.course.meter - cursor).toInt() + " 拍"
-        where != null && active[where.visit] < 0 -> "本声部后面休止"
-        else -> plan.grid.tempoLabel + " BPM"
-    }
-    Column(Modifier.padding(horizontal = 4.dp, vertical = 3.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, color = Color.White, style = MaterialTheme.typography.labelLarge,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(info, color = Color(0xffa5daff), style = MaterialTheme.typography.labelSmall,
-            maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-    }
-}
-
-@Composable
-private fun GpSeek(r: GpReading, doc: GpDocument, plan: RoomPlan, room: SessionState?, free: Boolean) {
-    val length = if (free) (doc.course.length - .001) else (room?.roomEndUs ?: 0L).toDouble()
-    val value = if (free) r.preview ?: r.cursor else r.previewRoom?.toDouble() ?: plan.positionUs.toDouble()
-    Slider(modifier = Modifier.widthIn(max = 780.dp).fillMaxWidth().padding(horizontal = 14.dp),
-        value = (value / length.coerceAtLeast(1.0)).coerceIn(0.0, 1.0).toFloat(),
-        onValueChange = { part ->
-            if (free) r.preview = part * length
-            else r.previewRoom = room?.practice?.constrain((part * length).roundToLong()) ?: (part * length).roundToLong()
-        },
-        onValueChangeFinished = {
-            if (free) r.preview?.let {
-                r.play = r.play.copy(head = it, sinceUs = r.play.sinceUs?.let { Clock.nowUs() })
-            } else if (r.host && !r.syncRunning) r.previewRoom?.let { Session.seekTo(it) }
-            r.preview = null
-            r.previewRoom = null
-            r.follow()
+internal fun GpAwaitControls(
+    r: GpReading, sidebar: Boolean, buttons: Boolean, expand: () -> Unit, menu: () -> Unit
+) {
+    if (!sidebar && !buttons) return
+    Row(Modifier.background(ScoreInk.copy(alpha = .91f), RoundedCornerShape(22.dp))
+        .horizontalScroll(rememberScrollState()).padding(start = 10.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        when {
+            !r.canNavigate -> Text("手动看谱", color = Color.White)
+            !r.connected -> Text("等待房间同步", color = Color.White)
+            r.syncRunning -> Text("暂停后定位", color = Color.White)
+            else -> FilledTonalButton(onClick = r::alignAt) { Text("乐谱定位") }
         }
-    )
-}
-
-@Composable
-private fun GpKeys(r: GpReading, plan: RoomPlan, width: Dp) {
-    val mode = r.play.mode
-    val following = mode == VideoMode.BEAT && r.play.joined
-    val playing = if (mode == VideoMode.FREE) r.play.sinceUs != null else mode == VideoMode.SYNC && plan.isPlaying
-    val grid = r.gridForScore()
-    val scope = if (mode == VideoMode.SYNC && !plan.isPlaying && r.host) "房间" else "本机乐谱"
-    // Match the video deck. A paused sync transport can only move the host's room timeline.
-    val roomMove = mode == VideoMode.SYNC && !plan.isPlaying && r.host && r.connected
-    val canStep = if (roomMove) r.state.roomEndUs > 0L else r.canMove
-    val move: (BackStep, Boolean) -> Unit = { step, forward ->
-        if (roomMove) {
-            if (r.plan === plan && !plan.isPlaying && r.connected && r.play.mode == VideoMode.SYNC)
-                Session.stepBy(step, forward)?.let(r.notify)
-        } else r.move(step, forward)
-    }
-    val canToggle = when (mode) {
-        VideoMode.FREE -> true
-        VideoMode.BEAT -> !following && !r.restricted && r.connected && plan.isPlaying
-        VideoMode.SYNC -> r.host && r.connected
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        StepGroup(grid, false, move, Color.White, width, canStep, scope = scope)
-        if (following || mode == VideoMode.SYNC && !r.host) {
-            Text("跟随", modifier = Modifier.width(48.dp), textAlign = TextAlign.Center,
-                color = Color.White, style = MaterialTheme.typography.labelMedium)
-        } else ScoreKey(if (playing) Key.Pause else Key.Play,
-            if (mode == VideoMode.SYNC) "房间" else "本机乐谱", enabled = canToggle, action = r::togglePlay)
-        StepGroup(grid, true, move, Color.White, width, canStep, scope = scope)
+        if (r.canNavigate && !r.restricted) TextButton(onClick = { r.switch(VideoMode.FREE) }) {
+            Text("自由", color = Color.White)
+        }
+        if (sidebar) ScoreKey(Key.Expand, action = expand) else ScoreKey(Key.Shrink, action = menu)
     }
 }

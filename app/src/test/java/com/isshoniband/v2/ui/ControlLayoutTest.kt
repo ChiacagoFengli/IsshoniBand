@@ -6,6 +6,40 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ControlLayoutTest {
+    @Test fun gpAndVideoUseTheSameScopeForEveryControl() {
+        val pos = mutableDoubleStateOf(1_500_000.0)
+        for (host in listOf(true, false)) for (status in PlanState.entries) {
+            val plan = RoomPlan(state = status)
+            val room = ScoreRoom(plan, pos, pos, host, false, true)
+            for (mode in VideoMode.entries) for (diff in listOf(null, 0L, 1L, -1L)) {
+                if (mode != VideoMode.BEAT && diff != null) continue
+                fun actions(kind: ScoreKind) = ScorePlayback(host || mode != VideoMode.SYNC, pos, 90_000_000,
+                    RoomBookmarks(), null, RoomScrub({ false }, {}), {}, { _, _ -> }, {}, room,
+                    mode, diff = diff, kind = kind).let {
+                    listOf(it.canSeek(plan.isPlaying), it.canToggle, it.canStep, it.following, it.rescue, it.independent)
+                }
+                assertEquals("$host $status $mode $diff", actions(ScoreKind.VIDEO), actions(ScoreKind.GP))
+            }
+        }
+    }
+
+    @Test fun staffFitsBetweenPermanentControlsAndDoesNotJumpWhenTimedControlsHide() {
+        for ((w, h) in listOf(360f to 700f, 640f to 320f, 760f to 340f, 880f to 400f)) {
+            val layout = safeControls(w, h, ControlLayout())
+            val page = layout.pageInsets(permanent = true, preview = false)
+            assertTrue("$w $h", h - page.top - page.bottom >= 105f)
+            assertTrue("$w $h $page", layout.boxes.values.all {
+                it.bottom <= page.top + .01f || it.y >= h - page.bottom - .01f
+            })
+            val timed = layout.pageInsets(permanent = false, preview = false)
+            assertEquals(layout.boxes.getValue(ControlGroup.PULSE).bottom, timed.top, .01f)
+            assertEquals(0f, timed.bottom)
+            assertEquals(PageInsets(), layout.pageInsets(permanent = false, preview = true))
+            assertEquals(PageInsets(), safeControls(w, h, ControlLayout(showPulse = false)).pageInsets(false, false))
+        }
+        assertEquals(PageInsets(), safeControls(160f, 100f, ControlLayout()).pageInsets(true, false))
+    }
+
     @Test fun defaultLayoutsLeaveRoomForTheNoticeAndAllTouchTargets() {
         for (width in listOf(264, 300, 320, 343, 344, 360, 400, 480, 600, 620, 720, 840, 1280)) {
             for (height in listOf(320, 360, 560, 800, 1080)) {

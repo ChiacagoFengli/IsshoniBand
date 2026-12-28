@@ -122,11 +122,15 @@ fun RoomScreen(state: SessionState, context: Context) {
     }
     val songId = state.bookmarks.songId
     val gpDesk = remember(ctrl, songId) { GpDesk(context, ctrl, songId) }
-    GpWindows(gpDesk, state)
+    val gpSelection = gpDesk.selected
+    LaunchedEffect(gpDesk, gpDesk.document, gpSelection, plan.grid, state.bookmarks.presetName) {
+        gpDesk.refresh(plan.grid)
+    }
+    var pickGp by remember(ctrl, songId) { mutableStateOf(false) }
     val roomKey = if (isHost) null else songId
     fun canPick() = Session.controller.value === ctrl && Session.canPickTrack(songId) && !ctrl.loading
     var panel by remember(ctrl, roomKey) { mutableStateOf<RoomPanel?>(null) }
-    val close = { panel = null }
+    val close = { panel = null; pickGp = false }
     var bookmarkEditor by remember(ctrl) { mutableStateOf<BookmarkDraft?>(null) }
 
     var match by remember(ctrl, songId, plan.grid, plan.isPlaying) { mutableStateOf<Pair<TempoMismatch, Boolean>?>(null) }
@@ -199,7 +203,12 @@ fun RoomScreen(state: SessionState, context: Context) {
             if (!named) {
                 PanelDivider()
                 SettingRow("存为曲目", Symbol.Library,
-                    detail = if (ctrl.loaded) "包含当前分轨、编排和书签" else "保留当前编排和书签",
+                    detail = when {
+                        gpSelection != null && ctrl.loaded -> "包含分轨、GP 谱、编排和书签"
+                        gpSelection != null -> "包含 GP 谱、编排和书签"
+                        ctrl.loaded -> "包含当前分轨、编排和书签"
+                        else -> "保留当前编排和书签"
+                    },
                     enabled = editable, onClick = { panel = RoomPanel.SAVE_SONG })
             }
             if (!state.personal) {
@@ -212,7 +221,7 @@ fun RoomScreen(state: SessionState, context: Context) {
     }
     val settings: @Composable () -> Unit = {
         RoomSettings(
-            ctrl, plan, isHost, selectedDevice,
+            ctrl, plan, isHost, selectedDevice, gp = gpDesk.takeIf { !showingScore },
             onLocate = {
                 if (canPick()) {
                     val file = ctrl.trackFile
@@ -224,7 +233,43 @@ fun RoomScreen(state: SessionState, context: Context) {
             onMix = { panel = RoomPanel.MIX }, onDevice = { panel = RoomPanel.DEVICE }
         )
     }
-    if (showingScore && video != null) {
+    val gpSource = gpDesk.showing
+    val marks: (@Composable () -> Unit)? = if (isHost || state.bookmarks.items.isNotEmpty()) ({
+        BookmarkSection(state.bookmarks, isHost, ctrl.fileName, plan.grid, isHost && state.members.size == 1,
+            picker, state.roomEndUs, edit = { bookmarkEditor = it })
+    }) else null
+    val room = ScoreRoom(plan, position, displayPosition, isHost, state.personal, ctrl.accentEnabled,
+        statusText(state, plan.isPlaying), if (issue != null) ctrl.player::retryOutput else null)
+    if (gpSource != null) {
+        androidx.compose.runtime.key(gpDesk, gpSource) {
+            val reader = remember(gpDesk, gpSource) { GpReading(gpDesk, gpSource) {
+                Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+            } }
+            GpReader(reader, state, room, { gpDesk.showing = null }, picker::cancel, marks) { viewer ->
+                soundNotice()
+                val independent = viewer.playback.independent
+                if (!independent && !state.personal) songHeader()
+                StatusBanner(state, plan.isPlaying)
+                if (!state.personal || independent) BeatDeck(plan, position, ctrl.accentEnabled, ctrl::toggleAccent,
+                    landscape = false, isHost = isHost, metronomeOnly = pureClick || independent)
+                if (!independent) {
+                    TrackPanel(ctrl, state, plan, displayPosition, viewer.playback.seek, picker,
+                        onEditMark = { bookmarkEditor = it }, gp = gpDesk) { panel = RoomPanel.TRACK }
+                    if (state.personal) songHeader()
+                    settings()
+                } else {
+                    if (isHost) Panel {
+                        SettingRow("节拍器编排", Symbol.Metronome,
+                            detail = plan.grid.tempoLabel + " BPM · " + plan.grid.meterLabel,
+                            enabled = !plan.isPlaying, onClick = { panel = RoomPanel.SONG })
+                    }
+                    RoomSoundControls(ctrl, plan, selectedDevice, { panel = RoomPanel.MIX },
+                        { panel = RoomPanel.DEVICE }, showAccent = false)
+                }
+                if (!state.personal) MembersPanel(state)
+            }
+        }
+    } else if (showingScore && video != null) {
         val detached by ctrl.videoPlayback.collectAsState()
         val local = detached
         var confirmSync by remember(video, songId) { mutableStateOf(false) }
@@ -252,8 +297,6 @@ fun RoomScreen(state: SessionState, context: Context) {
         val toggleRoom: () -> Unit = {
             if (Session.plan.value.isPlaying) Session.pause() else Session.play()
         }
-        val room = ScoreRoom(plan, position, displayPosition, isHost, state.personal, ctrl.accentEnabled,
-            statusText(state, plan.isPlaying), if (issue != null) ctrl.player::retryOutput else null)
         val viewer = if (local != null) {
             independentControls(local, ctrl, room, state.bookmarks, store, video, changeMode)
         } else {
@@ -271,10 +314,7 @@ fun RoomScreen(state: SessionState, context: Context) {
                     } else null
                     error?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
                 }, changeMode, room, grid = plan.grid, trackStartUs = ctrl.trackTiming.scoreAt(0L), stepGrid = stepGrid)
-            VideoPanel(playback, if (isHost || state.bookmarks.items.isNotEmpty()) ({
-                BookmarkSection(state.bookmarks, isHost, ctrl.fileName, plan.grid, isHost && state.members.size == 1,
-                    picker, state.roomEndUs, edit = { bookmarkEditor = it })
-            }) else null)
+            ScorePanel(playback, marks)
         }
         ScoreViewer(
             file = video, mediaSong = ctrl.mediaSong,
@@ -356,10 +396,11 @@ fun RoomScreen(state: SessionState, context: Context) {
                     soundNotice()
                     StatusBanner(state, plan.isPlaying)
                     TrackPanel(ctrl, state, plan, displayPosition, seek, picker, onEditMark = { bookmarkEditor = it },
-                        onScore = { showingScore = true }) {
+                        onScore = { showingScore = true }, gp = gpDesk,
+                        onPickGp = { pickGp = true; panel = RoomPanel.TRACK }) {
+                        pickGp = false
                         panel = RoomPanel.TRACK
                     }
-                    GpRoomButton(gpDesk)
                     settings()
                     if (!state.personal) MembersPanel(state)
                 }
@@ -462,13 +503,16 @@ fun RoomScreen(state: SessionState, context: Context) {
                 close()
             })
         }
-        RoomPanel.SAVE_SONG -> NameDialog("存为曲目", "当前编排、书签和已选分轨会保存在本地曲库，同名曲目会自动编号。",
+        RoomPanel.SAVE_SONG -> NameDialog("存为曲目", "当前编排、书签和已选分轨、GP 谱会保存在本地曲库，同名曲目会自动编号。",
             "输入曲目名", onSave = { name ->
-                Session.saveSong(store.librarySnapshot().unusedName(name))
+                val title = store.librarySnapshot().unusedName(name)
+                val alignment = gpDesk.document?.alignment ?: gpDesk.selected?.let { gpDesk.suggested(it.id) }
+                Session.saveSong(title)
+                gpDesk.saveTo(title, alignment)
                 close()
             }, onDismiss = close, nameLabel = "曲目名")
-        RoomPanel.CREATE_SONG -> NewSongSheet(store, onDone = { name, file, draft ->
-            Session.createSong(name, file, draft?.grid, draft?.point)
+        RoomPanel.CREATE_SONG -> NewSongSheet(store, onDone = { name, file, draft, score ->
+            Session.createSong(name, file, draft?.grid, draft?.point, score)
             close()
         }, onDismiss = { panel = RoomPanel.PICK_SONG })
         RoomPanel.LEAVE -> {
@@ -509,7 +553,13 @@ fun RoomScreen(state: SessionState, context: Context) {
             onPick = { file, auto -> selectTrack(file, auto) },
             onDismiss = close, allowPreview = true,
             practice = state.personal && state.bookmarks.presetName.isBlank(),
-            partOf = if (isHost) state.bookmarks.presetName.ifBlank { null } else null
+            partOf = if (isHost) state.bookmarks.presetName.ifBlank { null } else null,
+            startGp = pickGp, onPickGp = { item ->
+                if (canPick() && gpDesk.choose(item)) {
+                    showingScore = false
+                    close()
+                }
+            }
         )
         null -> Unit
     }
@@ -586,6 +636,7 @@ private fun RoomSettings(
     plan: RoomPlan,
     isHost: Boolean,
     selectedDevice: DevicePreset?,
+    gp: GpDesk?,
     onLocate: () -> Unit,
     onSong: () -> Unit,
     onMix: () -> Unit,
@@ -609,13 +660,27 @@ private fun RoomSettings(
         grid.singleBeat -> "${stamp(point.fileUs)} 对应第 ${point.bar} 拍"
         else -> "${stamp(point.fileUs)} 对应第 ${point.bar} 小节第 ${point.beatIn(grid)} 拍"
     }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val score = gp?.selected
     Panel {
-        SettingRow(
-            "乐谱定位", Symbol.Align, detail = location,
-            value = if (ctrl.loaded) "" else "选分轨",
-            enabled = !ctrl.loading && !plan.isPlaying, onClick = onLocate
-        )
-        PanelDivider()
+        if (score == null || ctrl.loaded) {
+            SettingRow(
+                if (score == null) "乐谱定位" else "音视频定位", Symbol.Align, detail = location,
+                value = if (ctrl.loaded) "" else "选分轨",
+                enabled = !ctrl.loading && !plan.isPlaying, onClick = onLocate
+            )
+            PanelDivider()
+        }
+        if (gp != null && score != null && gp.showing == null) {
+            val anchor = gp.document?.alignment ?: gp.suggested(score.id)
+            val valid = anchor != null && anchor.tempo == grid.effectiveBpm && anchor.meter == grid.beatsPerBar
+            val warning = gp.document?.course?.warning
+            SettingRow("GP 乐谱定位", Symbol.Align, detail = warning ?: score.name,
+                value = if (warning != null) "手动" else if (valid) "已对齐" else "待核对",
+                enabled = !ctrl.loading && !plan.isPlaying,
+                onClick = { gp.openSelected(context, locate = true) })
+            PanelDivider()
+        }
         SettingRow(
             if (isHost) "编排" else "编排 · 跟随主机",
             Symbol.Metronome, detail = song, onClick = if (isHost) onSong else null

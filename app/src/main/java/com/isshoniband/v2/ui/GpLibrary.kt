@@ -21,62 +21,103 @@ import com.isshoniband.v2.sync.SessionState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+internal fun Grid.gpSummary() = tempoLabel.removeSuffix(".00") + " BPM · " + beatsPerBar + "/4"
+
 internal data class GpDocument(
     val source: GpSource, val chart: GpChart, val course: GpCourse, val alignment: GpAlignment?
 )
 
 internal class GpDesk(context: Context, val controller: RoomController?, private val songId: String) {
-    val files = GpFiles(context)
+    private val store = com.isshoniband.v2.prefs.PresetStore(context)
+    val files = store.gp
     var document by mutableStateOf<GpDocument?>(null)
         private set
     var showing by mutableStateOf<GpSource?>(null)
+    var expanded by mutableStateOf<String?>(null)
     var picking by mutableStateOf(false)
     var revision by mutableIntStateOf(0)
-    private val scope get() = if (controller == null) "" else Session.state.value.bookmarks.presetName
+    val scope get() = if (controller != null && Session.state.value.role == com.isshoniband.v2.sync.Role.HOST)
+        Session.state.value.bookmarks.presetName else ""
     val current get() = controller == null ||
         Session.controller.value === controller && Session.state.value.bookmarks.songId == songId
     val isRoom get() = controller != null
-    // This score supplies the running solo clock. Replacing it would discard its stop time.
+    private val saved = controller?.gpChoice?.takeIf { it.first == songId }
+    var selected by mutableStateOf(files.find(if (saved != null) saved.second else files.last(scope)))
+        private set
     val lockedForPractice get() = controller != null && Session.state.value.personal &&
-        !controller.loaded && document?.alignment != null && Session.plan.value.isPlaying
-    fun canOpen(id: String) = !lockedForPractice || document?.source?.info?.id == id
-    fun preferred() = files.last(scope)
+        !controller.loaded && selected != null && Session.plan.value.isPlaying
+    fun canOpen(id: String) = !lockedForPractice || selected?.id == id
+
+    fun choose(item: GpFile?): Boolean {
+        if (!current || controller?.loading == true || isRoom && Session.plan.value.isPlaying) return false
+        if (selected?.id != item?.id) {
+            locateOnOpen = false
+            document = null
+            showing = null
+            if (isRoom && Session.state.value.personal && controller?.loaded == false) Session.endLoop()
+        }
+        selected = item
+        controller?.gpChoice = songId to item?.id
+        if (item != null) files.attach(item.id, scope)
+        refresh(Session.plan.value.grid)
+        return true
+    }
+
+    fun saveTo(name: String, alignment: GpAlignment?) {
+        val item = selected ?: return
+        if (!current || name.isBlank() || scope != name) return
+        files.bind(item.id, name, alignment)
+    }
 
     fun accept(source: GpSource, chart: GpChart): GpDocument {
         check(current && canOpen(source.info.id))
         val course = chart.course()
-        val stored = files.accept(source)
-        val existing = document?.takeIf { it.source.info.id == stored.info.id }
-        // A recalled file can suggest a location. Only an alignment verified in this session starts following.
-        val doc = GpDocument(stored, chart, course, existing?.alignment)
+        val stored = files.accept(source, chart)
+        val id = stored.info.id
+        val existing = document?.takeIf { it.source.info.id == id }
+        val alignment = if (existing != null) existing.alignment else suggested(id)
+        val doc = GpDocument(stored, chart, course, alignment?.takeIf { it.fits(Session.plan.value.grid, course) })
+        selected = stored.info
+        controller?.gpChoice = songId to id
+        if (isRoom) files.attach(id, scope)
         document = doc
         revision++
         return doc
     }
 
-    fun suggested(id: String) = files.alignment(id, scope)
+    fun suggested(id: String) = if (isRoom && scope.isEmpty() && Session.isGpDraft(id))
+        files.draftAlignment(id) else files.alignment(id, scope)
 
     fun align(alignment: GpAlignment?) {
         val doc = document ?: return
         if (!current) return
         document = doc.copy(alignment = alignment)
-        files.bind(doc.source.info.id, scope, alignment)
+        val id = doc.source.info.id
+        if (scope.isEmpty() && isRoom && Session.isGpDraft(id)) files.setDraftAlignment(id, alignment)
+        else files.bind(id, scope, alignment)
+        refresh(Session.plan.value.grid)
     }
 
     fun refresh(grid: Grid) {
-        if (!current) return
+        if (!current || controller == null) return
         val doc = document
-        val alignment = doc?.alignment
-        val matches = alignment != null && alignment.fits(grid, doc.course)
-        if (alignment != null && !matches) document = doc.copy(alignment = null)
-        if (matches && scope.isNotEmpty() && files.last(scope) != doc.source.info.id)
-            files.bind(doc.source.info.id, scope, alignment)
-        controller?.setPracticeScoreLength(if (matches) doc.course.endUs(grid, alignment.offset) else 0L)
+        val item = selected
+        val anchor = if (doc == null && item != null) suggested(item.id) else doc?.alignment
+        val length = when {
+            anchor == null || item == null || grid.effectiveBpm != anchor.tempo || grid.beatsPerBar != anchor.meter -> 0L
+            doc != null && anchor.fits(grid, doc.course) -> doc.course.endUs(grid, anchor.offset)
+            doc == null && item.grid() != null && item.meter == anchor.meter && anchor.offset in (-9999 * item.meter) until item.beats &&
+                anchor.visit in 0 until item.beats / item.meter && anchor.beat in 0 until item.meter ->
+                kotlin.math.ceil((item.beats - anchor.offset) * grid.beatUs).toLong()
+            else -> 0L
+        }
+        controller.setPracticeScoreLength(length)
     }
 
     fun remove(item: GpFile): Boolean {
-        if (!files.remove(item)) return false
+        if (!store.removeGp(item)) return false
         if (document?.source?.info?.id == item.id) document = null
+        if (selected?.id == item.id) selected = null
         revision++
         return true
     }
@@ -86,111 +127,105 @@ internal class GpDesk(context: Context, val controller: RoomController?, private
         picking = false
         showing = source
     }
-}
 
-@Composable
-internal fun GpLibraryPage(enabled: Boolean) {
-    val context = LocalContext.current
-    val desk = remember { GpDesk(context, null, "") }
-    GpLibraryList(desk, enabled, Modifier.fillMaxSize())
-    GpWindows(desk, null)
-}
-
-@Composable
-internal fun GpRoomButton(desk: GpDesk) {
-    val name = desk.document?.source?.info?.name.orEmpty()
-    Panel {
-        SettingRow("打开乐谱", Symbol.Library, value = "GP", detail = name,
-            enabled = desk.controller?.loading != true) {
-            val source = desk.document?.source
-            if (source == null) desk.picking = true else desk.open(source)
-        }
+    var locateOnOpen = false
+    fun openSelected(context: Context, locate: Boolean = false) {
+        locateOnOpen = locate
+        val file = selected ?: return
+        try { open(files.open(file)) }
+        catch (_: Exception) { Toast.makeText(context, "本机副本缺失，请重新导入", Toast.LENGTH_SHORT).show() }
     }
 }
 
 @Composable
-internal fun GpWindows(desk: GpDesk, state: SessionState?) {
-    val plan by Session.plan.collectAsState()
-    val doc = desk.document
-    if (state != null) {
-        LaunchedEffect(desk, doc, plan.grid, state.bookmarks.presetName) { desk.refresh(plan.grid) }
-    }
-    CompositionLocalProvider(LocalHomeSide provides null) {
-        val source = desk.showing
-        if (source != null) key(desk, source) {
-            GpReader(desk, source, state, plan, onClose = { desk.showing = null })
-        }
-        if (desk.picking) SheetFrame("GP 乐谱", { desk.picking = false }, closeLabel = "返回") {
-            GpLibraryList(desk, !plan.isPlaying, Modifier.weight(1f).fillMaxWidth())
-        }
-    }
-}
-
-@Composable
-private fun GpLibraryList(desk: GpDesk, enabled: Boolean, modifier: Modifier) {
+internal fun GpLibraryList(
+    desk: GpDesk, enabled: Boolean, modifier: Modifier, partOf: String? = null,
+    hideBound: Boolean = false,
+    listState: androidx.compose.foundation.lazy.LazyListState = androidx.compose.foundation.lazy.rememberLazyListState(),
+    onPick: ((GpFile) -> Unit)? = null
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val entries = remember(desk, desk.revision) {
-        val preferred = desk.preferred()
-        desk.files.entries().sortedByDescending { it.id == preferred }
+    val linked = remember(desk, desk.revision, partOf) { desk.files.parts(partOf.orEmpty()).map { it.id }.toSet() }
+    val entries = remember(desk, desk.revision, linked, hideBound) {
+        val preferred = desk.files.last(partOf.orEmpty())
+        desk.files.entries().filterNot { hideBound && it.id in linked }
+            .sortedBy { if (it.id == preferred) 0 else if (it.id in linked) 1 else 2 }
     }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var deleting by remember { mutableStateOf<GpFile?>(null) }
+    var validating by remember { mutableStateOf<GpSource?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && desk.current && !busy) scope.launch {
+        if (uri != null && enabled && !busy) scope.launch {
             busy = true
             error = ""
             try {
-                val source = desk.files.stage(uri)
-                if (desk.isRoom && Session.plan.value.isPlaying) {
-                    source.discard()
-                    error = "请暂停后再导入乐谱"
-                } else desk.open(source)
+                validating = desk.files.stage(uri)
             } catch (e: CancellationException) { throw e }
-            catch (e: IllegalArgumentException) { error = e.message.orEmpty().take(100).ifBlank { "文件格式无法识别" } }
+            catch (e: IllegalArgumentException) { error = e.message.orEmpty().take(140).ifBlank { "文件格式无法识别" } }
             catch (_: Exception) { error = "文件无法读取，请检查文件、可用空间和访问权限" }
             finally { busy = false }
         }
     }
-    LazyColumn(modifier, contentPadding = PaddingValues(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+    validating?.let { source ->
+        key(source) {
+            ValidateGp(desk, source, { message -> error = message; validating = null }) { item ->
+                validating = null
+                desk.revision++
+                if (enabled && onPick != null) onPick(item) else desk.expanded = item.id
+            }
+        }
+    }
+    LazyColumn(modifier, state = listState, contentPadding = PaddingValues(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         item {
             Button(enabled = enabled && !busy, modifier = Modifier.fillMaxWidth(), onClick = {
                 runCatching { picker.launch(arrayOf("*/*")) }.onFailure { error = "未能打开文件选择器" }
             }) { Text(if (busy) "正在读取…" else "导入 GP 乐谱") }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (error.isNotEmpty()) Notice(error, true)
-            if (!enabled && desk.isRoom) SupportingText(if (desk.lockedForPractice) "请先暂停再换谱" else "暂停后可以导入和移除乐谱")
         }
-        if (entries.isEmpty()) item { EmptyState(Symbol.Library, "还没有乐谱", "支持 .gp3、.gp4、.gp5、.gpx 和 .gp") }
+        if (entries.isEmpty()) item {
+            EmptyState(Symbol.Library, if (hideBound && linked.isNotEmpty()) "没有其他乐谱" else "还没有乐谱",
+                "支持 .gp3、.gp4、.gp5、.gpx 和 .gp")
+        }
         items(entries, key = { it.id }) { entry ->
             val duplicate = entries.count { it.name == entry.name } > 1
             Panel {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) {
-                        val size = "${(entry.bytes + 1023) / 1024} KB"
-                        val detail = listOfNotNull(
-                            if (entry.id == desk.preferred()) "上次选用" else null,
-                            size, if (duplicate) entry.id.take(6) else null
-                        ).joinToString(" · ")
-                        SettingRow(entry.name, detail = detail, enabled = !busy && (enabled || desk.canOpen(entry.id))) {
+                val detail = listOfNotNull(
+                    if (entry.id in linked) "本曲乐谱" else null,
+                    entry.grid()?.gpSummary(),
+                    sizeText(entry.bytes), if (duplicate) entry.id.take(6) else null
+                ).joinToString(" · ")
+                SettingRow(entry.name, Symbol.Library, detail = detail, enabled = enabled && !busy,
+                    value = if (onPick != null) (if (hideBound) "加入" else "选用") else if (desk.expanded == entry.id) "收起" else "展开") {
+                    if (runCatching { desk.files.open(entry) }.isFailure) {
+                        error = "本机副本缺失，请重新导入"
+                    } else if (onPick != null) onPick(entry)
+                    else desk.expanded = if (desk.expanded == entry.id) null else entry.id
+                }
+                if (onPick == null && desk.expanded == entry.id) {
+                    PanelDivider()
+                    LibraryStartButtons(score = entry, enabled = enabled && !busy)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        TextButton(enabled = enabled && !busy, onClick = {
                             try { desk.open(desk.files.open(entry)) }
                             catch (_: Exception) { error = "本机副本缺失，请重新导入" }
+                        }) { Text("看谱") }
+                        TextButton(enabled = enabled && !busy, onClick = { deleting = entry }) {
+                            Text("移除", color = MaterialTheme.colorScheme.error)
                         }
                     }
-                    TextButton(onClick = { deleting = entry }, enabled = enabled && !busy) { Text("移除") }
                 }
             }
         }
     }
     deleting?.let { item ->
         AlertDialog(onDismissRequest = { deleting = null }, title = { Text("移除这份乐谱？") },
-            text = { Text(item.name + "\n将移除本机曲库副本及其定位。手机中的原文件会保留。") },
+            text = { Text(item.name + "\n将移除本机曲库副本及其曲目关联、定位和书签。手机中的原文件会保留。") },
             confirmButton = {
-                TextButton(enabled = enabled, onClick = {
-                    if (desk.remove(item)) {
-                        if (desk.showing?.info?.id == item.id) desk.showing = null
-                    } else Toast.makeText(context, "移除失败，请重试", Toast.LENGTH_SHORT).show()
+                TextButton(enabled = enabled && !busy, onClick = {
+                    if (!desk.remove(item)) Toast.makeText(context, "移除失败，请重试", Toast.LENGTH_SHORT).show()
                     deleting = null
                 }) { Text("移除") }
             }, dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } })

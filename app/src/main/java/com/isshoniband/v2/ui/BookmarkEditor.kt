@@ -136,7 +136,7 @@ internal fun BookmarkEditor(
                         val message = when {
                             time.minutes.isEmpty() || time.seconds.isEmpty() || time.millis.isEmpty() -> "请填完整时间"
                             (time.seconds.toIntOrNull() ?: 60) > 59 -> "秒数应在 0 到 59 之间"
-                            exceeds -> if (localSave == null) "超出全队分轨范围" else "超出本机视频范围"
+                            exceeds -> if (localSave == null) "超出全队分轨范围" else "超出本机文件范围"
                             else -> "时间不能超过 24 小时"
                         }
                         Text(message, color = colors.error, style = MaterialTheme.typography.bodySmall,

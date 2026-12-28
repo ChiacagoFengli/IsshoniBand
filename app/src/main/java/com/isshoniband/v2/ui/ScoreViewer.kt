@@ -56,6 +56,7 @@ internal fun ScoreViewer(
     playback: ScorePlayback,
     mediaSong: String = "",
     marks: (@Composable () -> Unit)? = null,
+    gp: GpReading? = null,
     menu: @Composable (close: () -> Unit) -> Unit
 ) {
     val context = LocalContext.current
@@ -65,7 +66,9 @@ internal fun ScoreViewer(
     }
     val view = LocalView.current
     val owner = LocalLifecycleOwner.current
-    var visible by remember(file) { mutableStateOf(file != null && !SoftwarePrefs.startFullscreen) }
+    val window = activity.window
+    val realScore = file != null || gp != null
+    var visible by remember(file, gp) { mutableStateOf(realScore && !SoftwarePrefs.startFullscreen) }
     var marksOpen by remember(file, playback.bookmarks.songId, marks != null, playback.independent) { mutableStateOf(false) }
     val store = remember(context) { com.isshoniband.v2.prefs.PresetStore(context) }
     var framing by remember(file, mediaSong) { mutableStateOf(
@@ -75,6 +78,7 @@ internal fun ScoreViewer(
     var extent by remember { mutableStateOf(IntSize.Zero) }
     var mediaAspect by remember(file) { mutableFloatStateOf(16f / 9f) }
     var mediaSize by remember(file) { mutableStateOf(IntSize.Zero) }
+    var gpDeckHeight by remember(gp) { mutableIntStateOf(0) }
     val framingNow = candidate ?: framing
     val adjust = { candidate = framing; marksOpen = false }
     var active by remember { mutableStateOf(false) }
@@ -90,24 +94,28 @@ internal fun ScoreViewer(
             buttons = false
         }
     }
-    BackHandler {
+    LaunchedEffect(gp?.requestMenu) {
+        if (gp != null && gp.requestMenu > 0) visible = true
+    }
+    val back: () -> Unit = {
         when {
             candidate != null -> candidate = null
             marksOpen -> { marksOpen = false; showButtons() }
-            !visible && file != null -> visible = true
+            !visible && realScore -> visible = true
             else -> onExit()
         }
     }
-    DisposableEffect(activity, view, owner) {
+    BackHandler(onBack = back)
+    DisposableEffect(activity, view, owner, window) {
         val orientation = activity.requestedOrientation
-        val controller = WindowCompat.getInsetsController(activity.window, view)
+        val controller = WindowCompat.getInsetsController(window, view)
         val behavior = controller.systemBarsBehavior
         val bars = WindowInsetsCompat.Type.systemBars()
         fun hideBars() {
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(bars)
         }
-        // 视频优先横屏。系统未切换方向时按实际可用窗口排版。
+        // 两种谱共用方向偏好。系统未切换方向时按实际可用窗口排版。
         if (!activity.isInMultiWindowMode) {
             activity.requestedOrientation = if (SoftwarePrefs.followOrientation) ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
                 else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -141,7 +149,10 @@ internal fun ScoreViewer(
             .displayCutoutPadding().clipToBounds()
         Box(stage.onSizeChanged { extent = it }, contentAlignment = Alignment.Center) {
             // 用原始画面计算平移边界，黑边不参与缩放。
-            Box(Modifier.aspectRatio(mediaAspect).onSizeChanged { mediaSize = it }.graphicsLayer {
+            if (gp != null) {
+                val deckDp = with(LocalDensity.current) { gpDeckHeight.toDp() }
+                GpPaper(gp, playback, sidebar, deckDp, timeout == 0)
+            } else Box(Modifier.aspectRatio(mediaAspect).onSizeChanged { mediaSize = it }.graphicsLayer {
                 scaleX = framingNow.zoom
                 scaleY = framingNow.zoom
                 translationX = size.width * framingNow.x
@@ -161,12 +172,17 @@ internal fun ScoreViewer(
             }
             marksOpen -> Modifier.pointerInput(Unit) { detectTapGestures { marksOpen = false; showButtons() } }
             sidebar -> Modifier // 分栏下只允许用明确的全屏按钮进入全屏。
-            else -> Modifier.scoreInput(gestures, onTap = { if (buttons && timeout > 0) buttons = false else showButtons() }) {
+            else -> Modifier.scoreInput(gestures, page = gp, onTap = { if (buttons && timeout > 0) buttons = false else showButtons() }) {
                 visible = true
-                if (file == null) Toast.makeText(context, "已识别：" + it.label, Toast.LENGTH_SHORT).show()
+                if (!realScore) Toast.makeText(context, "已识别：" + it.label, Toast.LENGTH_SHORT).show()
             }
         }
-        Box(stage.then(input))
+        if (gp == null || gp.loaded) Box(stage.then(input))
+        if (gp?.browsing == true && gp.canNavigate && (gp.aligned || !gp.follows) && !marksOpen) {
+            Box(stage.padding(6.dp), contentAlignment = Alignment.CenterEnd) {
+                Button(onClick = gp::follow) { Text("回到当前拍") }
+            }
+        }
         if (candidate == null && (sidebar || marksOpen) && (playback.trackStartUs > 0 || playback.following)) {
             // 等待状态独立于可自动收起的浮动按钮。
             Box(stage.padding(10.dp), contentAlignment = Alignment.TopCenter) {
@@ -193,7 +209,11 @@ internal fun ScoreViewer(
                         }
                     }
                 }
-                sidebar -> ScoreTransport(playback, playing, close)
+                gp != null && !gp.loaded -> Unit
+                gp != null && !playback.ready -> GpAwaitControls(gp, sidebar, buttons, close) { visible = true }
+                sidebar -> Box(Modifier.onSizeChanged { if (gp != null) gpDeckHeight = it.height }) {
+                    ScoreTransport(playback, playing, close)
+                }
                 marksOpen && marks != null -> {
                     Surface(modifier = Modifier.widthIn(max = 360.dp).heightIn(max = 400.dp),
                         shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surface) {

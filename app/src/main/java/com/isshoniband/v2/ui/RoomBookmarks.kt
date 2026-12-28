@@ -57,7 +57,7 @@ internal fun BookmarkSection(
     picker: PracticePicker,
     endUs: Long,
     edit: (BookmarkDraft) -> Unit,
-    local: VideoBookmarks? = null
+    local: LocalScoreBookmarks? = null
 ) {
     val count = book.items.size
     if (!host && count == 0) return
@@ -78,7 +78,7 @@ internal fun BookmarkSection(
             Modifier.weight(1f).then(toggle).heightIn(min = 44.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val title = if (local != null) "视频书签" else "书签"
+            val title = if (local != null) local.title + "书签" else "书签"
             Text(if (count == 0) title else "$title · $count", style = MaterialTheme.typography.titleSmall)
             if (count > 0) {
                 Icon(

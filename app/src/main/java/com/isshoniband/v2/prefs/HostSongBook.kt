@@ -147,6 +147,8 @@ internal data class SongLibrary(
     }
 }
 
+internal fun gpDraftKey(id: String) = "/gp/$id"
+
 /** 每个主机房间一份，只在主线程响应操作。成员只有 RoomBookmarks 的只读快照。 */
 internal class HostSongBook(
     private var library: SongLibrary,
@@ -154,13 +156,14 @@ internal class HostSongBook(
     private val persist: (SongLibrary, String) -> Unit
 ) {
     private var file = ""
+    private var scoreDraft: String? = null
     private var selected = ""
     private var revision = 0L
     private var songId = java.util.UUID.randomUUID().toString()
     private val active: TrackPreset? get() = library.tracks.find { it.name == selected }
 
     // “/” 不会出现在分轨文件名中，个人节拍器草稿也不会吃掉合排的临时书签。
-    private val draftKey get() = if (personal && file.isEmpty()) "/personal" else file
+    private val draftKey get() = scoreDraft ?: if (personal && file.isEmpty()) "/personal" else file
     val savedGrid: Grid? get() = (active?.grid() ?: library.files.grids[draftKey])?.copy(anchorUs = 0L)
 
     var snapshot = snapshotOfCurrentSong()
@@ -194,6 +197,7 @@ internal class HostSongBook(
     }
 
     private fun bind(name: String) {
+        scoreDraft = null
         selected = name
         if (file.isNotEmpty()) {
             val files = library.files
@@ -203,9 +207,18 @@ internal class HostSongBook(
 
     // 单独打开文件只读取它自己的临时编排，即使文件已在一首或多首曲目中。
     fun openFile(key: String) {
-        if (file == key && selected.isBlank()) return
+        if (file == key && selected.isBlank() && scoreDraft == null) return
         selected = ""
+        scoreDraft = null
         file = key
+        commit()
+    }
+
+    // 直接从曲库打开 GP 也要隔离草稿，不能把内部键当成音视频分轨保存或分享。
+    fun openGp(id: String) {
+        selected = ""
+        file = ""
+        scoreDraft = gpDraftKey(id)
         commit()
     }
 
@@ -218,8 +231,9 @@ internal class HostSongBook(
 
     // 打开曲目不改变旧分轨的归属。分轨只在明确添加时绑定。
     fun resetSong() {
-        if (selected.isNotEmpty()) songId = java.util.UUID.randomUUID().toString()
+        songId = java.util.UUID.randomUUID().toString()
         selected = ""
+        scoreDraft = null
         file = ""
         commit()
     }
@@ -228,6 +242,7 @@ internal class HostSongBook(
         val song = library.tracks.firstOrNull { it.name == name } ?: return null
         if (name != selected) songId = java.util.UUID.randomUUID().toString()
         selected = name
+        scoreDraft = null
         file = library.files.selection(name, personal)
         commit()
         return song
@@ -277,6 +292,7 @@ internal class HostSongBook(
     fun newSong(title: String, key: String, grid: Grid, audition: Grid? = null) {
         songId = java.util.UUID.randomUUID().toString()
         selected = ""
+        scoreDraft = null
         file = key
         val name = library.unusedName(title)
         if (key.isEmpty()) {
@@ -319,7 +335,7 @@ internal class HostSongBook(
             (files.loopMarks - loopKey) + ("preset:$name" to saved) else files.loopMarks
         library = library.copy(
             tracks = library.tracks.filterNot { it.name == name } + preset,
-            files = if (adoptDraft) files.copy(drafts = files.drafts - draftKey, grids = if (file.isEmpty()) files.grids - draftKey else files.grids, loopMarks = moved) else files
+            files = if (adoptDraft) files.copy(drafts = files.drafts - draftKey, grids = if (file.isEmpty() && scoreDraft == null) files.grids - draftKey else files.grids, loopMarks = moved) else files
         )
         // 曲库试听和编排只改节拍，不抢走排练或个人的分轨选择。
         if (existing == null || selected != name) {

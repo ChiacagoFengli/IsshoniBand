@@ -47,14 +47,31 @@
         });
         return { type:'score', bpm: Number(doc.tempo) || 0, tempoChange, bars, tracks };
     }
+    function pageScale() {
+        return Math.min(1,Math.max(.6,(window.innerHeight-16)/207));
+    }
+    let resizeTimer;
+    window.addEventListener('resize', () => {
+        clearTimeout(resizeTimer);
+        resizeTimer=setTimeout(() => {
+            if (!api || !score) return;
+            const size=zoom/100*pageScale();
+            if (Math.abs(size-api.settings.display.scale)<.002) return;
+            render(selected,zoom,profileMode);
+        },135);
+    });
+    let profileMode=0;
     function render(choice, size, profile) {
+        profileMode=profile;
         selected = Math.min(Math.max(choice, 0), score.tracks.length - 1);
         zoom = Math.min(180, Math.max(55, size));
         ready = false;
         area.style.display = line.style.display = 'none';
         scrollTarget = -1;
         const track = meta.tracks[selected];
-        api.settings.display.scale = zoom / 100;
+        // Match a staff to a short viewport when the transport is permanently visible.
+        // The user's zoom remains relative to this reference size.
+        api.settings.display.scale = zoom / 100 * pageScale();
         api.settings.display.staveProfile = track.canTab && profile === 1 ? alphaTab.StaveProfile.Tab
             : track.canTab && profile === 2 ? alphaTab.StaveProfile.ScoreTab : alphaTab.StaveProfile.Default;
         api.updateSettings();

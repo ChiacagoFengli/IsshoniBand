@@ -432,6 +432,8 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
     }
 
     // A private score can give a solo metronome a finite timeline. It is never a member track.
+    // 同曲选音轨和选谱互不干扰。曲目变更后只认新歌的本机记录。
+    internal var gpChoice: Pair<String, String?>? = null
     private var gpEndUs = 0L
     private var gpGrid: Pair<Double, Int>? = null
     private var gpEndJob: Job? = null

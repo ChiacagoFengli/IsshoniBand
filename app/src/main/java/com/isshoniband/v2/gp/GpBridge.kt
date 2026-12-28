@@ -155,6 +155,10 @@ internal class GpBridge(private val source: File, private val listener: GpListen
         }
     }
 
+    fun scrollBy(x: Float, y: Float) {
+        if (!disposed && ready) view?.scrollBy(x.toInt(), y.toInt())
+    }
+
     fun reveal(bar: Int) = post("""{"type":"reveal","bar":$bar}""")
 
     fun dispose() {

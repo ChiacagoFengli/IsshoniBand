@@ -170,7 +170,7 @@ internal fun VideoSettings(onTry: () -> Unit, onEdit: () -> Unit, onDismiss: () 
                 SwitchLine("跟随设备旋转", SoftwarePrefs.followOrientation, "关闭时看谱优先使用横屏。", onChange = SoftwarePrefs::rotate)
             }
         }
-        SectionLabel("进入视频模式时")
+        SectionLabel("进入视频谱或 GP 谱时")
         Panel(inset = 12.dp) {
             Choices(listOf("先显示菜单", "直接全屏"), if (SoftwarePrefs.startFullscreen) 1 else 0) {
                 SoftwarePrefs.videoMode(it == 1)

@@ -52,27 +52,37 @@ internal class ScoreRoom(
     }
 }
 
+internal enum class ScoreKind(val title: String) {
+    VIDEO("视频"), GP("乐谱"), GP_PREVIEW("乐谱")
+}
+
 internal class ScorePlayback(
     val canControl: Boolean, val position: DoubleState, val endUs: Long,
     val bookmarks: RoomBookmarks, val practice: PracticeLoop?, val seek: RoomScrub,
     val toggle: () -> Unit, val move: (BackStep, Boolean) -> Unit, val changeMode: (VideoMode) -> Unit,
     val room: ScoreRoom, val mode: VideoMode = VideoMode.SYNC, val grid: Grid = room.plan.grid,
-    val trackStartUs: Double = 0.0, val diff: Long? = null, val stepGrid: Grid = grid
+    val trackStartUs: Double = 0.0, val diff: Long? = null, val stepGrid: Grid = grid,
+    val kind: ScoreKind = ScoreKind.VIDEO, val ready: Boolean = true,
+    val scoreInfo: (() -> String?)? = null
 ) {
+    val isGp get() = kind != ScoreKind.VIDEO
+    val standalone get() = kind == ScoreKind.GP_PREVIEW
+    val localTitle get() = "本机" + kind.title
     val independent get() = mode != VideoMode.SYNC
     val following get() = mode == VideoMode.BEAT && diff != null
-    val rescue get() = !independent && room.plan.isPlaying && practice == null
-    val canStep get() = endUs > 0 && (rescue || canControl)
-    val canToggle get() = canControl && !following && (mode != VideoMode.BEAT || room.plan.isPlaying)
+    val rescue get() = ready && !independent && room.plan.isPlaying && practice == null
+    val canStep get() = ready && (rescue && (isGp || endUs > 0) || endUs > 0 && canControl &&
+        (independent || !room.plan.isPlaying || practice != null))
+    val canToggle get() = ready && canControl && !following && (mode != VideoMode.BEAT || room.plan.isPlaying)
     val scope get() = when {
-        independent -> "本机视频"
+        independent -> localTitle
         rescue -> room.name + " · 移拍仅本机"
         else -> room.name
     }
     val toggleLabel get() = when {
         following -> if (room.personal) "跟随节拍器" else "跟随主机"
         mode == VideoMode.BEAT -> if (room.plan.isPlaying) "本机进场" else "等待起拍"
-        independent -> "本机视频"
+        independent -> localTitle
         else -> room.name
     }
 }
@@ -134,10 +144,10 @@ internal fun ScoreTransport(player: ScorePlayback, playing: Boolean, expand: () 
     ScoreDeck(player, playing, expand)
 }
 
-internal fun alignmentLabel(diff: Long?): String = when {
+internal fun alignmentLabel(diff: Long?, title: String = "视频"): String = when {
     diff == null -> "待对拍"
-    diff > 0 -> "视频提前 $diff 拍"
-    diff < 0 -> "视频落后 ${-diff} 拍"
+    diff > 0 -> "${title}提前 $diff 拍"
+    diff < 0 -> "${title}落后 ${-diff} 拍"
     else -> "已对齐"
 }
 
@@ -152,12 +162,12 @@ private fun ClockReadout(player: ScorePlayback, modifier: Modifier) {
     }
     val detail by remember(player) {
         derivedStateOf {
-            if (player.mode == VideoMode.BEAT) alignmentLabel(player.diff)
+            if (player.mode == VideoMode.BEAT) alignmentLabel(player.diff, player.kind.title)
             else if (player.rescue) player.scope
-            else if (player.independent) "本机视频 · 自由"
+            else if (player.independent) player.scoreInfo?.invoke() ?: (player.localTitle + " · 自由")
             else if (player.canControl && !player.room.plan.isPlaying)
                 startHint(player.grid, player.seek.preview ?: player.position.doubleValue.toLong(), player.practice)
-            else scoreLabel(player.grid, player.seek.preview ?: player.position.doubleValue.toLong())
+            else player.scoreInfo?.invoke() ?: scoreLabel(player.grid, player.seek.preview ?: player.position.doubleValue.toLong())
         }
     }
     val font = with(LocalDensity.current) { 12.dp.toSp() }
@@ -174,10 +184,10 @@ internal fun ScoreRail(player: ScorePlayback, modifier: Modifier) {
     val now = player.seek.preview?.toDouble() ?: player.position.doubleValue
     TimelineSlider(now, player.endUs, true, player.bookmarks, player.practice,
         player.seek, video = true, grid = player.grid, modifier = modifier.padding(horizontal = 8.dp),
-        progressLabel = if (player.independent) "本机视频进度" else "房间播放进度")
+        progressLabel = if (player.independent) player.localTitle + "进度" else "房间播放进度")
 }
 
-internal fun ScorePlayback.canSeek(playing: Boolean) = endUs > 0 && when (mode) {
+internal fun ScorePlayback.canSeek(playing: Boolean) = ready && endUs > 0 && when (mode) {
     VideoMode.FREE -> true
     VideoMode.BEAT -> false
     VideoMode.SYNC -> canControl && !playing
@@ -204,7 +214,7 @@ private fun ScoreDeck(player: ScorePlayback, playing: Boolean, open: () -> Unit)
                 ScoreRail(player, Modifier.fillMaxWidth().height(48.dp))
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = center) {
-                VideoModeSwitch(player.mode, player.changeMode,
+                if (!player.standalone) VideoModeSwitch(player.mode, player.changeMode,
                     Modifier.width(150.dp.coerceAtMost((available - 48.dp).coerceAtLeast(0.dp))), darkDeck = true)
                 if (wide) {
                     Spacer(Modifier.weight(1f))
@@ -238,7 +248,7 @@ internal fun TransportKeys(
     player: ScorePlayback, playing: Boolean, touched: () -> Unit, split: Boolean, iconScale: Float = 1f
 ) {
     val move: (BackStep, Boolean) -> Unit = { step, direction -> touched(); player.move(step, direction) }
-    val scope = if (player.rescue || player.independent) "本机视频" else player.room.name
+    val scope = if (player.rescue || player.independent) player.localTitle else player.room.name
     val steps: @Composable (Boolean, Boolean?) -> Unit = { forward, large ->
         StepGroup(player.stepGrid, forward, move, Color.White, 48.dp, player.canStep, large, scope, iconScale)
     }

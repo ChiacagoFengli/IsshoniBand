@@ -80,40 +80,94 @@ class GpChartTest {
     }
 
     @Test fun eachRescueStepPreservesPhaseAndNeverMovesTheRoom() {
-        val plan = RoomPlan(grid = grid, positionUs = 10_250_000)
-        for (step in BackStep.entries) for (forward in listOf(false,true)) {
-            val position = gpBeat(plan.positionUs.toDouble(), grid)
-            val shifted = GpPlay().step(step,forward,grid,position,0,120.0,40)!!
-            val delta = step.beats(grid).toInt() * if (forward) 1 else -1
-            assertEquals(VideoMode.BEAT,shifted.mode)
-            assertTrue(shifted.joined)
-            assertEquals(delta,shifted.shift)
-            assertEquals(position + delta,shifted.position(position,10_000,120.0),0.0)
-            assertEquals(10_250_000L,plan.positionUs)
-            val restored = shifted.switch(VideoMode.SYNC,position,40)
-            assertEquals(GpPlay(),restored)
+        val plan = PlanMath.startAt(10_250_000, grid, null, 0, 1, true)
+        for (step in BackStep.entries) for (forward in listOf(false, true)) {
+            val map = GpTimeline(grid, course, 0)
+            val shifted = map.detach(plan, 0, 0.0).rescue(step, forward, 0, plan, 0.0)!!
+            val delta = step.beats(grid) * if (forward) 1 else -1
+            assertEquals(VideoMode.BEAT, shifted.mode)
+            assertTrue(shifted.following)
+            assertEquals(delta, shifted.diff)
+            assertEquals(20.5 + delta, map.position(plan.videoTimeUs(0.0), grid, shifted.diff!!), 0.0)
+            assertEquals(10_250_000L, plan.positionUs)
+            assertNull(shifted.switchTo(VideoMode.SYNC, 0, plan, 0.0))
         }
-        assertNull(GpPlay().step(BackStep.BEAT,false,grid,.5,0,120.0,40))
-        assertNull(GpPlay().step(BackStep.BEAT,true,grid,39.0,0,120.0,40))
+        val map = GpTimeline(grid, course, 0)
+        for ((us, forward) in listOf(250_000L to false, 19_500_000L to true)) {
+            val room = PlanMath.startAt(us, grid, null, 0, 2, true)
+            assertNull(map.detach(room, 0, 0.0).rescue(BackStep.BEAT, forward, 0, room, 0.0))
+        }
     }
 
     @Test fun waitToEnterAndPausePreservesOffset() {
-        val x=GpPlay().switch(VideoMode.BEAT,7.25,40)
-        assertFalse(x.follows)
-        assertEquals(7.25,x.position(11.5,0,120.0),0.0)
-        val y=x.enter(11.5)
-        assertTrue(y.follows)
-        assertEquals(-4,y.shift)
-        assertEquals(7.5,y.position(11.5,20_000_000,120.0),0.0)
-        assertEquals(8.5,y.position(12.5,21_000_000,120.0),0.0)
+        val map = GpTimeline(grid, course, 0)
+        val stopped = RoomPlan(grid = grid)
+        val waiting = map.detach(stopped, 0, 0.0).switchTo(VideoMode.BEAT, 0, stopped, 0.0, true)!!
+        assertFalse(waiting.following)
+        assertEquals(waiting, waiting.toggle(0, 0, stopped))
+        val room = PlanMath.startAt(2_000_000L, grid, null, 0, 1, true)
+        val joined = waiting.toggle(0, 0, room)
+        assertTrue(joined.following)
+        assertEquals(-4L, joined.diff)
+        val paused = PlanMath.planPause(room, 750_000, 2)
+        val frozen = joined.roomChanged(paused)
+        assertTrue(frozen.following)
+        assertFalse(frozen.playing)
+        assertEquals(750_000L, frozen.head(30_000_000, paused, 0.0))
+        assertEquals(-4L, frozen.roomChanged(room).diff)
+        assertFalse(frozen.roomChanged(PlanMath.planStop(paused, 3)).following)
     }
 
     @Test fun freeOnlyAdvancesByItsOwnClock() {
-        val free=GpPlay().switch(VideoMode.FREE,5.5,40).toggle(100,120.0,40)
-        assertEquals(9.5,free.position(99.0,2_000_100,120.0),0.0)
-        val paused=free.toggle(2_000_100,120.0,40)
-        assertEquals(9.5,paused.position(0.0,30_000_000,120.0),0.0)
-        assertEquals(0.0,paused.copy(head=40.0).toggle(0,120.0,40).head,0.0)
+        val map = GpTimeline(grid, course, 0)
+        val stopped = RoomPlan(grid = grid)
+        val free = map.detach(stopped, 0, 0.0).seek(2_750_000).toggle(100, 0)
+        assertEquals(9.5, map.filePosition(free.fileNow(2_000_100, stopped, 0.0)), 0.0)
+        val paused = free.toggle(2_000_100, 0)
+        assertEquals(9.5, map.filePosition(paused.fileNow(30_000_000, stopped, 0.0)), 0.0)
+        assertEquals(0L, paused.seek(map.durationUs).toggle(0, 0).position(0))
+        assertEquals(4_500_000L, paused.move(BackStep.BEAT, false, 0, 0).position(0))
+    }
+
+    @Test fun shiftedFirstBeatSurvivesRescuePauseAndRejoinAtDifferentTempos() {
+        val roomGrid = grid.withAutoTempo(12037)
+        val native = grid.withAutoTempo(9931)
+        val long = chart(List(150) { bar() }).course()
+        for (offset in listOf(-8, 0, 18)) {
+            val map = GpTimeline(native, long, offset)
+            val room = PlanMath.startAt(20_012_345L, roomGrid, null, 800, 9, true)
+            val now = 10_800L
+            val latency = 131.0
+            val reference = room.videoTimeUs(now - latency)
+            val current = map.position(reference, roomGrid)
+            for (step in BackStep.entries) for (dir in listOf(false, true)) {
+                val moved = map.detach(room, now, latency).rescue(step, dir, now, room, latency)!!
+                val shift = step.beats(native) * if (dir) 1 else -1
+                assertEquals(shift, moved.diff)
+                assertEquals(current + shift, map.position(reference, roomGrid, shift), 1e-9)
+                assertEquals(current + shift, map.filePosition(moved.fileNow(now, room, latency)), .00001)
+                assertEquals(0L, moved.move(step, !dir, now, 0, room, latency).diff)
+                val frozen = moved.roomChanged(PlanMath.planPause(room, now, 10))
+                assertEquals(shift, frozen.diff)
+                assertTrue(frozen.following)
+            }
+        }
+    }
+
+    @Test fun sameVideoClockHandlesFreeSwitchZeroDiffAndLoopGuard() {
+        val map = GpTimeline(grid, course, 4)
+        val room = PlanMath.startAt(4_250_000, grid, null, 0, 1, true)
+        val here = map.detach(room, 0, 0.0)
+        val beat = here.switchTo(VideoMode.BEAT, 0, room, 0.0, true)!!
+        assertTrue(beat.following)
+        assertEquals(0L, beat.diff)
+        val free = here.switchTo(VideoMode.FREE, 0, room, 0.0, true)!!
+        assertTrue(free.playing)
+        assertEquals(6_250_000L, free.position(0))
+        assertTrue(free.switchTo(VideoMode.BEAT, 100, room, 0.0)!!.following)
+        val loop = room.copy(loop = PracticeLoop("a","b",2_000_000,5_000_000))
+        assertNull(here.rescue(BackStep.BEAT, true, 0, loop, 0.0))
+        assertEquals(6_000_000L, map.projected(SongBookmark("m", 4_000), grid))
     }
 
     @Test fun decimalTempoNoDriftOrOffByOneAtRoundedBoundary() {

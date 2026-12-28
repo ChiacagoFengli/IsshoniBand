@@ -37,6 +37,42 @@ class HostSongBookTest {
     private fun HostSongBook.mark(ms: Long, name: String = "") =
         add(snapshot.capture(RoomPlan(positionUs = ms * 1000), 0L), name)
 
+    @Test fun gpDraftCannotOverrideMetronomeOrAnotherScoreOrBecomeAMediaPart() {
+        open().apply {
+            applyPreview(Grid(94, 3))
+            mark(2000, "节拍器")
+            openGp("first")
+            assertTrue(snapshot.items.isEmpty())
+            assertEquals(null, savedGrid)
+            applyPreview(Grid(117, 4))
+            mark(1750, "GP")
+        }
+        open().apply {
+            assertEquals(94, savedGrid?.bpm)
+            assertEquals(2000L, snapshot.items.single().positionMs)
+            openGp("other")
+            assertTrue(snapshot.items.isEmpty())
+            assertEquals(null, savedGrid)
+            openGp("first")
+            assertEquals(117, savedGrid?.bpm)
+            assertEquals(1750L, snapshot.items.single().positionMs)
+            saveWithPart("曲目", savedGrid!!, "")
+            assertFalse(isDraftFor(gpDraftKey("first")))
+            assertEquals(1750L, snapshot.items.single().positionMs)
+        }
+        val files = json.decodeFromString(SongFiles.serializer(), fileData)
+        assertTrue(files.parts("曲目").isEmpty())
+        assertFalse(files.presets.containsKey(gpDraftKey("first")))
+        open().apply {
+            openGp("first")
+            val id = snapshot.songId
+            resetSong()
+            assertNotEquals(id, snapshot.songId)
+            assertEquals(94, savedGrid?.bpm)
+            assertEquals(2000L, snapshot.items.single().positionMs)
+        }
+    }
+
     @Test
     fun 连续打点立即保存并广播_稍后改名保持原时间() {
         val book = open()

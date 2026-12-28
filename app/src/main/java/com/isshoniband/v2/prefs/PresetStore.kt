@@ -70,6 +70,7 @@ data class AlignmentPreset(
  */
 class PresetStore(context: Context) {
 
+    internal val gp = com.isshoniband.v2.gp.GpFiles(context)
     private val directory = File(context.applicationContext.filesDir, "tracks")
     private val waves = com.isshoniband.v2.audio.waveformCache(context.applicationContext)
     private val oldFrames = context.applicationContext.getSharedPreferences("video_framing", Context.MODE_PRIVATE)
@@ -168,6 +169,16 @@ class PresetStore(context: Context) {
         (files.owners(file.name) + "").flatMap { listOf(pointKey(file, it), frameKey(file, it), speedKey(file, it)) } +
             listOf(videoKey(file, "videoMeter"), videoKey(file, "videoMarks"))
 
+
+    internal fun removeGp(score: com.isshoniband.v2.gp.GpFile): Boolean {
+        if (!gp.remove(score)) return false
+        val old = readLibrary().files
+        val key = gpDraftKey(score.id)
+        val next = old.copy(drafts = old.drafts - key, grids = old.grids - key,
+            loopMarks = old.loopMarks - "file:$key")
+        if (old != next) sp.edit().putString(KEY_SONG_FILES, json.encodeToString(SongFiles.serializer(), next)).apply()
+        return true
+    }
 
     fun removeFile(file: File): Boolean = synchronized(IMPORT_LOCK) {
         if (file.parentFile != directory || !file.isFile) return@synchronized false
@@ -435,6 +446,7 @@ class PresetStore(context: Context) {
         if (next === previous) return@synchronized false
         val selected = selectedTrack()
         saveLinks(previous.files, next, if (rename && selected == source) target else selected, source)
+        gp.copySong(source, target, move = rename)
         true
     }
 
@@ -448,6 +460,7 @@ class PresetStore(context: Context) {
     fun deleteTrack(name: String) {
         val next = readLibrary().without(name)
         saveLibrary(next, selectedTrack().takeUnless { it == name }.orEmpty())
+        gp.copySong(name, null, move = true)
     }
 
     fun selectedTrack(): String = sp.getString(KEY_TRACK_SELECTED, "") ?: ""

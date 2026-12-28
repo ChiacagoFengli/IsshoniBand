@@ -69,7 +69,13 @@ internal fun validateGp(file: File) {
 }
 
 @Serializable
-internal data class GpFile(val id: String, val name: String, val bytes: Long)
+internal data class GpFile(
+    val id: String, val name: String, val bytes: Long,
+    val meter: Int = 0, val bpmCenti: Int = 0, val beats: Int = 0
+) {
+    fun grid() = if (meter in 2..4 && bpmCenti in 3000..32500 && beats in 1..32768)
+        com.isshoniband.v2.sync.Grid(beatsPerBar = meter).withAutoTempo(bpmCenti) else null
+}
 
 @Serializable
 internal data class GpViewOptions(val track: Int = 0, val zoom: Int = 85, val profile: Int = 0)
@@ -78,7 +84,7 @@ internal data class GpSource(val info: GpFile, val file: File, val pending: Bool
     fun discard() { if (pending) file.delete() }
 }
 
-/** GP files live outside both the media library and the transfer inbox. */
+/** GP 与音视频共用曲目，原件按内容去重，不能送给音频解码器或自动对外分享。 */
 internal class GpFiles(context: Context) {
     private val app = context.applicationContext
     private val directory = File(app.filesDir, "gp")
@@ -96,22 +102,95 @@ internal class GpFiles(context: Context) {
         read<GpFile>(key)?.takeIf { hashPattern.matches(it.id) && key == "file." + it.id }
     }.sortedBy { it.name.lowercase() }
 
+    fun hasOptions(id: String) = prefs.contains("view.$id")
     fun options(id: String) = read<GpViewOptions>("view." + id) ?: GpViewOptions()
     fun options(id: String, v: GpViewOptions) = prefs.edit().putString("view." + id, json.encodeToString(v)).apply()
-    fun last(scope: String): String? = if (scope.isEmpty()) null else prefs.getString("last." + scope, null)
-    fun alignment(id: String, scope: String) = if (scope.isEmpty()) null else read<GpAlignment>("at.$id.$scope")
+    fun find(id: String?): GpFile? = id?.takeIf(hashPattern::matches)?.let {
+        read<GpFile>("file.$it")?.takeIf { f -> f.id == it }
+    }
+
+    // 旧 352 只记了 last 和 at，首次编辑时将本曲已定位的谱一起带入。
+    private fun ids(scope: String): Set<String> {
+        if (scope.isBlank()) return emptySet()
+        prefs.getStringSet("parts.$scope", null)?.let { return it.toSet() }
+        val last = prefs.getString("last.$scope", null)
+        return buildSet {
+            if (last != null && hashPattern.matches(last)) add(last)
+            for (key in prefs.all.keys) {
+                if (key.length == 68 + scope.length && key.startsWith("at.") && key.endsWith(".$scope")) {
+                    key.substring(3, 67).takeIf(hashPattern::matches)?.let { add(it) }
+                }
+            }
+        }
+    }
+
+    fun parts(scope: String) = ids(scope).mapNotNull(::find).sortedBy { it.name.lowercase() }
+
+    fun last(scope: String): String? = if (scope.isBlank()) null else
+        prefs.getString("last.$scope", null)?.takeIf { it in ids(scope) && find(it) != null }
+
+    fun alignment(id: String, scope: String) = if (scope.isBlank()) null else read<GpAlignment>("at.$id.$scope")
+
+    fun draftAlignment(id: String) = read<GpAlignment>("draft.$id")
+
+    fun setDraftAlignment(id: String, mapping: GpAlignment?) {
+        if (find(id) != null)
+            prefs.edit().putString("draft.$id", mapping?.let { json.encodeToString(it) }).apply()
+    }
+
+    fun attach(id: String, scope: String, select: Boolean = true) {
+        if (scope.isBlank() || find(id) == null) return
+        val parts = ids(scope)
+        val edit = prefs.edit().putStringSet("parts.$scope", parts + id)
+        if (select || last(scope) == null) edit.putString("last.$scope", id)
+        edit.apply()
+    }
+
     fun bind(id: String, scope: String, mapping: GpAlignment?) {
-        if (scope.isEmpty()) return
-        prefs.edit().putString("last." + scope, id)
+        if (scope.isBlank() || find(id) == null) return
+        prefs.edit().putStringSet("parts.$scope", ids(scope) + id).putString("last.$scope", id)
             .putString("at.$id.$scope", mapping?.let { json.encodeToString(it) }).apply()
+    }
+
+    fun detach(id: String, scope: String) {
+        if (scope.isBlank()) return
+        val left = ids(scope) - id
+        val edit = prefs.edit().putStringSet("parts.$scope", left).remove("at.$id.$scope")
+        if (last(scope) == id) edit.putString("last.$scope", left.sorted().firstOrNull())
+        edit.apply()
+    }
+
+    fun copySong(source: String, target: String?, move: Boolean) {
+        if (source.isBlank() || source == target) return
+        val edit = prefs.edit()
+        val parts = ids(source)
+        if (!target.isNullOrBlank()) {
+            edit.putStringSet("parts.$target", parts).putString("last.$target", last(source))
+            for (id in parts) edit.putString("at.$id.$target", prefs.getString("at.$id.$source", null))
+        }
+        if (move) {
+            edit.remove("parts.$source").remove("last.$source")
+            for (id in parts) edit.remove("at.$id.$source")
+        }
+        edit.apply()
+    }
+
+    fun marks(id: String) = read<List<com.isshoniband.v2.sync.SongBookmark>>("marks.$id").orEmpty()
+    fun marks(id: String, values: List<com.isshoniband.v2.sync.SongBookmark>) {
+        if (find(id) != null) prefs.edit().putString("marks.$id", json.encodeToString(values)).apply()
     }
 
     fun remove(item: GpFile): Boolean {
         val target = path(item.id)
         if (target.exists() && !target.delete()) return false
-        val edit = prefs.edit().remove("file." + item.id).remove("view." + item.id)
+        val edit = prefs.edit().remove("file." + item.id).remove("view." + item.id).remove("marks." + item.id)
+            .remove("draft." + item.id)
         for ((key, value) in prefs.all) {
-            if (key.startsWith("at." + item.id + ".") || (key.startsWith("last.") && value == item.id)) edit.remove(key)
+            if (key.startsWith("at." + item.id + ".")) edit.remove(key)
+            if (key.startsWith("parts.") && value is Set<*> && item.id in value)
+                edit.putStringSet(key, value.filterIsInstance<String>().toSet() - item.id)
+            if (key.startsWith("last.") && value == item.id)
+                edit.putString(key, (ids(key.removePrefix("last.")) - item.id).sorted().firstOrNull())
         }
         edit.apply()
         return true
@@ -124,7 +203,14 @@ internal class GpFiles(context: Context) {
     }
 
     /** Called only after the parser AND first layout succeeded. Never overwrite an existing document. */
-    fun accept(source: GpSource): GpSource {
+    fun accept(source: GpSource, chart: GpChart? = null): GpSource {
+        val course = chart?.course()
+        val metadata = if (course != null && course.warning == null) source.info.copy(meter = course.meter,
+            bpmCenti = kotlin.math.round(chart.bpm * 100).toInt(), beats = course.length) else source.info
+        if (!source.pending && source.info != metadata) {
+            prefs.edit().putString("file." + source.info.id, json.encodeToString(metadata)).apply()
+            return source.copy(info = metadata)
+        }
         if (!source.pending) return source
         val target = path(source.info.id)
         directory.mkdirs()
@@ -134,7 +220,8 @@ internal class GpFiles(context: Context) {
             source.discard()
         }
         val key = "file." + source.info.id
-        val info = read<GpFile>(key) ?: source.info
+        val old = read<GpFile>(key)
+        val info = if (old == null) metadata else if (chart != null) metadata.copy(name = old.name) else old
         prefs.edit().putString(key, json.encodeToString(info)).apply()
         return GpSource(info, target)
     }

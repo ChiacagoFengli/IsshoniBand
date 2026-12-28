@@ -17,35 +17,32 @@ import com.isshoniband.v2.sync.*
 import java.io.File
 import java.util.UUID
 
-/** 按文件保存独立书签。成员点击房间书签也只操作本机的视频时钟。 */
-internal class VideoBookmarks(
-    private val store: PresetStore, private val file: File, private val ctrl: RoomController,
-    private val grid: Grid, private val durationUs: Long
+/** 按文件保存独立书签。对拍、自由模式点击房间书签也只操作本机。 */
+internal class LocalScoreBookmarks(
+    val title: String, private val grid: Grid, private val durationUs: Long,
+    initial: List<SongBookmark>, private val position: () -> Long?,
+    private val seek: (Long) -> Unit, private val persist: (List<SongBookmark>) -> Boolean
 ) {
-    private val initial = store.videoMarks(file, grid)
     var book by mutableStateOf(RoomBookmarks(items = initial.sortedBy { target(it) }))
         private set
     var draft by mutableStateOf<BookmarkDraft?>(null)
     val picker = PracticePicker(null)
     fun target(mark: SongBookmark) = mark.fileUs(grid)
     private fun save(next: List<SongBookmark>) {
-        if (ctrl.trackFile != file || ctrl.independentPlan()?.grid != grid) return
         val ordered = next.sortedBy { target(it) }
-        book = book.copy(revision = book.revision + 1, items = ordered)
-        store.setVideoMarks(file, grid, ordered)
+        if (persist(ordered)) book = book.copy(revision = book.revision + 1, items = ordered)
     }
     fun add(): String? {
-        val video = ctrl.videoPlayback.value ?: return null
-        val ms = ctrl.currentFilePosition(video) / 1000L
-        if (book.items.size >= BookmarkCountLimit) return "视频书签已满"
+        val ms = (position() ?: return null) / 1000L
+        if (book.items.size >= BookmarkCountLimit) return title + "书签已满"
         if (ms > BookmarkArchiveLimitMs) return "书签位置不能超过 24 小时"
         save(book.items + SongBookmark(UUID.randomUUID().toString(), ms))
         return null
     }
     fun jump(mark: SongBookmark): String? {
         val pos = target(mark)
-        if (pos !in 0L..durationUs) return "书签在视频范围外"
-        ctrl.seekVideo(pos)
+        if (pos !in 0L..durationUs) return "书签在" + title + "范围外"
+        seek(pos)
         return null
     }
     fun finish(request: BookmarkDraft, result: SongBookmark?) {
@@ -59,14 +56,14 @@ internal class VideoBookmarks(
 internal data class ProjectedMark(val original: SongBookmark, val fileUs: Long)
 
 @Composable
-internal fun VideoMarkList(
-    local: VideoBookmarks, grid: Grid, durationUs: Long, shared: List<ProjectedMark>,
+internal fun ScoreMarkList(
+    local: LocalScoreBookmarks, grid: Grid, durationUs: Long, shared: List<ProjectedMark>,
     following: Boolean, onJump: (Long) -> Unit
 ) {
     BookmarkSection(local.book, true, "", grid, false, local.picker, durationUs,
         edit = { local.draft = it }, local = local)
     SupportingText(if (following) "点书签只调整本机到最近的整拍，保持跟随。"
-        else "视频书签保存在本机。点书签仅暂停并定位这段视频。")
+        else local.title + "书签保存在本机。点书签仅暂停并定位本机" + local.title + "。")
     if (shared.isNotEmpty()) {
         Spacer(Modifier.height(10.dp))
         Text("房间书签", style = MaterialTheme.typography.titleSmall)
@@ -83,7 +80,7 @@ internal fun VideoMarkList(
     }
 }
 
-internal class VideoPanel(
+internal class ScorePanel(
     val playback: ScorePlayback,
     val marks: (@Composable () -> Unit)?
 )
@@ -92,11 +89,17 @@ internal class VideoPanel(
 internal fun independentControls(
     video: IndependentVideo, ctrl: RoomController, room: ScoreRoom, shared: RoomBookmarks,
     store: PresetStore, file: File, changeMode: (VideoMode) -> Unit
-): VideoPanel {
+): ScorePanel {
     val plan = room.plan
     val grid = video.grid
     val end = video.durationUs
-    val local = remember(ctrl, file, grid) { VideoBookmarks(store, file, ctrl, grid, end) }
+    val local = remember(ctrl, file, grid, end) {
+        LocalScoreBookmarks("视频", grid, end, store.videoMarks(file, grid),
+            { ctrl.videoPlayback.value?.let(ctrl::currentFilePosition) }, ctrl::seekVideo) { marks ->
+            if (ctrl.trackFile != file || ctrl.independentPlan()?.grid != grid) false
+            else { store.setVideoMarks(file, grid, marks); true }
+        }
+    }
     val linkedTiming = ctrl.trackTiming
     val projected = remember(shared, plan.grid, linkedTiming, grid, end) {
         shared.items.mapNotNull {
@@ -127,5 +130,5 @@ internal fun independentControls(
     local.draft?.let { request ->
         BookmarkEditor(request, grid, end, localSave = { local.finish(request, it) }) { local.draft = null }
     }
-    return VideoPanel(controls) { VideoMarkList(local, grid, end, projected, video.following, ctrl::seekVideo) }
+    return ScorePanel(controls) { ScoreMarkList(local, grid, end, projected, video.following, ctrl::seekVideo) }
 }

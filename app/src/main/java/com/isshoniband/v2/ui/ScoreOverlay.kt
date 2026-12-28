@@ -111,11 +111,11 @@ private fun ScoreTime(player: ScorePlayback, playing: Boolean) {
     val detail by remember(player, playing) {
         derivedStateOf {
             when {
-                player.mode == VideoMode.BEAT -> alignmentLabel(player.diff)
-                player.mode == VideoMode.FREE -> "自由播放"
+                player.mode == VideoMode.BEAT -> alignmentLabel(player.diff, player.kind.title)
+                player.mode == VideoMode.FREE -> player.scoreInfo?.invoke() ?: "自由播放"
                 !playing && player.canControl ->
                     startHint(player.grid, player.seek.preview ?: player.position.doubleValue.toLong(), player.practice)
-                else -> scoreLabel(player.grid, player.position.doubleValue.toLong())
+                else -> player.scoreInfo?.invoke() ?: scoreLabel(player.grid, player.position.doubleValue.toLong())
             }
         }
     }
@@ -140,6 +140,7 @@ private fun ScoreTime(player: ScorePlayback, playing: Boolean) {
 }
 
 internal fun ScorePlayback.entryLabel(): String? = when {
+    isGp -> scoreInfo?.invoke()?.takeIf { it.startsWith("还等") || it.startsWith("休止") || it == "已到谱尾" }
     following -> scoreEntryLabel(trackStartUs, room.display.doubleValue)
     independent -> null
     else -> scoreEntryLabel(trackStartUs, seek.preview?.toDouble() ?: position.doubleValue)
@@ -173,8 +174,14 @@ internal fun ScoreOverlay(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val prefs = SoftwarePrefs.layout(maxWidth >= maxHeight)
         val geometry = remember(maxWidth, maxHeight, prefs) { safeControls(maxWidth.value, maxHeight.value, prefs) }
-        val visible = remember(buttons, prefs.showPulse) {
-            ControlGroup.entries.filterTo(linkedSetOf()) { if (it == ControlGroup.PULSE) prefs.showPulse else buttons }
+        val visible = remember(buttons, prefs.showPulse, player.standalone) {
+            ControlGroup.entries.filterTo(linkedSetOf()) { group ->
+                when (group) {
+                    ControlGroup.PULSE -> prefs.showPulse && !player.standalone
+                    ControlGroup.MODE -> buttons && !player.standalone
+                    else -> buttons
+                }
+            }
         }
         if (geometry.valid) {
             for (group in visible) key(group) {

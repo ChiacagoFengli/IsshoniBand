@@ -136,3 +136,33 @@ internal fun safeControls(w: Float, h: Float, layout: ControlLayout): ControlGeo
     if (proposed.valid) return proposed
     return arrangeControls(w, h, ControlLayout(showPulse = layout.showPulse))
 }
+
+/** 谱面没有视频黑边。优先将当前谱行留在常显控件之间最大的连续空白区域内。 */
+internal data class PageInsets(val top: Float = 0f, val bottom: Float = 0f)
+
+internal fun ControlGeometry.pageInsets(permanent: Boolean, preview: Boolean): PageInsets {
+    if (!valid) return PageInsets()
+    val bands = boxes.filterKeys { group ->
+        when (group) {
+            ControlGroup.PULSE -> layout.showPulse && !preview
+            ControlGroup.MODE -> permanent && !preview
+            else -> permanent
+        }
+    }.values.sortedBy { it.y }
+    var from = 0f
+    var best = PageInsets()
+    var bestHeight = 0f
+    fun gap(until: Float) {
+        if (until - from > bestHeight) {
+            bestHeight = until - from
+            best = PageInsets(from, height - until)
+        }
+    }
+    for (box in bands) {
+        gap(box.y)
+        from = max(from, box.bottom)
+    }
+    gap(height)
+    // Arbitrarily edited layouts may not leave a useful horizontal strip.
+    return if (bestHeight >= 105f && bestHeight >= height * .28f) best else PageInsets()
+}

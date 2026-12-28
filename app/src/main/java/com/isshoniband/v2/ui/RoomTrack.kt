@@ -67,9 +67,11 @@ internal fun TrackPanel(
     picker: PracticePicker,
     onEditMark: (BookmarkDraft) -> Unit,
     onScore: (() -> Unit)? = null,
+    gp: GpDesk? = null, onPickGp: (() -> Unit)? = null,
     onPick: () -> Unit
 ) {
     val host = state.role == Role.HOST
+    val context = LocalContext.current
     val canPick = !plan.isPlaying && !ctrl.loading
     val colors = MaterialTheme.colorScheme
     Panel(inset = 14.dp) {
@@ -130,11 +132,42 @@ internal fun TrackPanel(
         if (ctrl.errorText.isNotBlank()) {
             Text(ctrl.errorText, style = MaterialTheme.typography.bodySmall, color = colors.error)
         }
-        if (onScore != null || !ctrl.hasVideo) {
+        if (gp != null && onPickGp != null) {
+            val score = gp.selected
+            PanelDivider()
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).clickable(enabled = canPick, onClickLabel = "选择 GP 乐谱", onClick = onPickGp)
+                    .padding(vertical = 6.dp).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(44.dp).background(colors.primaryContainer, CircleShape)
+                        .colorEdge(colors.primary, CircleShape), contentAlignment = Alignment.Center) {
+                        Text("GP", style = MaterialTheme.typography.titleSmall, color = colors.onPrimaryContainer)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(score?.name ?: "未选 GP 谱", style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        score?.grid()?.let { SupportingText(it.gpSummary()) }
+                    }
+                    Text(if (score == null) "选 GP 谱" else "换 GP 谱",
+                        color = if (canPick) colors.legible(colors.primary) else colors.onSurface.copy(alpha = .38f),
+                        style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(start = 6.dp))
+                }
+                if (score != null) IconButton(enabled = canPick, onClick = { gp.choose(null) }) {
+                    Icon(Icons.Filled.Close, "移除本机 GP 谱", Modifier.size(18.dp))
+                }
+            }
+        }
+        if (onScore != null || !ctrl.hasVideo && gp == null) {
             if (ctrl.loaded) TrackSoundSwitch(ctrl)
-            if (ctrl.hasVideo && onScore != null) {
-                FilledTonalButton(elevation = null, onClick = onScore, border = buttonEdge(secondary = true),
-                    modifier = Modifier.fillMaxWidth()) { Text("进入视频模式") }
+            if (onScore != null && (ctrl.hasVideo || gp?.selected != null)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (ctrl.hasVideo) FilledTonalButton(elevation = null, onClick = onScore,
+                        border = buttonEdge(secondary = true), modifier = Modifier.weight(1f),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(6.dp)) { Text("进入视频模式") }
+                    if (gp?.selected != null) FilledTonalButton(elevation = null, onClick = { gp.openSelected(context) },
+                        border = buttonEdge(secondary = true), modifier = Modifier.weight(1f),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(6.dp)) { Text("进入 GP 模式") }
+                }
             }
             RoomTimeline(position, state.roomEndUs, host, ctrl, state.bookmarks, state.practice, seek, plan)
         }

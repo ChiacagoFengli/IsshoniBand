@@ -36,8 +36,9 @@ internal fun scoreGesture(
 }
 
 internal fun Modifier.scoreInput(
-    gestures: Set<ScoreGesture>, onTap: () -> Unit, onGesture: (ScoreGesture) -> Unit
-) = pointerInput(gestures) {
+    gestures: Set<ScoreGesture>, onTap: () -> Unit, page: GpReading? = null,
+    onGesture: (ScoreGesture) -> Unit
+) = pointerInput(gestures, page) {
     val enabled = gestures
     val edge = 24.dp.toPx()
     val swipe = 44.dp.toPx()
@@ -53,6 +54,10 @@ internal fun Modifier.scoreInput(
         var travel = 0f
         var elapsed = 0L
         var lifted = false
+        var panning = false
+        var scale = 1f
+        var zooming = false
+        val initialZoom = page?.view?.zoom ?: 100
         while (true) {
             val event = if (start.size == 1 && travel <= slop && inBounds && ScoreGesture.LONG_PRESS in enabled)
                 withTimeoutOrNull((hold - elapsed).coerceAtLeast(1L)) { awaitPointerEvent() }
@@ -75,8 +80,34 @@ internal fun Modifier.scoreInput(
                 travel = maxOf(travel, delta.getDistance())
                 change.consume()
             }
+            if (page != null && start.size == 1 && travel > slop) {
+                val change = event.changes.first()
+                val pan = if (panning) change.position - change.previousPosition else change.position - first.position
+                panning = true
+                page.browse()
+                page.bridge.scrollBy(-pan.x, -pan.y)
+            }
+            if (page != null && start.size == 2 && !lifted) {
+                val a = start.keys.first()
+                val b = start.keys.last()
+                val before = start.getValue(a) - start.getValue(b)
+                val after = before + moves.getValue(a) - moves.getValue(b)
+                val initial = before.getDistance()
+                // 两指同向滑动保留给菜单。先开始捏合时，后续的平移不能触发菜单。
+                val spread = abs(after.getDistance() - initial)
+                val drift = (moves.getValue(a) + moves.getValue(b)).getDistance() * .5f
+                if (initial > slop * 2 && (zooming || spread > slop * 2 && spread > drift)) {
+                    zooming = true
+                    scale = after.getDistance() / initial
+                }
+            }
             val hit = scoreGesture(moves.values, travel, elapsed, slop, swipe, hold)
             val ended = event.changes.none { it.pressed }
+            if (zooming && start.size == 2) {
+                if (!ended) continue
+                if (abs(scale - 1f) > .025f) page?.zoom((initialZoom * scale).toInt().coerceIn(55, 180))
+                break
+            }
             if (ended && start.size == 1 && travel <= slop && elapsed < hold) {
                 onTap()
                 break

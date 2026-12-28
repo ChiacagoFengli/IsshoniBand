@@ -17,6 +17,8 @@ import com.isshoniband.v2.net.MsgType
 import com.isshoniband.v2.prefs.HostSongBook
 import com.isshoniband.v2.prefs.LocalPrefs
 import com.isshoniband.v2.prefs.PresetStore
+import com.isshoniband.v2.gp.GpFile
+import com.isshoniband.v2.prefs.gpDraftKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -538,7 +540,20 @@ object Session {
     }
 
     // 从本地曲库明确选择入口。分轨启动只读独立草稿，绝不反查并打开某个关联曲目。
-    internal fun startFromLibrary(solo: Boolean, song: String, part: File?) {
+    internal fun isGpDraft(id: String) = isHost() && songs?.isDraftFor(gpDraftKey(id)) == true
+
+    internal fun startFromLibrary(solo: Boolean, song: String, part: File?,
+                                  score: GpFile? = null) {
+        if (score != null) {
+            if (_state.value.role != Role.NONE || song.isNotBlank() || part != null) return
+            if (solo) startPractice() else createRoom(RoomNames.initial(score.name.substringBeforeLast('.'), null))
+            val ctrl = _controller.value ?: return
+            if (!isHost()) return
+            editSongs { openGp(score.id) }
+            ctrl.gpChoice = _state.value.bookmarks.songId to score.id
+            setGrid(songs?.savedGrid ?: score.grid() ?: Grid())
+            return
+        }
         if (_state.value.role != Role.NONE || (part == null && song.isBlank())) return
         if (solo) startPractice() else createRoom(RoomNames.initial(song, part))
         val ctrl = _controller.value ?: return
@@ -575,7 +590,9 @@ object Session {
         }
     }
 
-    internal fun createSong(title: String, file: File?, audition: Grid?, point: ScorePoint?) {
+    internal fun createSong(
+        title: String, file: File?, audition: Grid?, point: ScorePoint?, score: GpFile? = null
+    ) {
         val ctrl = _controller.value ?: return
         if (!isHost() || _plan.value.isPlaying || ctrl.loading || title.isBlank()) return
         endLoop()
@@ -583,7 +600,14 @@ object Session {
         ctrl.clearTrack()
         if (file != null && audition != null) appContext?.let { PresetStore(it).setPoint(file, point) }
         editSongs { newSong(title, file?.name.orEmpty(), Grid(), audition) }
-        setGrid(songs?.savedGrid ?: Grid())
+        val song = _state.value.bookmarks
+        if (score != null && song.presetName.isNotBlank()) {
+            appContext?.let { PresetStore(it).gp.attach(score.id, song.presetName) }
+            ctrl.gpChoice = song.songId to score.id
+        }
+        // 同时选了分轨时，以试听或已有的音视频编排为准，GP 单独定位。
+        val scoreGrid = if (file == null) score?.grid() else null
+        setGrid(scoreGrid ?: songs?.savedGrid ?: Grid())
         if (file != null) ctrl.loadTrack(file) { chooseTrack(file) }
     }
 

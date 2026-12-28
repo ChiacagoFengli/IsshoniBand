@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
@@ -125,10 +126,29 @@ private suspend fun importFile(
     }
 }
 
+internal class LibraryView(
+    val desk: GpDesk,
+    val list: androidx.compose.foundation.lazy.LazyListState,
+    val currentTab: androidx.compose.runtime.MutableIntState
+)
+
 @Composable
-internal fun LibraryScreen(transfer: LibraryExchange, startWithFiles: Boolean, onDismiss: () -> Unit) {
+internal fun rememberLibraryView(startWithFiles: Boolean): LibraryView {
+    val context = LocalContext.current.applicationContext
+    val desk = remember { GpDesk(context, null, "") }
+    val list = androidx.compose.foundation.lazy.rememberLazyListState()
+    val tab = rememberSaveable {
+        mutableIntStateOf(if (startWithFiles || (PresetStore(context).tracks().isEmpty() &&
+            localTracks(context).isNotEmpty())) 1 else 0)
+    }
+    return remember(desk, list, tab) { LibraryView(desk, list, tab) }
+}
+
+@Composable
+internal fun LibraryScreen(transfer: LibraryExchange, view: LibraryView, onDismiss: () -> Unit) {
     val androidContext = LocalContext.current.applicationContext
     val store = remember { PresetStore(androidContext) }
+    var tab by view.currentTab
     var confirmCancel by remember { mutableStateOf(false) }
     if (confirmCancel && transfer.busy) {
         AlertDialog(onDismissRequest = { confirmCancel = false },
@@ -141,9 +161,6 @@ internal fun LibraryScreen(transfer: LibraryExchange, startWithFiles: Boolean, o
     SheetFrame("本地曲库", onDismiss = {
         if (transfer.busy) confirmCancel = true else onDismiss()
     }, closeLabel = "返回") {
-        var tab by rememberSaveable {
-            mutableStateOf(if (startWithFiles || (store.tracks().isEmpty() && localTracks(androidContext).isNotEmpty())) 1 else 0)
-        }
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.padding(vertical = 6.dp)) {
                 Choices(listOf("曲目", "本机分轨", "GP 乐谱"), tab) { tab = it }
@@ -152,7 +169,7 @@ internal fun LibraryScreen(transfer: LibraryExchange, startWithFiles: Boolean, o
             if (transfer.notice.isNotEmpty()) Notice(transfer.notice, error = transfer.failed)
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 if (tab == 0) SongShelf(store, transfer = transfer)
-                else if (tab == 2) GpLibraryPage(enabled = !transfer.busy)
+                else if (tab == 2) GpLibraryList(view.desk, !transfer.busy, Modifier.fillMaxSize(), listState = view.list)
                 else androidx.compose.runtime.key(transfer.revision) { TrackBrowser(readOnly = transfer.busy) }
             }
         }
@@ -163,13 +180,25 @@ internal fun LibraryScreen(transfer: LibraryExchange, startWithFiles: Boolean, o
 internal fun TrackPicker(
     onPick: (File, Boolean) -> Unit, onDismiss: () -> Unit, allowPreview: Boolean, reference: Boolean = false, practice: Boolean = false,
     hideBound: Boolean = false, partOf: String? = null, onlyBound: Boolean = false,
-    onMetronome: (() -> Unit)? = null
+    onMetronome: (() -> Unit)? = null,
+    onPickGp: ((com.isshoniband.v2.gp.GpFile) -> Unit)? = null, startGp: Boolean = false
 ) {
-    SheetFrame(if (onMetronome != null) "新建曲目" else if (practice) "个人练习 · 选视频或伴奏" else if (reference) "选择参考音轨" else if (onlyBound) "选用分轨 · $partOf" else "我的分轨",
+    var gp by rememberSaveable(startGp) { mutableStateOf(startGp && onPickGp != null) }
+    SheetFrame(if (onMetronome != null) "新建曲目" else if (practice) "个人练习 · 选择分轨" else if (reference) "选择参考音轨" else if (onlyBound) "选用分轨 · $partOf" else "我的分轨",
         onDismiss, closeLabel = "返回") {
         if (onMetronome != null) TextButton(onClick = onMetronome, colors = textActionColors(),
             modifier = Modifier.fillMaxWidth()) { Text("只用节拍器创建") }
-        Box(Modifier.weight(1f)) { TrackBrowser(onPick, allowPreview, hideBound, partOf, onlyBound) }
+        if (onPickGp != null) {
+            Choices(listOf("音视频", "GP 乐谱"), if (gp) 1 else 0) { gp = it == 1 }
+            Spacer(Modifier.height(8.dp))
+        }
+        Box(Modifier.weight(1f)) {
+            if (gp && onPickGp != null) {
+                val context = LocalContext.current.applicationContext
+                val desk = remember { GpDesk(context, null, "") }
+                GpLibraryList(desk, true, Modifier.fillMaxSize(), partOf, hideBound, onPick = onPickGp)
+            } else TrackBrowser(onPick, allowPreview, hideBound, partOf, onlyBound)
+        }
     }
 }
 

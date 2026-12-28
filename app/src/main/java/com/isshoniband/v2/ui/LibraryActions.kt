@@ -12,7 +12,8 @@ import java.io.File
 /** 曲目和独立文件使用相同的两个入口。只进入相应房间，不触发播放。 */
 @Composable
 internal fun LibraryStartButtons(
-    song: String = "", part: File? = null, enabled: Boolean, beforeStart: () -> Unit = {}
+    song: String = "", part: File? = null, enabled: Boolean,
+    score: com.isshoniband.v2.gp.GpFile? = null, beforeStart: () -> Unit = {}
 ) {
     val colors = MaterialTheme.colorScheme
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
@@ -20,7 +21,7 @@ internal fun LibraryStartButtons(
             Button(
                 onClick = {
                     beforeStart()
-                    Session.startFromLibrary(solo, song, part)
+                    Session.startFromLibrary(solo, song, part, score)
                 },
                 enabled = enabled, modifier = modifier.heightIn(min = 46.dp),
                 border = buttonEdge(secondary = !solo), elevation = null,

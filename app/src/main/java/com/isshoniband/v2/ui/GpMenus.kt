@@ -28,7 +28,7 @@ internal fun GpMenus(r: GpReading, state: SessionState?, plan: RoomPlan) {
                         selected = r.view.track == i, value = if (r.view.track == i) "已选" else "") {
                         r.options(r.view.copy(track = i))
                         close()
-                        if (!r.aligned && r.play.follows && first != null && first > 0) {
+                        if (!r.aligned && r.follows && first != null && first > 0) {
                             r.browse()
                             r.bridge.reveal(first)
                         }
@@ -39,7 +39,7 @@ internal fun GpMenus(r: GpReading, state: SessionState?, plan: RoomPlan) {
         GpPane.Settings -> SettingsSheet("乐谱设置", close, closeLabel = "返回") {
             val track = doc.chart.tracks[r.view.track]
             Panel {
-                val locked = plan.isPlaying && r.desk.lockedForPractice
+                val locked = state != null && plan.isPlaying
                 SettingRow("换一份谱", detail = if (locked) "暂停后可换谱" else doc.source.info.name,
                     symbol = Symbol.Library, enabled = !locked) {
                     close()
@@ -166,7 +166,7 @@ private fun GpLocation(r: GpReading, doc: GpDocument, state: SessionState?, plan
             modifier = Modifier.fillMaxWidth()) { Text("将选中拍设为首拍") }
         if (doc.alignment != null) TextButton(enabled = !plan.isPlaying, onClick = {
             r.desk.align(null)
-            r.play = GpPlay()
+            r.resetSync()
             close()
         }) { Text("取消定位，仅看谱") }
     }

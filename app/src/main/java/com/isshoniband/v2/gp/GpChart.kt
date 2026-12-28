@@ -1,8 +1,6 @@
 package com.isshoniband.v2.gp
 
-import com.isshoniband.v2.sync.BackStep
 import com.isshoniband.v2.sync.Grid
-import com.isshoniband.v2.sync.VideoMode
 import kotlinx.serialization.Serializable
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -109,40 +107,4 @@ internal data class GpAlignment(val offset: Int, val meter: Int, val tempo: Doub
     fun fits(grid: Grid, course: GpCourse) = course.warning == null && meter == grid.beatsPerBar &&
         meter == course.meter && tempo == grid.effectiveBpm && visit in course.order.indices &&
         beat in 0 until meter && offset in (-9999 * meter) until course.length
-}
-
-/** Temporary offset and independent playback never touch the room or persisted alignment. */
-internal data class GpPlay(
-    val mode: VideoMode = VideoMode.SYNC,
-    val shift: Int = 0,
-    val joined: Boolean = false,
-    val head: Double = 0.0,
-    val sinceUs: Long? = null
-) {
-    val follows get() = mode == VideoMode.SYNC || mode == VideoMode.BEAT && joined
-    fun position(roomBeat: Double, nowUs: Long, bpm: Double): Double = when {
-        follows -> roomBeat + shift
-        sinceUs != null -> head + (nowUs - sinceUs).coerceAtLeast(0) * bpm / 60_000_000.0
-        else -> head
-    }
-
-    fun switch(mode: VideoMode, pos: Double, size: Int): GpPlay = if (mode == VideoMode.SYNC) GpPlay()
-        else GpPlay(mode, head = pos.coerceIn(0.0, size - 1.0))
-
-    fun enter(roomBeat: Double): GpPlay = copy(joined = true,
-        shift = (floor(head) - floor(roomBeat)).toInt(), sinceUs = null)
-
-    fun step(step: BackStep, forward: Boolean, grid: Grid, room: Double, now: Long, bpm: Double, size: Int): GpPlay? {
-        val n = step.beats(grid).toInt() * if (forward) 1 else -1
-        val target = position(room, now, bpm) + n
-        if (target < 0 || target >= size) return null
-        return if (follows) GpPlay(VideoMode.BEAT, shift + n, joined = true)
-        else copy(head = target, sinceUs = sinceUs?.let { now })
-    }
-
-    fun toggle(now: Long, bpm: Double, size: Int): GpPlay {
-        val pos = position(0.0, now, bpm)
-        return if (sinceUs == null) copy(head = if (pos >= size) 0.0 else pos, sinceUs = now)
-        else copy(head = pos.coerceAtMost(size.toDouble()), sinceUs = null)
-    }
 }
