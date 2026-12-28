@@ -50,7 +50,7 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(RoomPlan.lead(900), 1_100_000)
     }
     func testSharedReaderResources() throws {
-        for file in ["gp/index.html","gp/alphaTab.min.js","gp/Bravura.woff2","gp/flow.js","help/topics.json"] {
+        for file in ["gp/index.html","gp/alphaTab.min.js","gp/Bravura.woff2","gp/flow.js","Guide.json"] {
             let url = try XCTUnwrap(Bundle.main.resourceURL).appendingPathComponent(file)
             XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), file)
         }

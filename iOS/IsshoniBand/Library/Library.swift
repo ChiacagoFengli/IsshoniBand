@@ -61,22 +61,32 @@ func taskValue<T>(_ job: Task<T, Error>) async throws -> T {
         guard updated.safeName(235) else { throw BandError("文件名不可用。") }
         try modify(id) { $0.name = updated }
     }
+    private func removing(_ url: URL, index: Catalog) throws {
+        let previous = catalog
+        try update(index)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do { try FileManager.default.removeItem(at: url) }
+        catch {
+            do { try update(previous) }
+            catch { throw BandError("未能移除文件或还原索引。请检查可用空间。") }
+            throw error
+        }
+    }
     func removeFile(_ file: LocalFile) throws {
         guard catalog.file(file.id) == file else { return }
         var value = catalog
         value.removeFile(file.id)
-        try update(value)
-        try FileManager.default.removeItem(at: disk.url(file))
+        try removing(disk.url(file), index: value)
     }
     func removeMail(_ mail: Mail) throws {
         guard catalog.mail.contains(mail) else { return }
         var value = catalog
         value.mail.removeAll { $0.id == mail.id }
-        try update(value)
-        try FileManager.default.removeItem(at: disk.url(mail))
+        try removing(disk.url(mail), index: value)
     }
 
     func receive(_ bytes: VerifiedFile, sender: String) throws -> Bool {
+        try Task.checkCancellation()
         if let same = catalog.mail.first(where: { $0.bytes == bytes.bytes && $0.hash == bytes.hash }),
            FileManager.default.fileExists(atPath: disk.url(same).path) { return false }
         let entry = Mail(name: bytes.name, bytes: bytes.bytes, hash: bytes.hash, sender: sender.label(limit: 60))
@@ -123,11 +133,12 @@ func taskValue<T>(_ job: Task<T, Error>) async throws -> T {
         }
         return try await commit(bytes)
     }
-    func receiveParts(_ files: [VerifiedFile], package: SongPackage, saveSong: Bool) async throws -> Receipt {
+    func receiveParts(_ files: [VerifiedFile], package: SongPackage, saveSong: Bool,
+                      valid: () -> Bool = { true }) async throws -> Receipt {
         guard !importing else { throw BandError("曲库正在导入文件。") }
         importing = true
         defer { importing = false; progress = "" }
-        return try await commit(files, package: package, saveSong: saveSong)
+        return try await commit(files, package: package, saveSong: saveSong, valid: valid)
     }
     private func describe(_ bytes: VerifiedFile, allowGP: Bool) async throws -> LocalFile {
         var item = LocalFile(name: bytes.name, suffix: Catalog.suffix(of: bytes.name), bytes: bytes.bytes, hash: bytes.hash)
@@ -143,7 +154,8 @@ func taskValue<T>(_ job: Task<T, Error>) async throws -> T {
         return item
     }
 
-    private func commit(_ bytes: [VerifiedFile], package: SongPackage? = nil, saveSong: Bool = false) async throws -> Receipt {
+    private func commit(_ bytes: [VerifiedFile], package: SongPackage? = nil, saveSong: Bool = false,
+                        valid: () -> Bool = { true }) async throws -> Receipt {
         if let package {
             _ = try package.checked()
             guard bytes.count == package.tracks.count else { throw BandError("分轨数量不符。") }
@@ -165,6 +177,7 @@ func taskValue<T>(_ job: Task<T, Error>) async throws -> T {
 
         // No suspension between snapshot, file moves and atomic index replacement.
         try Task.checkCancellation()
+        guard valid() else { throw CancellationError() }
         var value = catalog
         var receipt = Receipt()
         var added = [(URL, URL)]()

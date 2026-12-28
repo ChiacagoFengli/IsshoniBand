@@ -6,6 +6,39 @@ import Foundation
         for app in ["3.5.0", "3.5.-1", "3.5.03", "3.5.3-beta", "99999999999.1.1"] { precondition(!Wire.compatible(12, app)) }
         precondition(Endpoint(manual: "192.168.18.1：9091")?.port == 9091)
         precondition(Endpoint(manual: "8.8.8.8:80") == nil)
+        let guide = try GuideTopic.load(URL(fileURLWithPath: "IsshoniBand/Help/Guide.json"))
+        precondition(guide.count == 49 && guide.contains { $0.matches("gp 横向") })
+        let offer = FileOffer(sender: "乐手", files: [FileInfo(name: "练习 🥁.wav", size: 21035)], target: "ABCD")
+        let frame = try offer.frame()
+        let length = try FileOffer.length(frame.prefix(8))
+        let offerBack = try JSONDecoder().decode(FileOffer.self, from: frame.dropFirst(8))
+        precondition(frame.starts(with: Data("IBF1".utf8)) && length == frame.count - 8 && offerBack == offer)
+        precondition(offer.validate("ABCD") == .accept && offer.validate("ABCE") == .stale)
+        for prefix in [Data(), Data("IBF10000".utf8), Data(repeating: 0, count: 8),
+                       FileOffer.magic + Data([0, 1, 0, 1]), FileOffer.magic + Data([0, 0, 0, 0])] {
+            precondition((try? FileOffer.length(prefix)) == nil)
+        }
+        var bad = offer
+        for files in [[], [FileInfo(name: "../x.wav", size: 1)],
+                      [FileInfo(name: "a", size: -1)], [FileInfo(name: "b", size: .max)],
+                      Array(repeating: FileInfo(name: "dup", size: FileOffer.limit), count: 2),
+                      Array(repeating: FileInfo(name: "small", size: 0), count: 33)] {
+            bad.files = files
+            precondition(bad.validate("ABCD") == .invalid)
+        }
+        for string in GuitarString.standard {
+            let hz = string.hz
+            let samples = (0..<1200).map { i in Float(sin(2.0 * Double.pi * Double(i) * hz / 12000.0)) }
+            guard let match = PitchTracker.estimate(samples, rate: 12000) else { fatalError("String \(string.id)") }
+            precondition(abs(string.cents(match)) < 3 && GuitarString.nearest(match) == string)
+        }
+        precondition(PitchTracker.estimate(Array(repeating: 0, count: 1200), rate: 12000) == nil)
+        var clicks = [Double](repeating: 0, count: 3600)
+        precondition(TempoResult.estimate(clicks) == nil)
+        for n in stride(from: 17, to: clicks.count, by: 100) { clicks[n] = 1 }
+        guard let tempo = TempoResult.estimate(clicks) else { fatalError("Tempo") }
+        precondition(abs(tempo.bpm - 120) < 0.05 && abs(tempo.pulseUs - 85_000) < 1000)
+        print("Help, file transfer framing, tuning and BPM verified")
         let g = BeatGrid(autoBpmCenti: 12436, countInBeats: 4)
         let plan = RoomPlan(grid: g).started(at: 2_000_000, point: 0)
         let encoded = try Wire.line(Message(type: "plan", from: "host", plan: plan))

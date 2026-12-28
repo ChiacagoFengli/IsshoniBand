@@ -43,12 +43,14 @@ enum Theme: String, Codable, CaseIterable, Identifiable {
 struct ViewSettings: Codable, Equatable {
     var name = "乐手"
     var theme = Theme.system
+    var accent = Palette.sea
     var keepAwake = true
     var leftHanded = false
     var largeControls = false
     var gestures = true
     var showPosition = true
     var autoHide = true
+    var hideSeconds = 4
     var showBarSteps = true
     var showBeatSteps = true
     var showSeconds = true

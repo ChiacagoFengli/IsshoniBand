@@ -14,6 +14,8 @@ struct LatencyMeter {
     var round: Int { first == nil ? 1 : 2 }
     static let goal = 6
 
+    mutating func retryRound() { taps = []; progress = 0 }
+
     mutating func tap(_ elapsed: Int) {
         guard !complete, (-100...30000).contains(elapsed), elapsed - (taps.last ?? -1000) >= 120 else { return }
         taps.append(elapsed)
