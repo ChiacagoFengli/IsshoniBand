@@ -7,6 +7,12 @@ struct AudioPlan: Equatable {
     var offset: Micros = 0
     var ready = true
     var timing = TrackTiming()
+    var independent: FreeHead?
+    var running: Bool { plan.playing && ready || independent?.playing == true }
+    func fileAt(_ local: Micros) -> Micros {
+        let instant = local + Micros(mix.audioDelay) * 1000
+        return independent?.at(instant) ?? timing.file(at: plan.moment(instant - offset).video)
+    }
     var mix = MixSettings()
     var personal = false
     var clickMode: ClickMode { personal ? mix.practiceClicks : mix.roomClicks }
@@ -32,7 +38,15 @@ struct AudioPlan: Equatable {
         state.speed = timing.rate
         state.step = plan.grid.step
         state.meter = Int32(plan.grid.beatsPerBar)
-        state.running = plan.playing && ready
+        state.running = running
+        state.fileEnd = media?.duration ?? 0
+        state.roomRunning = plan.playing && ready
+        if let independent {
+            state.independent = true
+            state.fileRunning = independent.playing
+            state.freeStarts = independent.starts
+            state.freePoint = independent.point
+        }
         state.countOnly = plan.grid.countOnly || clickMode == .count
         state.noAccent = !mix.accent || plan.grid.beatsPerBar == 1
         state.media = mix.trackLevel
@@ -121,10 +135,8 @@ struct AudioPlan: Equatable {
 
     private func prefetch() {
         guard let source else { return }
-        let host = monotonicUs() - current.offset + Micros(current.mix.audioDelay) * 1000
-        let tick = current.plan.moment(host)
-        let file = current.timing.file(at: tick.video)
-        let from = current.plan.loop.map { current.timing.file(at: current.plan.grid.countStart($0.startUs)) }
+        let file = current.fileAt(monotonicUs())
+        let from = current.independent != nil ? nil : current.plan.loop.map { current.timing.file(at: current.plan.grid.countStart($0.startUs)) }
         feeder.preload(source, fileUs: file, loopUs: from) { [weak self] reason in
             Task { @MainActor in
                 guard let self, self.source?.token == source.token else { return }
@@ -134,13 +146,14 @@ struct AudioPlan: Equatable {
     }
 
     private func maintain() {
-        guard current.plan.playing, current.ready, !interrupted, !fault else { return }
+        guard current.running, !interrupted, !fault else { return }
         let params = current.params(source)
         let tick = current.plan.moment(monotonicUs() - current.offset + params.compensation)
         let repeats = current.plan.loop != nil
-        let audibleClick = params.clicks > 0 && (!params.countOnly || tick.us < tick.target || repeats && current.plan.grid.count > 0)
-        let audibleTrack = params.media > 0 && params.asset > 0 &&
-            (repeats || current.timing.file(at: tick.video) < (source?.duration ?? 0))
+        let audibleClick = params.roomRunning && params.clicks > 0 && (!params.countOnly || tick.us < tick.target || repeats && current.plan.grid.count > 0)
+        let filePlaying = params.independent ? params.fileRunning : params.roomRunning
+        let audibleTrack = filePlaying && params.media > 0 && params.asset > 0 &&
+            (repeats && !params.independent || current.fileAt(monotonicUs()) < (source?.duration ?? 0))
         guard audibleClick || audibleTrack else { stopEngine(); return }
         guard engine?.isRunning != true else { return }
         do { try startEngine() }
@@ -220,7 +233,7 @@ struct AudioPlan: Equatable {
         stopEngine()
     }
     private func reconfigure() {
-        guard current.plan.playing else { return }
+        guard current.running else { return }
         fault = false
         halt()
         apply(current, force: true)

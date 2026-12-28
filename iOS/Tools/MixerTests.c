@@ -23,7 +23,7 @@ int main(void) {
     assert(m);
     IBParams p = {.epoch=1, .localMinusHost=125000, .compensation=200000, .origin=-500000,
                   .startsAt=1000000, .musicFrom=-500000, .clicksFrom=-500000, .target=0,
-                  .step=500000, .speed=1, .clicks=1, .media=1, .meter=4, .running=true};
+                  .step=500000, .speed=1, .clicks=1, .media=1, .meter=4, .running=true, .roomRunning=true, .fileEnd=5000000};
     ib_schedule(m, &p);
     assert(peak(m, 825000) == 0);
     assert(peak(m, 925000) > .7f);
@@ -54,6 +54,14 @@ int main(void) {
     p.asset = 2;
     ib_schedule(m, &p);
     assert(peak(m, 2425000) == 0 && ib_misses(m) == 1);
+    p.roomRunning = false;
+    p.independent = p.fileRunning = true;
+    p.freeStarts = 3000000;
+    p.freePoint = 0;
+    p.asset = 1;
+    ib_schedule(m, &p);
+    assert(peak(m, 2700000) == 0);
+    assert(peak(m, 2800000) == .4f);
     p.running = false;
     ib_schedule(m, &p);
     assert(peak(m, 2425000) == 0);

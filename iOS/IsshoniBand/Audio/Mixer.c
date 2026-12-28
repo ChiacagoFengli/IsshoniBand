@@ -139,16 +139,19 @@ void ib_render(IBMixer *m, int64_t localUs, uint32_t n, float *left, float *righ
             target = p->repeatTarget;
         }
         float l = 0, r = 0;
-        if (p->clicks > 0 && us >= clicks && (!p->countOnly || us < target)) {
+        if (p->roomRunning && p->clicks > 0 && us >= clicks && (!p->countOnly || us < target)) {
             int64_t beat = (int64_t)floor((us + .999999) / p->step);
             double onset = floor(beat * p->step);
             int sample = (int)floor((us - onset) / usPerFrame);
             if (onset >= clicks && sample >= 0 && sample < TAIL)
                 l = r = p->clicks * m->tone[!p->noAccent && beat % p->meter == 0][sample];
         }
-        if (p->asset > 0 && p->media > 0 && us >= music) {
-            double frame = (p->fileOrigin + (us - p->scoreOrigin) * p->speed) / usPerFrame;
-            if (frame >= 0) {
+        double elapsed = (double)(localUs + p->compensation - p->freeStarts) + i * usPerFrame;
+        bool active = p->independent ? p->fileRunning && elapsed >= 0 : p->roomRunning && us >= music;
+        if (p->asset > 0 && p->media > 0 && active) {
+            double position = p->independent ? p->freePoint + elapsed : p->fileOrigin + (us - p->scoreOrigin) * p->speed;
+            double frame = position / usPerFrame;
+            if (frame >= 0 && position < p->fileEnd) {
                 int64_t k = (int64_t)floor(frame);
                 int64_t block = k / IB_BLOCK;
                 if (block != current) {

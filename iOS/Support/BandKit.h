@@ -14,9 +14,11 @@ typedef struct {
     int64_t repeatFrom, repeatTarget, repeatEnd;
     int64_t asset, fileOrigin, scoreOrigin;
     double step, speed;
+    int64_t freePoint, freeStarts, fileEnd;
     float clicks, media;
     int32_t meter;
     bool running, countOnly, noAccent;
+    bool roomRunning, independent, fileRunning;
 } IBParams;
 
 IBMixer *ib_create(void);
