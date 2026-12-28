@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 struct TunerView: View {
     @StateObject private var input = TunerInput()
@@ -60,7 +61,7 @@ struct TunerView: View {
                     Button("前往系统设置开启麦克风") { if let url = URL(string: UIApplication.openSettingsURLString) { open(url) } }
                         .buttonStyle(BandButton(color: .ice))
                 } else if !input.running {
-                    Button("允许使用麦克风") { Task { await input.start(ask: true) } }.buttonStyle(BandButton(color: .ice))
+                    Button(input.status.isEmpty ? "允许使用麦克风" : "重新开始") { Task { await input.start(ask: true) } }.buttonStyle(BandButton(color: .ice))
                 }
             }.frame(maxWidth: 580).padding(18).frame(maxWidth: .infinity)
         }
@@ -69,6 +70,19 @@ struct TunerView: View {
         .onChange(of: phase) { _, phase in
             if phase == .active { Task { await input.start(ask: false) } }
             else if phase == .background { input.stop() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+            if let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+               value == AVAudioSession.InterruptionType.began.rawValue { input.paused() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { note in
+            guard let value = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: value),
+                  reason == .oldDeviceUnavailable || reason == .newDeviceAvailable else { return }
+            Task { if phase == .active { await input.reloadDevice() } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)) { _ in
+            input.paused()
         }
         .onDisappear { input.stop() }
     }

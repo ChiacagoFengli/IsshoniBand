@@ -1,11 +1,23 @@
 import Foundation
 
 @main struct Portable {
-    static func main() throws {
+    @MainActor static func main() async throws {
+        try AndroidFixtures.verify()
+        try await RoomSimulation.verify()
         for app in ["3.5.1", "3.5.2", "3.5.3", "3.6.0"] { precondition(Wire.compatible(12, app)) }
         for app in ["3.5.0", "3.5.-1", "3.5.03", "3.5.3-beta", "99999999999.1.1"] { precondition(!Wire.compatible(12, app)) }
         precondition(Endpoint(manual: "192.168.18.1：9091")?.port == 9091)
         precondition(Endpoint(manual: "8.8.8.8:80") == nil)
+        var focus = AudioFocus()
+        focus.begin(playing: true)
+        precondition(focus.blocked && !focus.needsResume)
+        focus.end(playing: true, mayResume: false)
+        precondition(focus.blocked && focus.needsResume)
+        focus.resume()
+        precondition(!focus.blocked)
+        focus.begin(playing: true)
+        focus.end(playing: true, mayResume: true)
+        precondition(!focus.blocked)
         let guide = try GuideTopic.load(URL(fileURLWithPath: "IsshoniBand/Help/Guide.json"))
         precondition(guide.count == 49 && guide.contains { $0.matches("gp 横向") })
         let offer = FileOffer(sender: "乐手", files: [FileInfo(name: "练习 🥁.wav", size: 21035)], target: "ABCD")

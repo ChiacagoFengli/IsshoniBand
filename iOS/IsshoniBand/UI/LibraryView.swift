@@ -310,6 +310,7 @@ struct FilePreview: View {
     @EnvironmentObject private var model: BandModel
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
+    @EnvironmentObject private var room: Room
     @State private var options = GpViewState()
     @State private var error: String?
     var body: some View {
@@ -343,10 +344,14 @@ struct FilePreview: View {
         .onAppear {
             options = file.display
             if !file.isScore {
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
                 let video = AVPlayer(url: library.disk.url(file))
                 player = video
                 video.play()
             }
+        }
+        .onChange(of: room.plan.playing, initial: true) { _, playing in
+            if playing { player?.pause(); dismiss() }
         }
         .onDisappear {
             player?.pause()

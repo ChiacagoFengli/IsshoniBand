@@ -29,6 +29,11 @@ void ib_render(IBMixer *m, int64_t localUs, uint32_t n, float *left, float *righ
 bool ib_has(const IBMixer *m, int64_t asset, int64_t block);
 bool ib_store(IBMixer *m, int64_t asset, int64_t block, const float *samples);
 uint32_t ib_misses(const IBMixer *m);
+typedef struct IBCapture IBCapture;
+IBCapture *ib_capture_create(uint32_t capacity);
+void ib_capture_destroy(IBCapture *q);
+bool ib_capture_push(IBCapture *q, const float *source, uint32_t frames, uint32_t stride);
+bool ib_capture_pop(IBCapture *q, float *dest, uint32_t frames);
 typedef struct IBInflater IBInflater;
 IBInflater *ib_open_inflater(void);
 void ib_close_inflater(IBInflater *p);

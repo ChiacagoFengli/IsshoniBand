@@ -18,7 +18,25 @@ static float peak(IBMixer *m, int64_t local) {
     return x;
 }
 
+static void capture(void) {
+    assert(ib_capture_create(0) == NULL);
+    IBCapture *q = ib_capture_create(5);
+    float input[8] = {1,9,2,9,3,9,4,9}, out[5] = {0};
+    assert(q && ib_capture_push(q, input, 4, 2));
+    assert(!ib_capture_push(q, input, 2, 2));
+    assert(!ib_capture_pop(q, out, 5));
+    assert(ib_capture_pop(q, out, 3));
+    assert(out[0] == 1 && out[1] == 2 && out[2] == 3);
+    assert(ib_capture_push(q, input, 4, 2));
+    assert(!ib_capture_push(q, input, 1, 2));
+    assert(ib_capture_pop(q, out, 5));
+    assert(out[0] == 4 && out[1] == 1 && out[2] == 2 && out[3] == 3 && out[4] == 4);
+    assert(!ib_capture_pop(q, out, 1));
+    ib_capture_destroy(q);
+}
+
 int main(void) {
+    capture();
     IBMixer *m = ib_create();
     assert(m);
     IBParams p = {.epoch=1, .localMinusHost=125000, .compensation=200000, .origin=-500000,

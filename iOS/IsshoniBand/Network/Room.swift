@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(Combine)
 import Combine
+#endif
 
 @MainActor final class Room: ObservableObject {
     enum Role { case idle, solo, host, member }
@@ -98,10 +100,12 @@ import Combine
                 joined = true
                 if advertise { publishRoom() }
                 return
-            } catch is CancellationError {
-                if id == sessionID { leave() }
-                throw CancellationError()
-            } catch { continue }
+            } catch {
+                guard id == sessionID else { throw CancellationError() }
+                if Task.isCancelled { leave(); throw CancellationError() }
+                // A listener can time out in .waiting on a busy port. Try the next port.
+                continue
+            }
         }
         leave()
         throw BandError("建房失败，请允许本地网络访问，并检查 9090 到 9099 端口。")
@@ -298,7 +302,12 @@ extension Room {
             guard sessionID == session else { return }
             guard answer.compatible, answer.type == "accepted", let id = answer.reason, !id.isEmpty,
                   let roomId = answer.roomId, !roomId.isEmpty else {
-                if !joined { leave(); notice = "对方版本或房间不兼容。请确认双方使用协议 12，版本至少为 3.5.1。" }
+                // Keep playing across a short transport outage, but do not reconnect
+                // endlessly to a peer that explicitly declined this session.
+                if !joined || answer.type == "rejected" || !answer.compatible {
+                    leave()
+                    notice = "对方拒绝加入或版本不兼容。请确认双方使用协议 12，版本至少为 3.5.1。"
+                }
                 return
             }
             let different = !clock.roomID.isEmpty && clock.roomID != roomId
@@ -449,10 +458,16 @@ extension Room {
         broadcast(transport)
         didUpdate?()
     }
+    private func playbackPlan(from position: Micros, at host: Micros) -> RoomPlan {
+        let atEnd = duration > 0 && position >= duration && range == nil
+        return plan.started(at: host, point: atEnd ? 0 : position, range: range)
+    }
+    func nextEntry(_ position: Micros) -> Micros {
+        playbackPlan(from: bounded(position), at: 0).targetUs
+    }
     func play() {
         guard authority, !plan.playing else { return }
-        let atEnd = duration > 0 && plan.positionUs >= duration && range == nil
-        publish(plan.started(at: hostTime() + lead, point: atEnd ? 0 : plan.positionUs, range: range))
+        publish(playbackPlan(from: plan.positionUs, at: hostTime() + lead))
     }
     func pause() {
         guard authority, plan.playing else { return }
@@ -527,7 +542,7 @@ extension Room {
         book = RoomMarks(revision: book.revision + 1, presetName: preset.name, items: preset.bookmarks, songId: identifier())
         broadcast(snapshot)
         replaceMembers()
-        publish(RoomPlan(epoch: plan.epoch + 1, grid: preset.grid))
+        publish(RoomPlan(epoch: plan.epoch + 1, grid: role == .solo ? preset.grid.practice : preset.grid))
     }
     func edit(_ items: [Mark], name: String? = nil) {
         guard authority, RoomMarks(items: items).valid else { return }

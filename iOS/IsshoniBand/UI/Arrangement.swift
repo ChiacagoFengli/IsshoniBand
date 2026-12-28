@@ -66,10 +66,12 @@ struct ArrangementView: View {
                         }
                     }
                 }
-                if let base = model.scoreFile?.sourceGrid {
-                    Button("采用 GP 谱的 \(base.tempoText) BPM · \(base.meterText)") {
+                if let base = model.originalScoreGrid {
+                    let continuous = model.course?.meter == 1
+                    let suffix = continuous ? "" : " · \(base.meterText)"
+                    Button("采用 GP 谱的 \(base.tempoText) BPM\(suffix)") {
                         tempo = base.tempoText
-                        meter = base.beatsPerBar
+                        if !continuous { meter = base.beatsPerBar }
                     }
                 }
                 if bpm == nil { Text("请输入 30 到 325 之间的速度。").foregroundStyle(.red) }

@@ -90,7 +90,7 @@ private struct CalibrationView: View {
     @EnvironmentObject private var prefs: Preferences
     @EnvironmentObject private var model: BandModel
     @State private var meter = LatencyMeter()
-    @State private var engine = Playback()
+    @StateObject private var engine = Playback()
     @State private var started: Micros = 0
     @State private var down = false
     @State private var candidate = 0
@@ -135,8 +135,11 @@ private struct CalibrationView: View {
                 }
             }.frame(maxWidth: 560).padding(24).frame(maxWidth: .infinity)
         }
-        .onAppear { engine.failed = { model.warning = $0 } }
-        .onDisappear { engine.stop() }
+        .onAppear { engine.failed = { [weak model] in model?.warning = $0 } }
+        .onChange(of: engine.needsResume) { _, resume in
+            if resume { engine.stop(); testing = false; started = 0; down = false }
+        }
+        .onDisappear { engine.failed = nil; engine.stop() }
         .onChange(of: candidate) { _, value in if testing { beginRound(offset: value) } }
     }
 
@@ -161,6 +164,17 @@ private struct CalibrationView: View {
             started = 0
             down = false
             candidate = meter.result?.delay ?? 0
+        }
+    }
+}
+
+struct LocalAudioResume: View {
+    @ObservedObject var output: Playback
+    var body: some View {
+        if output.needsResume {
+            Button("恢复本机声音", systemImage: "speaker.wave.2.fill") { output.resumeLocalOutput() }
+                .buttonStyle(.borderedProminent)
+                .padding(10).background(.regularMaterial, in: Capsule()).padding(4)
         }
     }
 }

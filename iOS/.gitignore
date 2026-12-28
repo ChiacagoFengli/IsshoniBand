@@ -9,3 +9,4 @@ xcuserdata/
 *.p12
 *.mobileprovision
 *.ipa
+/a.out

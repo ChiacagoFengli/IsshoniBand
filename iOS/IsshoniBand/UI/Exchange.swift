@@ -7,8 +7,6 @@ struct TransferView: View {
     @State private var pickingLibrary = false
     @State private var generating = false
     @State private var selected: Nearby?
-    @State private var closing = false
-    @Environment(\.dismiss) private var dismiss
 
     init(library: Library) { _desk = StateObject(wrappedValue: TransferDesk(library: library)) }
 
@@ -42,7 +40,6 @@ struct TransferView: View {
         .navigationTitle("文件传输")
         .task { await desk.start(name: model.name) }
         .onDisappear { if !pick && !pickingLibrary && !desk.busy { desk.stop() } }
-        .onChange(of: closing) { _, value in if value { desk.stop(); dismiss() } }
         .background(TransferLifetime(desk: desk))
         .fileImporter(isPresented: $pick, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
             do {
@@ -199,7 +196,8 @@ struct ExchangeView: View {
         return song
     }
     private var available: [LocalFile] {
-        library.catalog.files.filter { file in !file.isScore && (!whole || scope.tracks.contains { $0.id == file.id }) }
+        let choices = whole ? Set(scope.tracks.map(\.id)) : []
+        return library.catalog.files.filter { !$0.isScore && (!whole || choices.contains($0.id)) }
     }
     var body: some View {
         List {

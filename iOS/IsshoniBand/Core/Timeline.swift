@@ -2,7 +2,11 @@ import Foundation
 
 // All positions and timestamps are signed microseconds. Count-ins can start below zero.
 typealias Micros = Int64
-func monotonicUs() -> Micros { Micros(DispatchTime.now().uptimeNanoseconds / 1_000) }
+// Synchronize elapsed intervals since this app clock was created. Neither
+// device uptime nor wall-clock time needs to travel in the rehearsal protocol.
+private let sessionOriginUs = Micros(DispatchTime.now().uptimeNanoseconds / 1_000)
+func elapsedUs(_ timestamp: Micros) -> Micros { max(1, timestamp - sessionOriginUs) }
+func monotonicUs() -> Micros { elapsedUs(Micros(DispatchTime.now().uptimeNanoseconds / 1_000)) }
 func identifier() -> String { UUID().uuidString.lowercased() }
 
 extension Comparable {
@@ -30,6 +34,19 @@ struct BeatGrid: Codable, Equatable {
     var tempoText: String { autoBpmCenti == nil ? "\(bpm)" : String(format: "%.2f", tempo) }
     var meterText: String { beatsPerBar == 1 ? "单拍" : "每小节 \(beatsPerBar) 拍" }
 
+    func adopting(_ source: Self, continuous: Bool) -> Self {
+        var copy = self
+        copy.bpm = source.bpm
+        copy.autoBpmCenti = source.autoBpmCenti
+        if !continuous { copy.beatsPerBar = source.beatsPerBar }
+        return copy
+    }
+    var practice: Self {
+        var copy = self
+        copy.active = true
+        copy.countOnly = false
+        return copy
+    }
     func time(_ index: Int) -> Micros { anchorUs + Micros(floor(Double(index) * step)) }
     func index(at timeUs: Micros) -> Int {
         let k = Int(floor(Double(timeUs - anchorUs) / step))

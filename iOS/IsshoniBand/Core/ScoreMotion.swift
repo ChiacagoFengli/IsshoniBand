@@ -179,7 +179,8 @@ extension GpCourse {
             let from = position(c.room.grid.countStart(cycle.startUs))
             if a < length && end > 0 && end > from { loop = [max(0, from), end, max(0, a)] }
         }
-        let step = motion.playing(c) ? (synced ? c.room.grid.step : source.step) : 0
+        let moving = synced ? c.moment.us >= c.moment.music : c.now >= motion.free.starts
+        let step = motion.playing(c) && moving ? (synced ? c.room.grid.step : source.step) : 0
         return GpFrame(place: at(point), follow: !browsing, resume: resume, step: step,
                        waiting: point < 0, loop: loop, wrapped: synced && c.moment.turn > 0)
     }

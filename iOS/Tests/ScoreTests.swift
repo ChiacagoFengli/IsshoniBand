@@ -45,7 +45,7 @@ final class ScoreTests: XCTestCase {
         XCTAssertThrowsError(try s.course())
     }
 
-    func testGPImportHeaderAndActualWKRenderer() async throws {
+    @MainActor func testGPImportHeaderAndActualWKRenderer() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(identifier() + ".gp")
         try EmptyBars.gp.write(to: url)
         try GpContainer.validate(url)

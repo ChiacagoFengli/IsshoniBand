@@ -60,6 +60,11 @@ enum ViewerKind: String, Identifiable {
     var name: String { prefs.view.name.label(limit: 60).isEmpty ? "乐手" : prefs.view.name.label(limit: 60) }
     var grid: BeatGrid { room.plan.grid }
     var timing: TrackTiming { track?.timing(grid, initialOffset: prefs.mix.initialOffset) ?? TrackTiming() }
+    // Keep the parsed repeat map out of the 30 Hz render loop.
+    var originalScoreGrid: BeatGrid? {
+        guard let course else { return nil }
+        return scoreFile?.sourceGrid(course)
+    }
     var alignment: GpAlignment? {
         guard let course, let a = score?.alignment, a.fits(grid, course) else { return nil }
         return a
@@ -173,7 +178,7 @@ enum ViewerKind: String, Identifiable {
             return ScoreMotion(duration: source.duration, fileGrid: .video(track, room: grid), mapping: timing)
         case .gp:
             guard let course else { return nil }
-            let base = scoreFile?.sourceGrid ?? grid
+            let base = originalScoreGrid ?? grid
             let anchor = Micros(((alignment?.offset ?? 0) * base.step).rounded())
             let local = FileGrid(anchor: anchor, step: base.step, meter: course.meter)
             let map = TrackTiming(fileUs: anchor, scoreUs: 0, rate: base.step / grid.step)
@@ -257,9 +262,8 @@ enum ViewerKind: String, Identifiable {
             if let gp = file.gp {
                 let path = try gp.course()
                 let useScoreGrid = room.role == .solo && track == nil && openedID == nil
-                if useScoreGrid, var base = file.sourceGrid {
-                    base.countInBeats = grid.count
-                    room.updateGrid(base)
+                if useScoreGrid, let base = file.sourceGrid(path), room.range == nil {
+                    room.updateGrid(grid.adopting(base, continuous: path.meter == 1))
                 }
                 var choice = opened?.scores.first(where: { $0.id == file.id }) ??
                     ScoreChoice(id: file.id, alignment: file.alignment)
@@ -331,6 +335,13 @@ enum ViewerKind: String, Identifiable {
         value.choose(track)
         value.choose(score)
         if let range = room.range { value.loopIDs = [range.a, range.b] }
+        else if room.canLoop { value.loopIDs = [] }
+        // Solo playback uses local click preferences and leaves the saved
+        // rehearsal-wide click policy intact for the next host session.
+        if room.role == .solo, let previous = opened?.preset {
+            value.preset.clickEnabled = previous.clickEnabled
+            value.preset.countOnly = previous.countOnly
+        }
         return value
     }
     func persistOpened() {
@@ -350,7 +361,7 @@ enum ViewerKind: String, Identifiable {
 }
 
 extension View {
-    func bandEnvironment(_ model: BandModel) -> some View {
+    @MainActor func bandEnvironment(_ model: BandModel) -> some View {
         environmentObject(model)
             .environmentObject(model.room)
             .environmentObject(model.prefs)

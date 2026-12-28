@@ -53,8 +53,8 @@ struct LocalFile: Codable, Identifiable, Equatable {
     var kind: String { isScore ? "GP" : (video ? "视频" : "音频") }
     var symbol: String { isScore ? "music.quarternote.3" : (video ? "film" : "waveform") }
     var title: String { (name as NSString).deletingPathExtension }
-    var sourceGrid: BeatGrid? {
-        guard let gp, let course = try? gp.course(), course.warning == nil else { return nil }
+    func sourceGrid(_ course: GpCourse) -> BeatGrid? {
+        guard let gp, course.warning == nil else { return nil }
         return BeatGrid(bpm: Int(gp.bpm.rounded()), beatsPerBar: course.meter,
                         autoBpmCenti: Int((gp.bpm * 100).rounded()))
     }

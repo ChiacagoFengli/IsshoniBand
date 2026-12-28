@@ -1,18 +1,18 @@
 import SwiftUI
-import WebKit
+@preconcurrency import WebKit
 
 enum GpEvent {
     case loaded(GpScore, GpCourse), ready, error(String), picked(Int, Int, Int)
     case zoom(Int), browse, blank, missing
 }
 
-private final class GpResources: NSObject, WKURLSchemeHandler {
-    private static let files = ["index.html": "text/html", "alphaTab.min.js": "text/javascript",
+private final class GpResources: NSObject, WKURLSchemeHandler, @unchecked Sendable {
+    private nonisolated static let files = ["index.html": "text/html", "alphaTab.min.js": "text/javascript",
                                 "reader.js": "text/javascript", "flow.js": "text/javascript",
                                 "parse.js": "text/javascript", "Bravura.woff2": "font/woff2"]
-    private let source: URL
+    private nonisolated let source: URL
     init(source: URL) { self.source = source }
-    func bytes(_ name: String) throws -> Data {
+    nonisolated func bytes(_ name: String) throws -> Data {
         if name == "source" {
             let bytes = try Data(contentsOf: source, options: .mappedIfSafe)
             guard bytes.count <= GpContainer.maxBytes else { throw BandError("谱面超过 16 MB。") }
@@ -65,6 +65,7 @@ private final class GpResources: NSObject, WKURLSchemeHandler {
     private weak var web: WKWebView?
     var receive: (GpEvent) -> Void
     private(set) var ready = false
+    private var requested: GpViewState?
     private var started = false
     private var disposed = false
     private var last: GpFrame?
@@ -117,9 +118,8 @@ private final class GpResources: NSObject, WKURLSchemeHandler {
         receive = { _ in }
     }
 
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        decisionHandler(action.request.url == Self.origin && action.targetFrame?.isMainFrame == true ? .allow : .cancel)
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        action.request.url == Self.origin && action.targetFrame?.isMainFrame == true ? .allow : .cancel
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView.url == Self.origin, !started, !disposed else { return }
@@ -148,7 +148,7 @@ private final class GpResources: NSObject, WKURLSchemeHandler {
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
-                               replyHandler: @escaping (Any?, String?) -> Void) {
+                               replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
         guard trusted(message), message.name == "bandBytes", let name = message.body as? String,
               ["alphaTab.min.js", "parse.js", "source"].contains(name) else {
             replyHandler(nil, "不可用的资源")
@@ -176,6 +176,12 @@ private final class GpResources: NSObject, WKURLSchemeHandler {
                 receive(.loaded(score, course))
             } catch { fail((error as? BandError)?.message ?? "谱面节拍数据无效。") }
         case "ready":
+            if requested != options {
+                // Preserve a late part/layout choice while the initial layout is in flight.
+                watch()
+                configure("render")
+                return
+            }
             watchdog?.cancel()
             ready = true
             last = nil
@@ -213,6 +219,7 @@ private final class GpResources: NSObject, WKURLSchemeHandler {
         }
     }
     private func configure(_ type: String) {
+        requested = options
         send(["type": type, "track": options.track, "zoom": options.zoom, "profile": options.profile,
               "layout": options.layout.rawValue, "x": 0.5, "y": 0.5])
     }

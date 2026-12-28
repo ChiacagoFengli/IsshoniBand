@@ -75,6 +75,7 @@ struct ScoreViewer: View {
                 .background(.regularMaterial)
             }
         }
+        .overlay { LocalAudioResume(output: model.output) }
         .background(ScoreGestures(enabled: prefs.view.gestures && panel == nil) { show(.options) })
         .statusBarHidden(!visible)
         .persistentSystemOverlays(visible ? .automatic : .hidden)
@@ -99,7 +100,7 @@ struct ScoreViewer: View {
     @ViewBuilder private func canvas(_ motion: ScoreMotion, _ c: ScoreContext) -> some View {
         if gp, let course = model.course, let file {
             let frame = course.frame(motion, c, offset: model.alignment?.offset ?? 0,
-                                     source: file.sourceGrid ?? model.grid, browsing: browsing, resume: resume,
+                                     source: model.originalScoreGrid ?? model.grid, browsing: browsing, resume: resume,
                                      enabled: model.scoreReady && room.ready && !missing)
             GpReaderView(url: library.disk.url(file), options: gpOptions, frame: frame, receive: event)
                 .overlay { if !ready { ProgressView("正在排版").padding().background(.thinMaterial, in: Capsule()) } }
@@ -156,7 +157,7 @@ struct ScoreViewer: View {
         if gp, let course = model.course, !manual {
             let position = !local || following ? GpCourse.beat(c.moment.video, c.room.grid) +
                 (model.alignment?.offset ?? 0) + Double(motion.shift ?? 0) :
-                GpCourse.beat(motion.head(c), file?.sourceGrid ?? model.grid)
+                GpCourse.beat(motion.head(c), model.originalScoreGrid ?? model.grid)
             if let place = course.at(position) { return place.label }
         }
         return timeText(motion.head(c)) + " · " + model.grid.label(c.moment.video)
@@ -332,6 +333,9 @@ struct ScoreViewer: View {
         Binding(get: { gpOptions[keyPath: key] }, set: { value in
             var copy = gpOptions
             copy[keyPath: key] = value
+            if copy.track != gpOptions.track || copy.layout != gpOptions.layout || copy.profile != gpOptions.profile {
+                missing = false
+            }
             model.changeView(copy)
         })
     }
@@ -342,14 +346,15 @@ struct ScoreViewer: View {
                         startVisit: pickedVisit, independent: local) { visit, beat, bar, count, adopt in
                 if local {
                     if let point = course.point(visit, beat) {
-                        let step = file?.sourceGrid?.step ?? room.plan.grid.step
-                        model.moveScore { $0.jump(Micros((point * step).rounded()), $1) }
+                        jumpOnScore(point)
                     }
                 } else {
-                    if adopt, let base = file?.sourceGrid, room.role == .solo, model.track == nil {
-                        var next = base
-                        next.countInBeats = room.plan.grid.count
+                    guard !room.plan.playing else { return }
+                    if adopt, let base = model.originalScoreGrid, room.role == .solo,
+                       room.range == nil, model.track == nil {
+                        let next = model.grid.adopting(base, continuous: course.meter == 1)
                         model.setGrid(next)
+                        guard model.grid == next else { return }
                     }
                     guard let value = course.align(visit: visit, beat: beat, bar: bar, count: count, grid: model.grid) else {
                         model.warning = "请核对小节和拍号。"
@@ -400,12 +405,17 @@ struct ScoreViewer: View {
             pickedBeat = beat
             pickedVisit = visits.contains(visit) ? visit : first
             if local && visits.count == 1, let point = course.point(first, beat) {
-                let step = file?.sourceGrid?.step ?? model.grid.step
-                model.moveScore { $0.jump(Micros((point * step).rounded()), $1) }
+                jumpOnScore(point)
                 follow()
             } else { show(.point) }
         }
     }
+    private func jumpOnScore(_ point: Double) {
+        let grid = model.originalScoreGrid ?? model.grid
+        let time = grid.anchorUs + Micros(floor(point * grid.step))
+        model.moveScore { $0.jump(time, $1) }
+    }
+
     private func showAlign() {
         if let a = model.alignment, let c = model.course, c.order.indices.contains(a.visit) {
             pickedVisit = a.visit
@@ -451,10 +461,13 @@ struct GpPointForm: View {
     @State private var roomBeat = 1
     @State private var adopt = false
     private var mayAdopt: Bool { room.role == .solo && model.track == nil && room.range == nil }
-    private var meter: Int { adopt ? course.meter : model.grid.beatsPerBar }
+    private var meter: Int { adopt && mayAdopt && course.meter != 1 ? course.meter : model.grid.beatsPerBar }
+    private var differs: Bool {
+        model.originalScoreGrid?.tempo != model.grid.tempo || !course.accepts(model.grid.beatsPerBar)
+    }
     private var valid: Bool {
         guard course.point(visit, beat) != nil else { return false }
-        return independent || !room.plan.playing && course.accepts(meter) && (1...9999).contains(roomBar) && roomBeat <= meter
+        return independent || !room.plan.playing && course.accepts(meter) && (1...9999).contains(roomBar) && (1...meter).contains(roomBeat)
     }
 
     var body: some View {
@@ -477,7 +490,14 @@ struct GpPointForm: View {
             }
             if !independent {
                 Section("对应房间位置") {
-                    if mayAdopt { Toggle("采用原谱速度和拍号", isOn: $adopt) }
+                    if let base = model.originalScoreGrid {
+                        let units = course.meter == 1 ? "四分音符算一拍" : base.meterText
+                        LabeledContent("原谱", value: "\(base.tempoText) BPM · \(units)")
+                    }
+                    LabeledContent("房间", value: "\(model.grid.tempoText) BPM · \(model.grid.meterText)")
+                    if mayAdopt && differs {
+                        Toggle(course.meter == 1 ? "采用原谱速度" : "采用原谱速度和拍号", isOn: $adopt)
+                    }
                     BarPicker(bar: $roomBar, beat: $roomBeat, meter: meter)
                     if !course.accepts(meter) {
                         Text("这份谱每小节 \(course.meter) 拍，请先核对房间编排。").foregroundStyle(.orange)
@@ -485,8 +505,27 @@ struct GpPointForm: View {
                 }
             }
             Button(independent ? "跳到这一拍" : (roomBar == 1 && roomBeat == 1 ? "设为首拍" : "保存定位")) {
-                save(visit, beat, roomBar, roomBeat, adopt)
+                save(visit, beat, roomBar, roomBeat, adopt && mayAdopt && differs)
             }.disabled(!valid)
-        }.onAppear { bar = startBar; visit = startVisit; beat = startBeat }
+            if !independent, roomBar != 1 || roomBeat != 1 {
+                Button("将选中拍设为首拍") { save(visit, beat, 1, 1, adopt && mayAdopt && differs) }
+                    .disabled(room.plan.playing || !course.accepts(meter))
+            }
+        }.onAppear {
+            bar = startBar
+            visit = startVisit
+            beat = startBeat
+            adopt = mayAdopt && differs
+            if !independent, let saved = model.alignment, let position = course.point(saved.visit, saved.beat) {
+                let n = max(0, Int((position - saved.offset).rounded()))
+                roomBar = n / meter + 1
+                roomBeat = n % meter + 1
+            }
+        }.onChange(of: meter) { old, new in
+            guard (1...9999).contains(roomBar), (1...old).contains(roomBeat) else { roomBeat = 1; return }
+            let n = (roomBar - 1) * old + roomBeat - 1
+            roomBar = n / new + 1
+            roomBeat = n % new + 1
+        }
     }
 }

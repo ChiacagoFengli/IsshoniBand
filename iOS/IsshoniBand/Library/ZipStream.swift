@@ -123,7 +123,13 @@ final class ZipInput {
             while true {
                 try Task.checkCancellation()
                 if pending.isEmpty { try fill() }
-                var inputSize = UInt32(pending.count), outputSize = UInt32(out.count)
+                // A forged stream must not read into a following track or spin
+                // on an arbitrary amount of input that emits no decoded data.
+                let maximum = limit + limit / 8 + 1_048_576
+                let allowed = entry.trailing ? maximum : min(entry.packed, maximum)
+                guard packed < allowed else { throw invalidZip }
+                var inputSize = UInt32(min(Int64(pending.count), allowed - packed))
+                var outputSize = UInt32(out.count)
                 let status = pending.withUnsafeBytes { input in
                     out.withUnsafeMutableBytes { output in
                         ib_inflate(decoder, input.bindMemory(to: UInt8.self).baseAddress, &inputSize,
@@ -138,12 +144,17 @@ final class ZipInput {
             }
         }
         if entry.trailing {
-            var expected = try number(UInt32.self)
-            if expected == 0x08074b50 { expected = try number(UInt32.self) }
             let wide = entry.wide || packed >= zipLimit || size >= zipLimit
-            let a = try wide ? number(Int64.self) : Int64(number(UInt32.self))
-            let b = try wide ? number(Int64.self) : Int64(number(UInt32.self))
-            guard expected == crc && a == packed && b == size else { throw invalidZip }
+            var descriptor = Data()
+            descriptor.le(crc)
+            if wide { descriptor.le(packed); descriptor.le(size) }
+            else { descriptor.le(UInt32(packed)); descriptor.le(UInt32(size)) }
+            let actual = try take(descriptor.count)
+            if actual != descriptor {
+                // A CRC may itself equal the optional descriptor signature.
+                guard try actual.little(UInt32.self, at: 0) == 0x08074b50,
+                      try Data(actual.dropFirst(4)) + take(4) == descriptor else { throw invalidZip }
+            }
         } else {
             guard crc == entry.checksum && packed == entry.packed && size == entry.size else { throw invalidZip }
         }

@@ -23,7 +23,7 @@ struct MarksView: View {
                     pick("A · 起点", $a)
                     pick("B · 终点", $b)
                     if room.range != nil {
-                        Button("结束循环") { room.endLoop() }
+                        Button("结束循环") { room.endLoop(); model.persistOpened() }
                     } else {
                         Button("从 A 点开始练习") {
                             room.setLoop(a, b)
@@ -62,8 +62,11 @@ struct MarksView: View {
             }
         }
         .onAppear {
-            a = room.range?.a ?? model.opened?.loopIDs.first ?? marks.first?.id ?? ""
-            b = room.range?.b ?? model.opened?.loopIDs.last ?? marks.last?.id ?? ""
+            let ids = Set(marks.map(\.id))
+            let aID = room.range?.a ?? model.opened?.loopIDs.first ?? ""
+            let bID = room.range?.b ?? model.opened?.loopIDs.last ?? ""
+            a = ids.contains(aID) ? aID : marks.first?.id ?? ""
+            b = ids.contains(bID) ? bID : marks.last?.id ?? ""
         }
         .onChange(of: marks.map(\.id), initial: true) { _, ids in
             if !ids.contains(a) { a = "" }
@@ -147,10 +150,14 @@ struct BarPicker: View {
         HStack {
             Text(meter == 1 ? "第几拍" : "小节")
             Spacer()
-            TextField("1", value: $bar, format: .number.grouping(.never)).multilineTextAlignment(.trailing)
+            TextField("1", value: Binding(get: { bar }, set: { bar = $0.limited(1, 9999) }),
+                      format: .number.grouping(.never)).multilineTextAlignment(.trailing)
                 .keyboardType(.numberPad).frame(width: 80)
             Stepper("调整", value: $bar, in: 1...9999).labelsHidden().fixedSize()
         }
         if meter > 1 { Stepper("第 \(beat) 拍", value: $beat, in: 1...meter) }
+        if beat > meter || beat < 1 {
+            Button("调整到第 1 拍") { beat = 1 }
+        }
     }
 }

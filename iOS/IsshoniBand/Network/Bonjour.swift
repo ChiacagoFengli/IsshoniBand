@@ -88,6 +88,7 @@ extension Bonjour: @preconcurrency NetServiceBrowserDelegate, @preconcurrency Ne
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         guard self.browser === browser, service.name != publication?.name,
               service.name.hasPrefix("isshoni-"), resolving.count < 100 else { return }
+        resolving[service.name]?.delegate = nil
         resolving[service.name]?.stop()
         resolving[service.name] = service
         service.delegate = self
@@ -95,7 +96,7 @@ extension Bonjour: @preconcurrency NetServiceBrowserDelegate, @preconcurrency Ne
     }
     func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
         guard self.browser === browser else { return }
-        resolving.removeValue(forKey: service.name)?.stop()
+        if let old = resolving.removeValue(forKey: service.name) { old.delegate = nil; old.stop() }
         nearby.removeAll { $0.id == service.name }
     }
     func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
@@ -104,8 +105,18 @@ extension Bonjour: @preconcurrency NetServiceBrowserDelegate, @preconcurrency Ne
     func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
         if publication === sender { issue = permission }
     }
+    private func release(_ sender: NetService) {
+        guard resolving[sender.name] === sender else { return }
+        sender.delegate = nil
+        sender.stop()
+        resolving[sender.name] = nil
+    }
+    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        release(sender)
+    }
     func netServiceDidResolveAddress(_ sender: NetService) {
         guard resolving[sender.name] === sender else { return }
+        defer { release(sender) }
         let candidates: [Endpoint] = (sender.addresses ?? []).compactMap { raw in
             raw.withUnsafeBytes { buffer -> Endpoint? in
                 guard buffer.count >= MemoryLayout<sockaddr>.size, let address = buffer.baseAddress,

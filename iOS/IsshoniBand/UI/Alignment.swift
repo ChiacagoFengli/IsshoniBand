@@ -12,6 +12,7 @@ struct AlignmentView: View {
     @State private var second = false
     @State private var follow = false
     @State private var scanning = false
+    @State private var activeScan: Task<Void, Never>?
     @State private var peaks: [Double] = []
     @State private var suggestion: TempoResult?
     @State private var sourceTempo = ""
@@ -76,7 +77,7 @@ struct AlignmentView: View {
                         if enabled && first.second == nil {
                             let beats = model.grid.beatsPerBar
                             first.second = SecondPoint(fileUs: min(Micros(length), first.fileUs + model.grid.time(beats * 4)),
-                                                       bar: first.bar + 4, beat: first.beat)
+                                                       bar: min(9999, first.bar.limited(1, 9999) + 4), beat: first.beat)
                         } else if !enabled { first.second = nil }
                     }
                 if second {
@@ -112,6 +113,7 @@ struct AlignmentView: View {
             second = first.second != nil
             follow = choice.follow
             sourceTempo = choice.timingBase?.tempoText ?? model.grid.tempoText
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             player = AVPlayer(url: source.url)
             scrub(Double(first.fileUs))
             if source.audio != nil {
@@ -129,7 +131,8 @@ struct AlignmentView: View {
             }
         }
         .onChange(of: room.plan.playing) { _, running in if running { player?.pause(); dismiss() } }
-        .onDisappear { player?.pause(); player = nil }
+        .onChange(of: model.track?.id) { _, _ in player?.pause(); dismiss() }
+        .onDisappear { activeScan?.cancel(); player?.pause(); player = nil }
     }
     private func pointRow(_ point: Micros, set: @escaping () -> Void) -> some View {
         HStack {
@@ -148,7 +151,8 @@ struct AlignmentView: View {
         guard let source = model.source else { return }
         scanning = true
         problem = nil
-        Task {
+        activeScan?.cancel()
+        activeScan = Task {
             defer { scanning = false }
             do {
                 let result = try await taskValue(Task.detached { try TempoResult.detect(source) })

@@ -45,6 +45,7 @@ struct ScorePoint: Codable, Equatable {
                     savedBeatsPerBar: to)
     }
     func correctionIssue(_ grid: BeatGrid) -> String? {
+        guard valid && grid.valid else { return "请核对定位时间、小节和拍号。" }
         let a = resolved(grid)
         guard let b = a.second else { return nil }
         let n = grid.beatsPerBar

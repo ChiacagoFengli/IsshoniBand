@@ -67,7 +67,12 @@ struct RehearsalView: View {
                     } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("更多")
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) { transport }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    LocalAudioResume(output: model.output)
+                    transport
+                }
+            }
         }
         .sheet(item: $panel) { choice in
             Modal(title: choice.rawValue) { content(choice) }
@@ -181,7 +186,7 @@ struct RehearsalView: View {
                 HStack {
                     Label(timeText(range.startUs) + " – " + timeText(range.endUs), systemImage: "repeat")
                     Spacer()
-                    if room.authority { Button("结束循环") { room.endLoop() } }
+                    if room.authority { Button("结束循环") { room.endLoop(); model.persistOpened() } }
                 }.font(.subheadline)
             }
         }
@@ -258,7 +263,7 @@ struct PositionStrip: View {
                     }.disabled(!room.authority || room.plan.playing).accessibilityLabel("全队进度")
                 }
                 if !room.plan.playing {
-                    let entry = max(room.plan.grid.barStart(pos), room.range?.startUs ?? 0)
+                    let entry = room.nextEntry(pos)
                     let count = room.plan.grid.count
                     let prefix = count > 0 ? "预备 \(count) 拍后" : "播放后"
                     Text(prefix + "从 " + room.plan.grid.label(entry) + " 进").font(.footnote.weight(.medium))

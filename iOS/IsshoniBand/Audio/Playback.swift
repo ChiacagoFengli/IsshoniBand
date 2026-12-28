@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import AVFoundation
 import UIKit
 
@@ -55,7 +56,7 @@ struct AudioPlan: Equatable {
     }
 }
 
-@MainActor final class Playback {
+@MainActor final class Playback: ObservableObject {
     private let buffer = RenderBuffer()
     private lazy var feeder = BufferFeeder(buffer)
     private var engine: AVAudioEngine?
@@ -64,7 +65,8 @@ struct AudioPlan: Equatable {
     private var pump: Task<Void, Never>?
     private var pulse: Task<Void, Never>?
     private var observing: [NSObjectProtocol] = []
-    private var interrupted = false
+    private var focus = AudioFocus()
+    @Published private(set) var needsResume = false
     private var activated = false
     private var fault = false
     private(set) var queueMS = 350
@@ -76,9 +78,18 @@ struct AudioPlan: Equatable {
         observing.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) {
             [weak self] note in
             let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             Task { @MainActor in
-                guard let self else { return }
-                self.interrupted = type == AVAudioSession.InterruptionType.began.rawValue
+                guard let self, let type, let phase = AVAudioSession.InterruptionType(rawValue: type) else { return }
+                switch phase {
+                case .began:
+                    self.focus.begin(playing: self.current.running)
+                case .ended:
+                    let allowed = AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
+                    self.focus.end(playing: self.current.running, mayResume: allowed)
+                @unknown default: return
+                }
+                self.needsResume = self.focus.needsResume
                 self.reconfigure()
             }
         })
@@ -98,6 +109,13 @@ struct AudioPlan: Equatable {
         for item in observing { NotificationCenter.default.removeObserver(item) }
     }
 
+    func resumeLocalOutput() {
+        guard needsResume else { return }
+        focus.resume()
+        needsResume = focus.needsResume
+        reconfigure()
+    }
+
     func select(_ source: MediaSource?) {
         guard self.source?.token != source?.token else { return }
         self.source = source
@@ -114,7 +132,11 @@ struct AudioPlan: Equatable {
         var parameters = state.params(source)
         ib_schedule(buffer.ref, &parameters)
         prefetch()
-        if !parameters.running || interrupted {
+        if !parameters.running {
+            focus.stopped()
+            if needsResume { needsResume = false }
+        }
+        if !parameters.running || focus.blocked {
             halt()
             return
         }
@@ -146,7 +168,7 @@ struct AudioPlan: Equatable {
     }
 
     private func maintain() {
-        guard current.running, !interrupted, !fault else { return }
+        guard current.running, !focus.blocked, !fault else { return }
         let params = current.params(source)
         let tick = current.plan.moment(monotonicUs() - current.offset + params.compensation)
         let repeats = current.plan.loop != nil
@@ -179,7 +201,7 @@ struct AudioPlan: Equatable {
             let list = UnsafeMutableAudioBufferListPointer(target)
             guard list.count >= 2, let a = list[0].mData, let b = list[1].mData else { return kAudio_ParamError }
             let time = stamp.pointee.mHostTime
-            let outputUs = time == 0 ? monotonicUs() + fallback : Micros(AVAudioTime.seconds(forHostTime: time) * 1e6)
+            let outputUs = time == 0 ? monotonicUs() + fallback : elapsedUs(Micros(AVAudioTime.seconds(forHostTime: time) * 1e6))
             ib_render(storage.ref, outputUs, count, a.assumingMemoryBound(to: Float.self), b.assumingMemoryBound(to: Float.self))
             return noErr
         }
@@ -240,6 +262,8 @@ struct AudioPlan: Equatable {
     }
     func stop() {
         current = AudioPlan(plan: RoomPlan())
+        focus.stopped()
+        if needsResume { needsResume = false }
         source = nil
         feeder.reset()
         halt()

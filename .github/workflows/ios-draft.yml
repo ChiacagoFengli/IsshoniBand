@@ -6,12 +6,14 @@ on:
       - 'iOS/**'
       - '.github/workflows/ios-draft.yml'
       - 'app/src/main/assets/gp/**'
-      - 'app/src/main/assets/help/**'
 permissions:
   contents: read
 
 jobs:
+  # A draft branch is pushed throughout development. Reserve runners only for
+  # an explicitly requested, consolidated check of the finished changeset.
   portable:
+    if: contains(github.event.head_commit.message, '[verify-ios]')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -20,8 +22,16 @@ jobs:
           persist-credentials: false
       - name: Run Swift, C and Java compatibility checks
         run: bash iOS/Tools/test-core.sh
+      - name: Keep synthetic protocol frames for the Android reader
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ios-protocol-frames
+          path: iOS/Report/Interop
+          retention-days: 5
+          if-no-files-found: error
   simulator:
-    if: contains(github.event.head_commit.message, '[sim]')
+    needs: portable
+    if: contains(github.event.head_commit.message, '[verify-ios]')
     concurrency:
       group: ios-353-simulator
       cancel-in-progress: false
