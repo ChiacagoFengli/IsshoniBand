@@ -182,6 +182,30 @@ class GpChartTest {
         assertThrows(IllegalArgumentException::class.java) { variable(listOf(bar()), listOf(960, 960)) }
     }
 
+    @Test fun storedLayoutsDefaultToAutomaticAndPreserveTrackAndZoom() {
+        val old = Json.decodeFromString<GpViewOptions>("""{"track":1,"zoom":120,"profile":1}""")
+        assertEquals(GpLayout.AUTO, old.layout)
+        for (layout in GpLayout.entries) {
+            val view = old.copy(layout = layout)
+            val value = Json.encodeToString(GpViewOptions.serializer(), view)
+            assertEquals(view, Json.decodeFromString<GpViewOptions>(value))
+        }
+    }
+
+    @Test fun loopLookaheadUsesTheSameOriginAsAudioAndDoesNotChangeThePlayPlan() {
+        val loop = PracticeLoop("a","b",6_000_000,12_000_000)
+        val g = grid.copy(countInBeats = 3)
+        val plan = PlanMath.loopPlay(g, loop, 0, 2)
+        val timeline = GpTimeline(grid, course, .5)
+        assertEquals(GpCycle(9.5,24.5,12.5),timeline.cycle(plan))
+        assertEquals(GpCycle(10.5,25.5,13.5),timeline.cycle(plan,1L))
+        assertEquals(timeline.position(plan.musicEntry(1).toDouble(),g),timeline.cycle(plan)!!.from,0.0)
+        assertNull(timeline.cycle(plan.copy(loop = null)))
+        assertNull(GpTimeline(grid,course,29.0).cycle(plan))
+        assertNull(GpTimeline(grid,course,-25.0).cycle(plan))
+        assertEquals(loop,plan.loop)
+    }
+
     @Test fun metadataFromOfflineBridge() {
         val json = Json { ignoreUnknownKeys = true }
         val doc = json.decodeFromString<GpChart>("""{"type":"score","bpm":92,"tempoChange":false,"bars":[[3,4,0,0,0]],"tracks":[{"name":"贝斯","detail":"4 弦","canTab":true,"active":[0]}]}""")

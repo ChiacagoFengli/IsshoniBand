@@ -105,7 +105,12 @@ internal fun Modifier.scoreInput(
             val ended = event.changes.none { it.pressed }
             if (zooming && start.size == 2) {
                 if (!ended) continue
-                if (abs(scale - 1f) > .025f) page?.zoom((initialZoom * scale).toInt().coerceIn(55, 180))
+                if (abs(scale - 1f) > .025f) {
+                    val mid = (start.values.first() + start.values.last()) * .5f
+                    page?.zoomAt((initialZoom * scale).toInt().coerceIn(55, 180),
+                        (mid.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f),
+                        (mid.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f))
+                }
                 break
             }
             if (ended && start.size == 1 && travel <= slop && elapsed < hold) {

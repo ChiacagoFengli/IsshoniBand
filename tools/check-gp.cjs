@@ -9,7 +9,7 @@ const root = path.join(__dirname, '../app/src/main/assets/gp');
 const tab = require(path.join(root, 'alphaTab.min.js'));
 const origin = 'https://appassets.androidplatform.net/gp/';
 const mime = {
-    'index.html':'text/html', 'reader.js':'application/javascript',
+    'index.html':'text/html', 'reader.js':'application/javascript', 'flow.js':'application/javascript',
     'alphaTab.min.js':'application/javascript', 'parse.js':'application/javascript',
     'Bravura.woff2':'font/woff2', source:'application/octet-stream'
 };
@@ -143,10 +143,95 @@ async function checkReader(page, score, failed) {
     assert(!await page.evaluate(() => events.some(e => ['noBounds','error'].includes(e.type))));
 }
 
+// Guard both sides of a loop cut. Rounding the destination back into
+// the previous measure used to silently consume the entire slice budget.
+function checkSlices() {
+    const {Path} = new Function(fs.readFileSync(path.join(root,'flow.js'),'utf8')+'\nreturn GpFlow;')();
+    const boxes = [203.75,118,202.8,190,92,157,70.4].map((w,i)=>({visualBounds:{x:20+i*260,w}}));
+    const order = [0,1,2,3,1,2,3,4,5,6];
+    const path0 = new Path({ticks:boxes.map(()=>3840)},order,boxes,({visualBounds:r})=>
+        [[0,r.x+30],[1,r.x+r.w*.46],[2,r.x+r.w*.63],[4,r.x+r.w]]);
+    assert.equal(path0.visit(1,4),4);
+    assert.equal(path0.visit(1,-1),1);
+    for (let i=0; i<1600; i++) {
+        const a = (i%123)/4, b = a + 1 + (i%31)/4;
+        const cycle = path0.cycle({loop:[a,b,a],wrapped:!!(i%2)});
+        const t = a+(b-a)*(i%51)/51;
+        const width = 560+i%384;
+        const left = Math.max(cycle.wrapped?-width:-20,path0.camera(t)-width*.3);
+        const spans = path0.slices(left,left+width,cycle);
+        assert(spans.every(s=>s.w>0 && s.src+s.w<=cycle.b+.0001));
+        assert(spans.some(s=>s.v===Math.floor(t/4) && Math.abs(s.dest-s.src)<.001));
+        assert(Math.abs(spans.reduce((sum,s)=>sum+s.w,0)-width)<.01);
+    }
+}
+
+async function checkRibbon(page, score, failed) {
+    assert(!failed, failed?.message);
+    const order = score.bars.map((_,i)=>i);
+    order.splice(4,0,0,1,2,3);
+    const sendToPage = msg=>page.evaluate(data=>send(data),msg);
+    const readyCount = ()=>page.evaluate(()=>events.filter(e=>e.type==='ready').length);
+    async function reflow(action,layout) {
+        const count = await readyCount();
+        await action();
+        await page.waitForFunction(({count,layout})=>{
+            const list = events.filter(e=>e.type==='ready');
+            return list.length>count && list.at(-1).layout===layout;
+        },{count,layout},{timeout:6000});
+    }
+    await sendToPage({type:'course',order,manual:false});
+    await reflow(()=>page.setViewportSize({width:780,height:276}),'HORIZONTAL');
+    // Verify the clipping parent, too. A correctly painted canvas
+    // can be invisible inside a zero-height Android WebView container.
+    assert.equal(await page.evaluate(()=>document.getElementById('page').clientHeight),276);
+    assert.equal(await page.evaluate(()=>document.documentElement.style.getPropertyValue('--view-height')),'276px');
+    const at = async (visit,beat=0,changes={})=>{
+        await sendToPage({type:'frame',bar:order[visit]??-1,visit,beat,follow:true,resume:true,...changes});
+        await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+        return page.locator('#line').boundingBox();
+    };
+    const tap = async (x,y)=>{
+        const n = await page.evaluate(()=>events.filter(e=>e.type==='tap').length);
+        await page.touchscreen.tap(x,y);
+        await page.waitForFunction(n=>events.filter(e=>e.type==='tap').length>n,n,{timeout:3000});
+        return page.evaluate(()=>events.filter(e=>e.type==='tap').at(-1));
+    };
+    const line = await at(3,3.35);
+    const current = await page.locator('#area').boundingBox();
+    const next = await tap(current.x+current.width+24,line.y+line.height/2);
+    assert.deepEqual([next.bar,next.visit],[0,4]);
+    const repeated = await at(4,1);
+    const selected = await tap(repeated.x+1,repeated.y+repeated.height/2);
+    assert.deepEqual([selected.bar,selected.visit,selected.beat],[0,4,1]);
+    const last = await at(8,2.5,{loop:[28,36,32],wrapped:true});
+    const ahead = await page.locator('#area').boundingBox();
+    assert.equal((await tap(ahead.x+ahead.width+24,last.y+last.height/2)).visit,7);
+    await at(20);
+    assert.equal(await at(-1,0,{waiting:true}),null);
+    assert.equal((await tap(55,138)).visit,0);
+    const paused = await at(10,2);
+    await sendToPage({type:'pan',x:150,y:0});
+    await page.waitForFunction(()=>events.some(e=>e.type==='browse'));
+    const moved = await at(10,2,{resume:false,follow:false});
+    assert(moved && moved.x<paused.x-50);
+    assert(Math.abs((await at(10,2)).x-paused.x)<1);
+    await reflow(()=>sendToPage({type:'render',zoom:145,profile:2,layout:'HORIZONTAL'}),'HORIZONTAL');
+    const large = await page.locator('#line').boundingBox();
+    assert(large.y>=0 && large.y+large.height<=277);
+    await reflow(()=>sendToPage({type:'render',zoom:95,profile:0,layout:'PAGE'}),'PAGE');
+    await page.waitForTimeout(500); // no player-initiated scroll back to the start
+    const held = await page.locator('#line').boundingBox();
+    assert(held.y+held.height>0 && held.y<276);
+    assert(!await page.evaluate(()=>events.some(e=>['noBounds','error'].includes(e.type))));
+}
+
 async function main() {
+    checkSlices();
     const browser = await chromium.launch({channel:process.env.GP_BROWSER_CHANNEL, headless:true});
     try {
         await open(browser, exercise(), checkReader);
+        await open(browser, exercise(), checkRibbon);
         await open(browser, exercise(s => {
             s.masterBars[5].tempoAutomations.push(tab.model.Automation.buildTempoAutomation(false, 0, 132, 2));
             s.masterBars[3].alternateEndings = 1;
@@ -186,7 +271,7 @@ async function main() {
         await open(browser, Buffer.from('PK\u0003\u0004invalid file'), (_, score, failed) => {
             assert(!score && failed?.message);
         });
-        console.log('GP reader passed: bars, mixed meter, pickup, sparse tails, 6/8 taps, repeat, rests, cursor, zoom, rotation, tracks, silent mode, invalid file');
+        console.log('GP reader passed: bars, mixed meter, pickup, sparse tails, 6/8 taps, repeat, rests, cursor, zoom, rotation, horizontal scroll, loop cuts, repeat taps, waiting, tracks, silent mode, invalid file');
     } finally {
         await browser.close();
     }

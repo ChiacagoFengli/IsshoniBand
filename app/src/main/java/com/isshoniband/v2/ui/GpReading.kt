@@ -60,6 +60,7 @@ internal class GpReading(
         val accepted = desk.accept(source, chart)
         val course = accepted.course
         manual = course.warning.orEmpty()
+        bridge.course(course)
         if (view.track !in chart.tracks.indices) options(view.copy(track = 0))
         loaded = true
         val locate = desk.locateOnOpen
@@ -102,10 +103,12 @@ internal class GpReading(
     override fun toggle() = Unit
     override fun zoom(value: Int) = options(view.copy(zoom = value))
 
-    fun options(next: GpViewOptions) {
+    fun zoomAt(value: Int, x: Float, y: Float) = options(view.copy(zoom = value), x, y)
+
+    fun options(next: GpViewOptions, focusX: Float = .5f, focusY: Float = .5f) {
         view = next
         desk.files.options(source.info.id, next)
-        bridge.render(next)
+        bridge.render(next, focusX, focusY)
         resume = true
     }
 
@@ -155,7 +158,15 @@ internal class GpReading(
             map.filePosition(fileUs.toDouble())
         }
         cursor = pos
-        bridge.frame(d.course.at(pos), !browsing, resume)
+        val turn = if (follows) room.turnAt(now - latency) else 0L
+        val beatUs = when {
+            preview != null -> 0.0
+            follows && room.isPlaying && clock.doubleValue >= room.musicEntry(turn) -> room.grid.beatUs
+            !follows && video?.playing == true -> map.source.beatUs
+            else -> 0.0
+        }
+        bridge.frame(d.course.at(pos), !browsing, resume, beatUs, waiting = pos < 0,
+            cycle = if (follows) map.cycle(room, video?.diff ?: 0L) else null, hasLooped = turn > 0)
         resume = false
     }
 
@@ -214,7 +225,7 @@ internal class GpReading(
         publish(if (drag) video.seek(us, video.playing, now) else video.jump(us, plan, now, offsetUs()))
     }
 
-    override fun picked(bar: Int, beat: Int) {
+    override fun picked(bar: Int, beat: Int, visit: Int) {
         val d = doc ?: return
         if (!canNavigate) return
         if (!d.course.hasBeat(bar, beat)) return
@@ -222,7 +233,8 @@ internal class GpReading(
         val visits = d.course.visits.getValue(bar)
         pickedBar = bar
         pickedBeat = beat
-        pickedVisit = d.course.at(cursor)?.visit?.takeIf { it in visits } ?: visits.first()
+        pickedVisit = visit.takeIf { it in visits }
+            ?: d.course.at(cursor)?.visit?.takeIf { it in visits } ?: visits.first()
         if (!follows) {
             if (visits.size == 1) locate() else pane = GpPane.Locate
         } else pane = GpPane.Align

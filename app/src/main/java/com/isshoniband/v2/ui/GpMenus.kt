@@ -56,6 +56,12 @@ internal fun GpMenus(r: GpReading, state: SessionState?, plan: RoomPlan) {
                         enabled = !plan.isPlaying, onClick = r::alignAt)
                 }
             }
+            SectionLabel("跟谱方式")
+            Panel(inset = 14.dp) {
+                Choices(GpLayout.entries.map { it.label }, r.view.layout.ordinal) {
+                    r.options(r.view.copy(layout = GpLayout.entries[it]))
+                }
+            }
             SectionLabel("谱面大小")
             Panel(inset = 14.dp) {
                 var scale by remember(r.view.zoom) { mutableIntStateOf(r.view.zoom) }

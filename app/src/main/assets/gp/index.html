@@ -9,16 +9,23 @@
 * { box-sizing: border-box }
 body { margin:0; background:#fff; color:#14313c; user-select:none; -webkit-user-select:none;
     overflow-anchor:none; overscroll-behavior:none; touch-action:pan-x pan-y }
-#page { position:relative; min-height:100vh; padding-bottom:18vh }
+#page { position:relative; min-height:var(--view-height,100vh); padding-bottom:calc(var(--view-height,100vh) * .18) }
 #score { width:100%; position:relative }
 #area,#line { display:none; position:absolute; pointer-events:none; border-radius:4px }
 #area { background:rgba(19,149,210,.13); box-shadow:inset 0 0 0 1.5px rgba(0,108,171,.48) }
 #line { width:3px; background:rgba(0,91,181,.83); margin-left:-1.5px }
+body.ribbon { overflow:hidden; touch-action:none }
+body.ribbon #page { padding:0; height:var(--view-height,100vh); overflow:hidden }
+body.ribbon #score { opacity:0; pointer-events:none }
+#lane { display:none; position:absolute; inset:0; touch-action:none }
+body.ribbon #lane { display:block }
+#line { mix-blend-mode:multiply }
 </style>
 </head>
 <body>
-<div id="page"><div id="score" aria-label="乐谱"></div><div id="area"></div><div id="line"></div></div>
+<div id="page"><div id="score" aria-label="乐谱"></div><canvas id="lane"></canvas><div id="area"></div><div id="line"></div></div>
 <script src="alphaTab.min.js"></script>
+<script src="flow.js"></script>
 <script src="reader.js"></script>
 </body>
 </html>

@@ -33,6 +33,7 @@ internal fun guidePoints(art: String): List<GuidePoint> = when (art) {
     "both" -> listOf(GuidePoint(57, 22, "音视频分轨"), GuidePoint(57, 30, "GP 乐谱"), GuidePoint(86, 43, "进入 GP 模式"))
     "gp" -> listOf(GuidePoint(67, 15, "GP 乐谱"), GuidePoint(28, 24, "导入"), GuidePoint(42, 47, "单独看谱"))
     "tracks" -> listOf(GuidePoint(70, 20, "已选声部"), GuidePoint(70, 32, "其他声部"))
+    "flow" -> listOf(GuidePoint(23, 44, "当前小节"), GuidePoint(32, 53, "当前拍"), GuidePoint(51, 15, "下一小节和遍次"))
     "cursor" -> listOf(GuidePoint(10, 7, "全屏"), GuidePoint(20, 56, "乐谱定位"), GuidePoint(59, 30, "当前拍"))
     "locate" -> listOf(GuidePoint(70, 18, "谱面位置"), GuidePoint(78, 27, "切换遍次"), GuidePoint(49, 50, "房间小节和拍"))
     "sound" -> listOf(GuidePoint(29, 55, "本机节拍声"), GuidePoint(50, 63, "仅预备拍"), GuidePoint(31, 76, "音量与震动"))

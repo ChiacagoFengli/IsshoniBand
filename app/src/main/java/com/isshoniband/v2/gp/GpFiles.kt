@@ -85,8 +85,12 @@ internal data class GpFile(
     }
 }
 
+internal enum class GpLayout(val label: String) { AUTO("自动"), HORIZONTAL("横向滚动"), PAGE("逐行翻谱") }
+
 @Serializable
-internal data class GpViewOptions(val track: Int = 0, val zoom: Int = 85, val profile: Int = 0)
+internal data class GpViewOptions(
+    val track: Int = 0, val zoom: Int = 85, val profile: Int = 0, val layout: GpLayout = GpLayout.AUTO
+)
 
 internal data class GpSource(val info: GpFile, val file: File, val pending: Boolean = false) {
     fun discard() { if (pending) file.delete() }

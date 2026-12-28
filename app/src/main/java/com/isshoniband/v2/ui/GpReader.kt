@@ -42,7 +42,7 @@ internal fun ValidateGp(desk: GpDesk, source: GpSource, cancel: (String) -> Unit
                 settled = true
                 abort(reason)
             }
-            override fun picked(bar: Int, beat: Int) = Unit
+            override fun picked(bar: Int, beat: Int, visit: Int) = Unit
             override fun zoom(value: Int) = Unit
             override fun browse() = Unit
             override fun toggle() = Unit

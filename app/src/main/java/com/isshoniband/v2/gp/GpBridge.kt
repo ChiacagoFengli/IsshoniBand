@@ -23,6 +23,7 @@ private const val START = ROOT + "index.html"
 private val packaged = mapOf(
     "index.html" to "text/html",
     "reader.js" to "application/javascript",
+    "flow.js" to "application/javascript",
     "alphaTab.min.js" to "application/javascript",
     "parse.js" to "application/javascript",
     "Bravura.woff2" to "font/woff2"
@@ -31,7 +32,7 @@ private val packaged = mapOf(
 internal interface GpListener {
     fun loaded(chart: GpChart)
     fun error(reason: String)
-    fun picked(bar: Int, beat: Int)
+    fun picked(bar: Int, beat: Int, visit: Int = -1)
     fun zoom(value: Int)
     fun browse()
     fun toggle()
@@ -120,7 +121,7 @@ internal class GpBridge(private val source: File, private val listener: GpListen
             "score" -> listener.loaded(json.decodeFromString(message))
             "ready" -> { ready = true; lastFrame = "" }
             "error" -> listener.error(event.optString("message", "读取乐谱失败").take(140))
-            "tap" -> listener.picked(event.getInt("bar"), event.getInt("beat"))
+            "tap" -> listener.picked(event.getInt("bar"), event.getInt("beat"), event.optInt("visit", -1))
             "zoom" -> listener.zoom(event.getInt("value").coerceIn(55, 180))
             "browse" -> listener.browse()
             "blank" -> listener.toggle()
@@ -133,22 +134,35 @@ internal class GpBridge(private val source: File, private val listener: GpListen
             .onFailure { listener.error("乐谱窗口已关闭，请重新打开。") }
     }
 
-    private fun configure(type: String) {
-        post("""{"type":"$type","track":${options.track},"zoom":${options.zoom},"profile":${options.profile}}""")
+    private fun configure(type: String, focusX: Float = .5f, focusY: Float = .5f) {
+        val v = options
+        post("""{"type":"$type","track":${v.track},"zoom":${v.zoom},"profile":${v.profile},"layout":"${v.layout.name}","x":$focusX,"y":$focusY}""")
     }
 
-    fun render(newOptions: GpViewOptions) {
+    fun render(newOptions: GpViewOptions, focusX: Float = .5f, focusY: Float = .5f) {
         if (options == newOptions) return
         options = newOptions
         lastFrame = ""
-        configure("render")
+        configure("render", focusX, focusY)
     }
 
-    fun frame(place: GpPlace?, follow: Boolean, resume: Boolean) {
+    // Send the validated visit order once. A printed bar alone cannot identify
+    // which measure comes next on the first and last passes through a repeat.
+    fun course(course: GpCourse) {
+        post("""{"type":"course","order":${course.order},"manual":${course.warning != null}}""")
+    }
+
+    fun frame(
+        place: GpPlace?, follow: Boolean, resume: Boolean, beatUs: Double = 0.0,
+        waiting: Boolean = false, cycle: GpCycle? = null, hasLooped: Boolean = false
+    ) {
         if (!ready) return
         val bar = place?.bar ?: -1
-        val beat = ((place?.beat ?: 0.0) * 1000).toInt() / 1000.0
-        val msg = """{"type":"frame","bar":$bar,"beat":$beat,"follow":$follow,"resume":$resume}"""
+        val visit = place?.visit ?: -1
+        val beat = ((place?.beat ?: 0.0) * 10000).toInt() / 10000.0
+        val period = if (place != null && beatUs.isFinite() && beatUs > 0.0) beatUs / 1000 else 0.0
+        val loop = cycle?.let { """[${it.from},${it.end},${it.target}]""" } ?: "null"
+        val msg = """{"type":"frame","bar":$bar,"visit":$visit,"beat":$beat,"follow":$follow,"resume":$resume,"period":$period,"waiting":$waiting,"loop":$loop,"wrapped":$hasLooped}"""
         if (msg != lastFrame) {
             lastFrame = msg
             post(msg)
@@ -156,7 +170,9 @@ internal class GpBridge(private val source: File, private val listener: GpListen
     }
 
     fun scrollBy(x: Float, y: Float) {
-        if (!disposed && ready) view?.scrollBy(x.toInt(), y.toInt())
+        if (disposed || !ready) return
+        val density = view?.resources?.displayMetrics?.density ?: return
+        post("""{"type":"pan","x":${x / density},"y":${y / density}}""")
     }
 
     fun reveal(bar: Int) = post("""{"type":"reveal","bar":$bar}""")

@@ -6,6 +6,11 @@
     let port, api, worker, score, meta, tick, selected = 0, zoom = 100, ready = false;
     let scrollTarget = -1, userDrag = false, timer, dragStart, pinch, targetZoom;
     let pendingReveal = -1, suppressTapUntil = 0;
+    let tiles, ribbon, order, boxes = [], cached = new Map();
+    let layout = 'AUTO', horizontal = false, manual = false, first = true;
+    let resizeTimer, generation = 0, animation = 0, renderAnchor, fingerAnchor;
+    let profileMode = 0, tickTime = 0, width = innerWidth, height = innerHeight;
+    const lane = el('lane');
     const send = data => { if (port) port.postMessage(JSON.stringify(data)); };
     function fail(reason) {
         clearTimeout(timer);
@@ -60,32 +65,161 @@
     function pageScale() {
         return Math.min(1,Math.max(.6,(window.innerHeight-16)/207));
     }
-    let resizeTimer;
+    function boxAt(bar) { return boxes[bar]; }
+    function capture(fx = .5, fy = .5) {
+        if (!ready || !boxes.length || tick?.follow && !userDrag) return null;
+        const x = width * fx, y = height * fy;
+        if (ribbon) {
+            const h = ribbon.hit(x);
+            if (!h) return null;
+            return {bar:h.bar, visit:h.visit, beat:GpFlow.interpolate(anchors(boxAt(h.bar)),h.x,1),fx,fy};
+        }
+        const px = scrollX + x, py = scrollY + y;
+        let target, min = Infinity;
+        for (const b of boxes) {
+            if (!b) continue;
+            const r = b.visualBounds;
+            const dx = Math.max(0, r.x - px, px - r.x - r.w);
+            const dy = Math.max(0, r.y - py, py - r.y - r.h);
+            if (dx*dx + dy*dy < min) { target = b; min = dx*dx + dy*dy; }
+        }
+        if (!target) return null;
+        const r = target.visualBounds;
+        return {bar:target.index, beat:GpFlow.interpolate(anchors(target),px,1), fx,fy,
+            level:Math.max(0,Math.min(1,(py-r.y)/r.h))};
+    }
+    function restore(a) {
+        const b = a && boxAt(a.bar);
+        if (!b) return;
+        if (ribbon) ribbon.place(a.bar,a.visit,a.beat,a.fx);
+        else {
+            const r = b.visualBounds;
+            window.scrollTo(Math.max(0,xAt(b,a.beat)-innerWidth*a.fx),
+                Math.max(0,r.y+r.h*(a.level ?? .5)-innerHeight*a.fy));
+        }
+    }
     window.addEventListener('resize', () => {
         clearTimeout(resizeTimer);
-        resizeTimer=setTimeout(() => {
-            if (!api || !score) return;
-            const size=zoom/100*pageScale();
-            if (Math.abs(size-api.settings.display.scale)<.002) return;
-            render(selected,zoom,profileMode);
-        },135);
+        if (!score || !api) return;
+        if (!renderAnchor) renderAnchor = capture();
+        resizeTimer = setTimeout(() => {
+            if (width !== innerWidth || height !== innerHeight) render(selected,zoom,profileMode,layout);
+        },125);
     });
-    let profileMode=0;
-    function render(choice, size, profile) {
-        profileMode=profile;
-        selected = Math.min(Math.max(choice, 0), score.tracks.length - 1);
-        zoom = Math.min(180, Math.max(55, size));
+    function render(choice,size,profile,mode,fx,fy) {
+        if (!renderAnchor) renderAnchor = fingerAnchor || capture(fx,fy);
+        fingerAnchor = null;
+        profileMode = profile || 0;
+        selected = Math.min(Math.max(choice || 0,0),score.tracks.length-1);
+        zoom = Math.min(180,Math.max(55,size || 85));
+        layout = mode || layout;
+        width = innerWidth;
+        height = innerHeight;
+        // Some Android WebViews resolve 100vh to zero during a full-screen
+        // transition. Use the same measured height as the canvas and cursor.
+        document.documentElement.style.setProperty('--view-height',height + 'px');
+        scoreBox.style.width = width + 'px';
+        // Measure complete systems in page mode for AUTO. The transport's
+        // temporary overlay never changes the dimensions of this viewport.
+        typeset(layout === 'HORIZONTAL');
+    }
+    function typeset(asRibbon) {
+        ++generation;
         ready = false;
+        cancelAnimationFrame(animation);
         area.style.display = line.style.display = 'none';
         scrollTarget = -1;
+        horizontal = asRibbon;
+        ribbon = null;
+        document.body.classList.toggle('ribbon',asRibbon);
+        if (asRibbon) window.scrollTo(0,0);
+        else { lane.width = 1; lane.height = 1; }
+        tiles.reset(asRibbon);
         const track = meta.tracks[selected];
-        // Match a staff to a short viewport when the transport is permanently visible.
-        // The user's zoom remains relative to this reference size.
-        api.settings.display.scale = zoom / 100 * pageScale();
-        api.settings.display.staveProfile = track.canTab && profile === 1 ? alphaTab.StaveProfile.Tab
-            : track.canTab && profile === 2 ? alphaTab.StaveProfile.ScoreTab : alphaTab.StaveProfile.Default;
+        const display = api.settings.display;
+        // In the ribbon the same printed number can occur multiple times.
+        // Draw it once per visit with the pass / loop cue in the top margin.
+        const elements = api.settings.notation.elements;
+        if (asRibbon) elements.set(alphaTab.NotationElement.BarNumber,false);
+        else elements.delete(alphaTab.NotationElement.BarNumber);
+        // A tempo printed above a pickup may extend into the next
+        // measure. Keep a constant tempo with the first visit's label so
+        // the end of the number doesn't reappear on a later repeat.
+        if (asRibbon && !meta.tempoChange && meta.bpm > 0 && height > 138)
+            elements.set(alphaTab.NotationElement.EffectTempo,false);
+        else elements.delete(alphaTab.NotationElement.EffectTempo);
+        display.layoutMode = asRibbon ? alphaTab.LayoutMode.Horizontal : alphaTab.LayoutMode.Page;
+        display.scale = zoom / 100 * pageScale();
+        display.barCountPerPartial = asRibbon ? 2 : 4;
+        display.staveProfile = track.canTab && profileMode === 1 ? alphaTab.StaveProfile.Tab
+            : track.canTab && profileMode === 2 ? alphaTab.StaveProfile.ScoreTab : alphaTab.StaveProfile.Default;
         api.updateSettings();
         api.renderScore(score,[selected]);
+    }
+    function singleRow() {
+        const heights = [];
+        let prev;
+        for (const b of boxes) {
+            if (!b) continue;
+            const r = b.visualBounds;
+            if (!prev || r.y > prev.y + 2) {
+                if (prev) heights.push(r.y + r.h - prev.y);
+                prev = r;
+            }
+        }
+        // A short chart that already fits is better left alone.
+        if (!heights.length) return boxes.some(b=>b && b.visualBounds.x+b.visualBounds.w>width+2);
+        // A phone may just fit two ordinary rows, but cut off the next
+        // staff at the top of the song. Allow for clefs, labels and title
+        // space without letting a large title force a tablet into one row.
+        const opening = heights[0] + Math.min(height * .2,boxes[0].visualBounds.y);
+        heights.sort((a,b)=>a-b);
+        return Math.max(opening,heights[Math.floor(heights.length / 2)]) + 12 > height;
+    }
+    function mountRibbon() {
+        if (!tiles.height || boxes.some((b,i)=>!b || !tiles.bars[i] || !(b.visualBounds.w>0))) return false;
+        ribbon = new GpFlow.Ribbon(lane,tiles,meta,order,boxes,anchors);
+        return true;
+    }
+    function fallback() {
+        if (horizontal) {
+            layout = 'PAGE';
+            typeset(false);
+        } else fail('无法绘制这份谱，请重试或换一份文件。');
+    }
+    function finish() {
+        const stamp = generation;
+        requestAnimationFrame(() => {
+            if (stamp !== generation) return;
+            try {
+                boxes = meta.bars.map((_,i)=>api.boundsLookup?.findMasterBarByIndex(i));
+                cached = new Map();
+                if (!boxes[0]) return fallback();
+                if (!horizontal && !manual && layout === 'AUTO' && singleRow()) return typeset(true);
+                if (horizontal && !mountRibbon()) return fallback();
+                if (first) { first = false; send(meta); }
+                ready = true;
+                clearTimeout(timer);
+                const a = renderAnchor;
+                renderAnchor = null;
+                const waitingReveal = pendingReveal;
+                const settle = () => {
+                    if (stamp !== generation || !ready) return;
+                    if (waitingReveal >= 0) reveal(waitingReveal);
+                    else if (a && (!tick?.follow || userDrag)) restore(a);
+                    scrollTarget = -1;
+                    paint();
+                };
+                settle();
+                // A WebView may commit its new scroll range one frame after
+                // renderFinished. Restore the musical anchor after that commit.
+                requestAnimationFrame(() => {
+                    if (stamp !== generation || !ready) return;
+                    settle();
+                    send({type:'ready',track:selected,layout:ribbon?'HORIZONTAL':'PAGE'});
+                });
+            } catch (_) { fallback(); }
+        });
     }
     function loaded(result, initial, ticks) {
         try {
@@ -96,6 +230,9 @@
             settings.core.smuflFontSources = new Map([[alphaTab.FontFileFormat.Woff2, new URL('Bravura.woff2', location.href).href]]);
             settings.player.playerMode = alphaTab.PlayerMode.Disabled;
             settings.player.enableUserInteraction = false;
+            // Even a disabled player may scroll to bar 1 after reflow.
+            // Keep scroll ownership with the transport / user's gesture.
+            settings.player.scrollMode = alphaTab.ScrollMode.Off;
             settings.display.padding = [14,16,14,30];
             settings.display.barCountPerPartial = 4;
             settings.display.firstSystemPaddingTop = 12;
@@ -106,23 +243,11 @@
             if (score.stylesheet) score.stylesheet.perTrackMultiBarRest = null;
             meta = summary(score, ticks);
             api = new alphaTab.AlphaTabApi(scoreBox,settings);
-            api.error.on(() => fail('无法绘制这份谱，请重试或换一份文件。'));
-            let first = true;
-            api.renderFinished.on(() => {
-                requestAnimationFrame(() => {
-                    if (!api.boundsLookup || !api.boundsLookup.findMasterBarByIndex(0)) {
-                        fail('无法定位谱面，请换一份文件或更新 Android 系统 WebView。'); return;
-                    }
-                    ready = true;
-                    clearTimeout(timer);
-                    if (first) { first = false; send(meta); }
-                    send({type:'ready', track:selected});
-                    scrollTarget = -1;
-                    if (tick) paint(tick);
-                    if (pendingReveal >= 0) reveal(pendingReveal);
-                });
-            });
-            render(initial.track,initial.zoom,initial.profile);
+            order = meta.bars.map((_,i)=>i);
+            tiles = new GpFlow.Tiles(api);
+            api.error.on(fallback);
+            api.renderFinished.on(finish);
+            render(initial.track,initial.zoom,initial.profile,initial.layout);
         } catch (_) { fail('无法绘制乐谱，请检查文件或更新 Android 系统 WebView。'); }
     }
     async function resource(name) {
@@ -155,101 +280,160 @@
     // Anchor the cursor at the actual printed notes, interpolating only inside the measure.
     // Sparse notes, tied notes and a whole bar of rests still occupy their full written time.
     function anchors(box) {
-        const end = box.visualBounds.x + box.visualBounds.w;
-        const count = meta.ticks[box.index] / 960;
+        if (cached.has(box.index)) return cached.get(box.index);
+        const r = box.visualBounds, end = r.x + r.w;
+        const bar = meta.bars[box.index];
+        const count = meta.ticks[box.index] > 0 ? meta.ticks[box.index] / 960 : 4 * bar[0] / bar[1];
         const points = new Map();
-        for (const bar of box.bars) for (const b of bar.beats) {
+        for (const staff of box.bars) for (const b of staff.beats) {
             const pos = b.beat.displayStart / 960;
             if (pos < 0 || pos >= count || !Number.isFinite(b.onNotesX)) continue;
-            if (!points.has(pos)) points.set(pos, b.onNotesX);
+            if (!points.has(pos)) points.set(pos,Math.min(end,Math.max(r.x,b.onNotesX)));
         }
-        const sorted = Array.from(points.entries()).sort((a,b) => a[0] - b[0]);
-        if (!sorted.length || sorted[0][0] > 0) sorted.unshift([0,box.visualBounds.x + 3]);
-        if (sorted.length === 1) sorted[0][1] = Math.min(sorted[0][1], box.visualBounds.x+box.visualBounds.w*.22);
+        const sorted = Array.from(points.entries()).sort((a,b) => a[0]-b[0]);
+        if (!sorted.length || sorted[0][0] > 0) sorted.unshift([0,r.x+3]);
+        // A lone pickup can be to the right of a clef and a time
+        // signature. Keep its printed position, even on a very short bar.
         sorted.push([count,end]);
+        cached.set(box.index,sorted);
         return sorted;
     }
-    function xAt(box, beat) {
-        const a=anchors(box);
-        for(let i=1;i<a.length;i++) if(beat<=a[i][0]){
-            const [from,x]=a[i-1], [to,y]=a[i];
-            return x+(y-x)*(beat-from)/(to-from);
-        }
-        return a[a.length-1][1];
+    function xAt(box,beat) { return GpFlow.interpolate(anchors(box),beat); }
+    function hide() {
+        area.style.display = line.style.display = 'none';
+        scrollTarget = -1;
     }
-    function paint(frame) {
-        tick=frame;
-        if(!ready) return;
-        if(frame.bar<0) { area.style.display=line.style.display='none'; scrollTarget=-1; return; }
-        const box = api.boundsLookup.findMasterBarByIndex(frame.bar);
-        if(!box) {
-            area.style.display=line.style.display='none';
-            if (scrollTarget !== -2) { send({type:'noBounds'}); scrollTarget=-2; }
+    function mark(r) {
+        if (!r) return hide();
+        Object.assign(area.style,{display:'block',left:r.x+'px',top:r.y+'px',width:r.w+'px',height:r.h+'px'});
+        Object.assign(line.style,{display:'block',left:r.line+'px',top:r.y+'px',height:r.h+'px'});
+    }
+    function paint() {
+        if (!ready) return;
+        const frame = tick || {bar:-1,follow:false};
+        const follow = frame.follow && !userDrag;
+        if (ribbon) {
+            try {
+                const t = performance.now()-tickTime;
+                // Fill the display frames between Android clock samples. Never
+                // extrapolate across a bar, loop boundary, pause or lost clock.
+                let dt = 0;
+                if (follow && frame.period > 0 && frame.bar >= 0) {
+                    const remain = meta.ticks[frame.bar]/960 - frame.beat;
+                    const path = ribbon.path;
+                    const from = path.starts[path.visit(frame.bar,frame.visit)] + frame.beat;
+                    const end = frame.loop ? frame.loop[1]-from : Infinity;
+                    dt = Math.max(0,Math.min(Math.min(t,42)/frame.period,remain-.0001,end-.0001));
+                }
+                mark(ribbon.draw(frame,follow,dt));
+                cancelAnimationFrame(animation);
+                if (follow && frame.period > 0 && t < 42) animation = requestAnimationFrame(paint);
+            } catch (_) { fallback(); }
             return;
         }
-        const r=box.visualBounds, x=xAt(box,frame.beat);
-        if (scrollTarget !== frame.bar) {
-            Object.assign(area.style,{display:'block',left:r.x+'px',top:r.y+'px',width:r.w+'px',height:r.h+'px'});
-            Object.assign(line.style,{display:'block',top:r.y+'px',height:r.h+'px'});
-            scrollTarget=frame.bar;
+        if (frame.bar < 0) {
+            if (follow && frame.waiting) reveal(0);
+            return hide();
         }
-        line.style.left=x+'px';
-        if (frame.follow && !userDrag) {
-            const top = r.y - window.scrollY;
-            if (top < 4 || top + r.h > window.innerHeight * .89) {
-                const target=Math.max(0,r.y-Math.max(6, (window.innerHeight-r.h)*.25));
-                if(Math.abs(target-window.scrollY)>4) window.scrollTo(window.scrollX,target);
-            }
-            if (x < window.scrollX || x > window.scrollX+innerWidth-8) window.scrollTo(Math.max(0,x-innerWidth*.25),window.scrollY);
+        const box = boxAt(frame.bar);
+        if (!box) {
+            if (scrollTarget !== -2) { hide(); send({type:'noBounds'}); scrollTarget = -2; }
+            return;
+        }
+        const r = box.visualBounds, x = xAt(box,frame.beat);
+        if (scrollTarget !== frame.bar) {
+            mark({x:r.x,y:r.y,w:r.w,h:r.h,line:x});
+            scrollTarget = frame.bar;
+        } else line.style.left = x+'px';
+        if (follow) {
+            const top = r.y-scrollY;
+            const target = Math.max(0,r.y-Math.max(6,(innerHeight-r.h)*.25));
+            const y = top < 4 || top + r.h > innerHeight*.89 ? target : scrollY;
+            const left = x < scrollX || x > scrollX+innerWidth-8 ? Math.max(0,x-innerWidth*.25) : scrollX;
+            if (Math.abs(y-scrollY)>2 || Math.abs(left-scrollX)>1) window.scrollTo(left,y);
         }
     }
     function reveal(bar) {
         if (!ready) { pendingReveal = bar; return; }
         pendingReveal = -1;
-        const box = api.boundsLookup.findMasterBarByIndex(bar);
-        if (box) window.scrollTo(0, Math.max(0, box.visualBounds.y - 26));
+        const b = boxAt(bar);
+        if (!b) return;
+        if (ribbon) {
+            ribbon.place(bar,-1,0,.16);
+            if (!tick?.follow || userDrag) paint();
+        } else window.scrollTo(Math.max(0,b.visualBounds.x-18),Math.max(0,b.visualBounds.y-26));
+    }
+    function pan(dx,dy) {
+        if (!ready) return;
+        if (!userDrag) { userDrag=true; send({type:'browse'}); }
+        if (ribbon) { ribbon.pan(dx); paint(); }
+        else window.scrollBy(dx,dy);
     }
     function select(x,y) {
-        if(!ready || performance.now() < suppressTapUntil) return;
-        for(let i=0;i<meta.bars.length;i++){
-            const box=api.boundsLookup.findMasterBarByIndex(i);
-            if(!box) continue;
-            const r=box.realBounds;
-            if(x<r.x || y<r.y || x>r.x+r.w || y>r.y+r.h) continue;
-            let beat=0, dist=Infinity;
-            // Frames use quarter notes. Taps select the original printed beat.
-            const unit = 3840 / meta.bars[i][1];
-            for(let b=0;b<meta.bars[i][0] && b*unit<meta.ticks[i];b++){
-                const d=Math.abs(xAt(box,b*unit/960)-x);
-                if(d<dist){ dist=d; beat=b; }
+        if (!ready || performance.now()<suppressTapUntil) return;
+        const hit = ribbon?.hit(x);
+        if (ribbon && !hit) return;
+        const first = hit ? hit.bar : 0;
+        for (let i=first; i<(hit?first+1:boxes.length); i++) {
+            const b = boxes[i];
+            if (!b) continue;
+            const r = b.realBounds;
+            if (!hit && (x<r.x || y<r.y || x>r.x+r.w || y>r.y+r.h)) continue;
+            if (hit && (y<ribbon.top || y>ribbon.top+tiles.height*ribbon.scale)) break;
+            const unit = 3840/meta.bars[i][1];
+            let beat=0,dist=Infinity;
+            for (let k=0;k<meta.bars[i][0] && k*unit<meta.ticks[i];k++) {
+                const d=Math.abs(xAt(b,k*unit/960)-(hit?hit.x:x));
+                if (d<dist) {dist=d;beat=k;}
             }
-            send({type:'tap',bar:i,beat:beat});return;
+            send({type:'tap',bar:i,beat,visit:hit?hit.visit:-1});
+            return;
         }
         send({type:'blank'});
     }
     function separation(t){ return Math.hypot(t[0].pageX-t[1].pageX,t[0].pageY-t[1].pageY); }
+    let lastTouch, zoomFocus;
     document.addEventListener('touchstart',e=>{
-        if(e.touches.length===2){pinch=separation(e.touches);targetZoom=zoom;dragStart=null;}
-        else if(e.touches.length===1){ dragStart=e.touches[0]; }
+        const touches=e.touches;
+        if (touches.length===2) {
+            pinch=separation(touches); targetZoom=zoom; dragStart=null;
+            zoomFocus=capture((touches[0].clientX+touches[1].clientX)/(2*innerWidth),
+                (touches[0].clientY+touches[1].clientY)/(2*innerHeight));
+        } else if (touches.length===1) dragStart=lastTouch=touches[0];
     },{passive:true});
     document.addEventListener('touchmove',e=>{
-        if(pinch && e.touches.length===2) {
-            if(e.cancelable)e.preventDefault();
+        if (pinch && e.touches.length===2) {
+            if (e.cancelable)e.preventDefault();
             targetZoom=Math.round(Math.min(180,Math.max(55,zoom*separation(e.touches)/pinch)));
-        } else if(dragStart && e.touches.length===1 && Math.hypot(e.touches[0].clientX-dragStart.clientX,e.touches[0].clientY-dragStart.clientY)>8){
-            dragStart=null;
-            if(!userDrag){userDrag=true;send({type:'browse'});}
+        } else if (dragStart && e.touches.length===1) {
+            const t=e.touches[0];
+            if (Math.hypot(t.clientX-dragStart.clientX,t.clientY-dragStart.clientY)>8 || lastTouch!==dragStart) {
+                if (ribbon) {
+                    if(e.cancelable)e.preventDefault();
+                    pan(lastTouch.clientX-t.clientX,0);
+                } else if(!userDrag) { userDrag=true; send({type:'browse'}); }
+                lastTouch=t;
+                suppressTapUntil=performance.now()+300;
+            }
         }
     },{passive:false});
-    function touchEnd(){
-        if(pinch) suppressTapUntil=performance.now()+350;
-        if(pinch && Math.abs(targetZoom-zoom)>2)send({type:'zoom',value:targetZoom});
-        pinch=0;dragStart=null;
+    function touchEnd() {
+        if (pinch) suppressTapUntil=performance.now()+350;
+        if (pinch && Math.abs(targetZoom-zoom)>2) {
+            fingerAnchor=zoomFocus;
+            send({type:'zoom',value:targetZoom});
+        }
+        pinch=0; dragStart=lastTouch=zoomFocus=null;
     }
     document.addEventListener('touchend',touchEnd);
     document.addEventListener('touchcancel',touchEnd);
     document.addEventListener('click',e=>select(e.pageX,e.pageY));
-    document.addEventListener('wheel',()=>{if(!userDrag){userDrag=true;send({type:'browse'});}},{passive:true});
+    document.addEventListener('wheel',e=>{
+        if (ribbon) {
+            if (e.cancelable) e.preventDefault();
+            pan(Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:e.deltaY,0);
+        } else if (!userDrag) { userDrag=true;send({type:'browse'}); }
+    },{passive:false});
     addEventListener('message', e=>{
         if (port || e.data!=='gp-start' || !e.ports.length) return;
         port=e.ports[0];
@@ -257,11 +441,22 @@
             try{
                 const msg=JSON.parse(event.data);
                 if (msg.type==='load') load(msg);
-                else if(msg.type==='render') render(msg.track,msg.zoom,msg.profile);
-                else if(msg.type==='frame'){
-                    if(msg.resume)userDrag=false;
-                    paint(msg);
-                } else if(msg.type==='reveal') reveal(msg.bar);
+                else if (msg.type==='render') render(msg.track,msg.zoom,msg.profile,msg.layout,msg.x,msg.y);
+                else if (msg.type==='course') {
+                    order=msg.order;
+                    manual=msg.manual;
+                    if (manual && horizontal && layout==='AUTO') typeset(false);
+                    else if (ready && horizontal) {
+                        if (!mountRibbon()) return fallback();
+                        paint();
+                    }
+                } else if (msg.type==='frame') {
+                    if (msg.resume) userDrag=false;
+                    tick=msg;
+                    tickTime=performance.now();
+                    paint();
+                } else if (msg.type==='pan') pan(msg.x,msg.y);
+                else if (msg.type==='reveal') reveal(msg.bar);
             }catch(_){fail('乐谱显示出错，请重新打开。');}
         };
         port.start();

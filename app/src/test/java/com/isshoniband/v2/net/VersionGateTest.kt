@@ -8,7 +8,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VersionGateTest {
-    private val compatibleApps = listOf("3.5.1", "3.5.2", "3.5.10", "3.6.0", "3.10.0", "4.0.0")
+    private val compatibleApps = listOf("3.5.1", "3.5.2", "3.5.3", "3.5.10", "3.6.0", "3.10.0", "4.0.0")
     private val unsupported = listOf("3.5.0", "3.4.9", "3.4.8", "3.4.7", "3.4.6", "3.4.5", "3.4.4",
         "3.4.3", "3.4.2", "3.4.1", "3.4.0", "3.3.0", "3.2.2", "2.99.9", "", "3.3.1-other",
         "3.5.1-beta", "3.5", "3.5.1.0", "3.-5.1", "3.5.+1", "03.5.1", "3.5.2147483648", "3.5.1 ")
