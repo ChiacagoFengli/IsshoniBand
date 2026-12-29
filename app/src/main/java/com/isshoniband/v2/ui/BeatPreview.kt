@@ -1,6 +1,12 @@
 package com.isshoniband.v2.ui
 
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
@@ -12,6 +18,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.geometry.Offset
@@ -93,6 +100,8 @@ internal fun BeatPreview(
     var barHints by remember { mutableStateOf(emptyMap<Int, com.isshoniband.v2.analysis.BarHint>()) }
     var suggestion by remember { mutableStateOf<Grid?>(null) }
     var tempos by remember { mutableStateOf(emptyList<Int>()) }
+    var detectedMark by remember { mutableStateOf<PreviewMark?>(null) }
+    var fineOrigin by remember { mutableStateOf<Long?>(null) }
     val detecting = scan?.detecting == true
     val correctionIssue = when {
         duration <= 0 -> null
@@ -106,7 +115,12 @@ internal fun BeatPreview(
         position = us
         audio.seek(us)
     }
+    fun audibleGrid(): Grid {
+        val current = combined(ScorePoint(grid.anchorUs, bar, selectedBeat))
+        return grid.copy(previewRate = current.timing(grid, followCenti).rate)
+    }
     fun edit(value: Grid) {
+        fineOrigin = null
         // 拖动和手动选拍必须优先于未返回的自动结果。
         scan?.detecting = false
         barHints = emptyMap()
@@ -126,6 +140,42 @@ internal fun BeatPreview(
         selectedBeat = next.beat
         edit(grid.copy(anchorUs = next.fileUs, previewBeat = next.beatIn(grid)))
     }
+    fun live(value: Grid, strike: Boolean = false) {
+        scan?.detecting = false
+        suggestion = null
+        status = ""
+        reset = false
+        grid = value
+        if (playing) audio.retime(audibleGrid(), bar, strike)
+    }
+    fun tapDownbeat() {
+        if (!playing || duration <= 0) return
+        val heard = audio.position()
+        if (heard >= duration || (editingSecond && heard < 0)) return
+        val tapped = PreviewMark(audibleGrid(), bar, selectedBeat).tap(heard)
+        fineOrigin = null
+        bar = tapped.bar
+        selectedBeat = 1
+        live(grid.copy(anchorUs = heard, previewBeat = 1), strike = true)
+    }
+    fun nudge(ms: Int) {
+        if (duration <= 0) return
+        val before = grid.anchorUs
+        val next = fineShiftUs(before, ms, duration, editingSecond)
+        if (before == next) return
+        if (fineOrigin == null) fineOrigin = before
+        live(grid.copy(anchorUs = next))
+    }
+    fun restoreDetection() {
+        val mark = detectedMark ?: return
+        if (other != null) return
+        bar = mark.bar
+        selectedBeat = mark.beat
+        fineOrigin = null
+        live(mark.grid)
+        if (!playing) park(previewPlan(grid).positionUs)
+        status = "已恢复识别结果，点「应用」保存。"
+    }
     fun switchPoint() {
         val target = other ?: point.suggestLater(grid, duration)
         if (target == null) {
@@ -139,15 +189,13 @@ internal fun BeatPreview(
     fun play(us: Long) {
         if (issue != null || decoderFailed || !ready) return
         position = us
-        val combinedPoint = combined(ScorePoint(grid.anchorUs, bar, selectedBeat))
-        audio.play(previewPlan(grid.copy(previewRate = combinedPoint.timing(grid, followCenti).rate)), us)
+        audio.play(previewPlan(audibleGrid(), bar), us)
         playing = true
     }
     fun changeBeats(count: Int) {
         val next = grid.withBeats(count)
         if (next.beatsPerBar == grid.beatsPerBar) return
-        val resume = playing
-        val cursor = if (resume) audio.position().coerceIn(0L, duration) else position
+        scan?.detecting = false
         fun remap(p: ScorePoint): ScorePoint = p.copy(savedBeatsPerBar = grid.beatsPerBar).inGrid(next)
         val selected = remap(point)
         bar = selected.bar
@@ -155,7 +203,7 @@ internal fun BeatPreview(
         other = other?.let { remap(it) }
         grid = next.copy(previewBeat = selected.beatIn(next))
         suggestion = suggestion?.copy(beatsPerBar = count, previewBeat = grid.previewBeat)
-        if (resume) play(cursor)
+        if (playing) audio.retime(audibleGrid(), bar)
     }
     fun auditionTempo(centi: Int) {
         val candidate = suggestion
@@ -165,17 +213,18 @@ internal fun BeatPreview(
             playing -> audio.position().coerceAtMost(duration)
             else -> position
         }
+        if (candidate != null) fineOrigin = null
         grid = (candidate ?: grid).withAutoTempo(centi)
         suggestion = null
         status = ""
         reset = false
-        if (playing || candidate != null) play(cursor) else park(cursor)
+        if (playing) audio.retime(audibleGrid(), bar) else if (candidate != null) play(cursor) else park(cursor)
     }
     fun adjustTempo(next: Grid) {
         val centi = next.autoBpmCenti
         // 原有半倍/双倍按钮命中候选时复用同一试听路径，防止来回取整损失 0.01 BPM。
         val option = if (centi == null || suggestion != null) null else tempos.find { abs(it - centi) <= 1 }
-        if (option != null) auditionTempo(option) else edit(next)
+        if (option != null) auditionTempo(option) else live(next)
     }
 
     LaunchedEffect(issue, decoderFailed) {
@@ -189,6 +238,9 @@ internal fun BeatPreview(
             barHints = emptyMap()
             suggestion = null
             tempos = emptyList()
+            detectedMark = null
+            fineOrigin = null
+            scan?.detecting = false
             status = "主机调整了编排，试听已跟随房间。"
         }
     }
@@ -240,7 +292,13 @@ internal fun BeatPreview(
                     guess.beatUs >= -30_000_000L && (duration == 0L || guess.beatUs < duration)) {
                     val detected = grid.withAutoTempo(guess.bpmCenti)
                     val candidate = (if (canEditTempo) detected else grid).copy(anchorUs = guess.beatUs)
-                    if (guess.reliable) edit(candidate) else suggestion = candidate
+                    detectedMark = PreviewMark(candidate, bar, selectedBeat)
+                    if (guess.reliable) {
+                        if (playing) {
+                            fineOrigin = null
+                            live(candidate)
+                        } else edit(candidate)
+                    } else suggestion = candidate
                     if (canEditTempo && other == null) barHints = guess.barHints
                     if (canEditTempo && guess.alternateBpmCenti != null) {
                         tempos = listOf(guess.bpmCenti, guess.alternateBpmCenti).sorted()
@@ -306,6 +364,11 @@ internal fun BeatPreview(
                                 onApply(song, updated)
                             }, inline = if (sizing.inlineControls) controls else null)
                         if (!sizing.inlineControls && !sizing.split) controls()
+                        val align: @Composable () -> Unit = {
+                            DownbeatPad(playing && duration > 0 && (!editingSecond || position >= 0),
+                                grid.singleBeat, ::tapDownbeat)
+                        }
+                        if (!sizing.split) align()
                         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
                             val dockHeight = sizing.dockHeight(maxHeight.value).dp
                             val meter: @Composable () -> Unit = {
@@ -326,22 +389,23 @@ internal fun BeatPreview(
                                     AnchorControls(audition, duration, ::anchor) {
                                         anchor(if (playing) audio.position() else position)
                                     }
+                                    FineControls(grid.anchorUs, fineOrigin, duration, editingSecond, ::nudge,
+                                        undo = {
+                                            fineOrigin?.let { live(grid.copy(anchorUs = it)) }
+                                            fineOrigin = null
+                                        },
+                                        restore = if (detectedMark != null && other == null) ::restoreDetection else null)
                                 } else if (failed || (ready && scan == null)) {
                                     Notice("无法试听，请检查文件是否能在本机播放。", error = true)
                                 } else {
                                     SupportingText("正在打开音轨…", Modifier.padding(vertical = 12.dp))
                                 }
                             }
-                            val tools: @Composable () -> Unit = {
-                                if (scopeNote.isNotEmpty()) SupportingText(scopeNote)
-                                if (followCenti != null && pair.second == null && audition.previewRate != 1.0)
-                                    SupportingText("分轨跟随曲目 · " + speedLabel(audition.previewRate))
-                                if (!canEditTempo) SupportingText("按主机的 BPM 和每小节拍数试听。")
-                                if (otherReference && !tempoOnly) SupportingText("调整参考分轨的拍点，应用后才会更新。")
+                            val tempo: @Composable () -> Unit = {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     TempoInput(grid, canEditTempo && other == null && duration > 0,
                                         Modifier.weight(1f), onOpen = { scan?.detecting = false }) {
-                                        edit(grid.withManualTempo(it))
+                                        live(grid.withManualTempo(it))
                                     }
                                     TextButton(onClick = {
                                         if (detecting) {
@@ -360,12 +424,20 @@ internal fun BeatPreview(
                                         Text(if (detecting) "取消识别 $progress%" else "识别节拍")
                                     }
                                 }
-                                BeatsPerBarPicker(grid, canEditTempo) { changeBeats(it) }
                                 if (detecting || scan?.building == true) {
                                     LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
                                     if (!detecting) SupportingText("正在绘制波形 $progress%")
                                 }
                                 if (status.isNotEmpty()) SupportingText(status)
+                            }
+                            val tools: @Composable () -> Unit = {
+                                if (sizing.split) tempo()
+                                if (scopeNote.isNotEmpty()) SupportingText(scopeNote)
+                                if (followCenti != null && pair.second == null && audition.previewRate != 1.0)
+                                    SupportingText("分轨跟随曲目 · " + speedLabel(audition.previewRate))
+                                if (!canEditTempo) SupportingText("按主机的 BPM 和每小节拍数试听。")
+                                if (otherReference && !tempoOnly) SupportingText("调整参考分轨的拍点，应用后才会更新。")
+                                BeatsPerBarPicker(grid, canEditTempo) { changeBeats(it) }
                                 val hint = barHints[grid.beatsPerBar]
                                 if (hint != null && other == null && hint.timeUs in 0L until duration &&
                                     (grid.anchorUs != hint.timeUs || grid.previewBeat != 1 || grid.autoBpmCenti != hint.bpmCenti)) {
@@ -398,7 +470,7 @@ internal fun BeatPreview(
                                     if (other != null) SupportingText("按当前 BPM 对拍。移除第二点后可重新识别或调整速度。")
                                     if (canEditTempo && other == null) TempoButtons(grid, ::adjustTempo,
                                         onPress = { scan?.detecting = false }) {
-                                        edit(grid.stepTempo(it))
+                                        live(grid.stepTempo(it))
                                     }
                                     HorizontalDivider(Modifier.padding(vertical = 8.dp), color = colors.outlineVariant)
                                     if (!tempoOnly) {
@@ -464,6 +536,7 @@ internal fun BeatPreview(
                                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Column(Modifier.weight(sizing.leftFraction).fillMaxHeight()) {
                                         if (!sizing.inlineControls) controls()
+                                        align()
                                         ScrollColumn(Modifier.fillMaxWidth().weight(1f), inner,
                                             outer = 8.dp, background = colors.surface) { meter() }
                                     }
@@ -473,6 +546,7 @@ internal fun BeatPreview(
                                 }
                             } else {
                                 ScrollColumn(Modifier.fillMaxSize(), inner, outer = 8.dp, background = colors.surface) {
+                                    tempo()
                                     meter()
                                     HorizontalDivider(Modifier.padding(vertical = 4.dp), color = colors.outlineVariant)
                                     tools()
@@ -503,26 +577,75 @@ private fun AnchorControls(grid: Grid, duration: Long, anchor: (Long) -> Unit, s
                 TextButton({ anchor(grid.beatTimeUs(1).roundToLong()) },
                     enabled = grid.beatTimeUs(1) < duration, colors = textActionColors()) { Text("后一拍") }
             }
-            var origin by remember { mutableStateOf<Long?>(null) }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                PreviewPill(if (tiny) "−1" else "−1 ms", { anchor(grid.anchorUs - 1000) },
-                    Modifier.semantics { contentDescription = "拍点提前 1 毫秒" },
-                    enabled = grid.anchorUs > -30_000_000L)
-                PreviewSlider(
-                    value = (grid.anchorUs - (origin ?: grid.anchorUs)) / 1000f,
-                    onValueChange = { delta ->
-                        val start = origin ?: grid.anchorUs
-                        origin = start
-                        anchor(start + delta.roundToLong() * 1000)
-                    },
-                    modifier = Modifier.weight(1f).semantics { contentDescription = "拍点微调，单位毫秒" },
-                    valueRange = -200f..200f, onValueChangeFinished = { origin = null }
-                )
-                PreviewPill(if (tiny) "+1" else "+1 ms", { anchor(grid.anchorUs + 1000) },
-                    Modifier.semantics { contentDescription = "拍点推后 1 毫秒" },
-                    enabled = grid.anchorUs < duration - 1)
+        }
+    }
+}
+
+// 固定在滚动区外。按下时就取音频时钟，不等松手或下一帧 UI 刷新。
+@Composable
+private fun DownbeatPad(enabled: Boolean, single: Boolean, action: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val current by rememberUpdatedState(action)
+    val title = if (single) "点按对齐当前拍" else "点按对齐首拍"
+    var pressed by remember { mutableStateOf(false) }
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).heightIn(min = 48.dp)
+            .semantics {
+                role = Role.Button
+                if (!enabled) disabled()
+                onClick { if (enabled) current(); enabled }
+            }.pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                awaitEachGesture {
+                    awaitFirstDown().consume()
+                    pressed = true
+                    try {
+                        current()
+                        waitForUpOrCancellation()?.consume()
+                    } finally { pressed = false }
+                }
+            },
+        shape = CircleShape,
+        color = if (enabled) colors.primary else colors.surfaceVariant,
+        contentColor = if (enabled) colors.onPrimary else colors.onSurfaceVariant,
+        border = if (enabled) buttonEdge() else null
+    ) {
+        Box(Modifier.background(colors.onPrimary.copy(alpha = if (pressed) .18f else 0f)).padding(6.dp),
+            contentAlignment = Alignment.Center) {
+            Text(if (enabled) title else "播放后$title", style = MaterialTheme.typography.titleSmall)
+        }
+    }
+}
+
+@Composable
+private fun FineControls(
+    at: Long, origin: Long?, duration: Long, second: Boolean, nudge: (Int) -> Unit,
+    undo: () -> Unit, restore: (() -> Unit)?
+) {
+    val delta = (at - (origin ?: at)) / 1000.0
+    val total = if (delta == 0.0) "0" else String.format(Locale.ROOT,
+        if (delta % 1.0 == 0.0) "%+.0f" else "%+.3f", delta)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val narrow = maxWidth < 300.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val group: @Composable RowScope.(List<Int>) -> Unit = { steps ->
+            steps.forEach { d ->
+                val label = if (d < 0) "−" + abs(d) else "+$d"
+                RepeatStep(d, fineShiftUs(at, d, duration, second) != at, Modifier.weight(1f),
+                    false, "拍点" + (if (d < 0) "提前" else "延后") + abs(d) + " 毫秒", label, step = nudge)
             }
+        }
+        Column {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("微调  $total ms", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                TextButton(undo, enabled = origin != null && origin != at, colors = textActionColors(),
+                    contentPadding = PaddingValues(horizontal = 5.dp)) { Text("撤销微调") }
+            }
+            Row(Modifier.fillMaxWidth()) {
+                group(listOf(-50, -10, -1))
+                if (!narrow) group(listOf(1, 10, 50))
+            }
+            if (narrow) Row(Modifier.fillMaxWidth()) { group(listOf(1, 10, 50)) }
+            if (restore != null) TextButton(restore, colors = textActionColors()) { Text("恢复识别结果") }
         }
     }
 }
@@ -641,12 +764,12 @@ private fun TempoButtons(grid: Grid, edit: (Grid) -> Unit, onPress: () -> Unit, 
 @Composable
 private fun PositionLabels(grid: Grid, position: Long, duration: Long, playing: Boolean, bar: Int) {
     val colors = MaterialTheme.colorScheme
-    val beat = grid.beatIndexAtOrBefore(position.toDouble())
+    val beat = grid.previewIndex(position)
     val now = when {
         !playing -> "当前位置"
-        position < grid.anchorUs -> "定位前"
-        grid.singleBeat -> "第 ${bar + beat} 拍"
-        else -> "第 ${bar + (beat + grid.previewBeat - 1) / grid.beatsPerBar.coerceAtLeast(1)} 小节 · 第 ${grid.posInBar(beat) + 1} 拍"
+        position < grid.anchorUs && bar == 1 -> "定位前"
+        grid.singleBeat -> "第 ${grid.previewBarAt(bar, position)} 拍"
+        else -> "第 ${grid.previewBarAt(bar, position)} 小节 · 第 ${grid.posInBar(beat) + 1} 拍"
     }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp)) {
         val small = maxWidth < 248.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)

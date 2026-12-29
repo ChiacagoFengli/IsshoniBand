@@ -56,6 +56,22 @@ class GpChartTest {
         assertEquals(2, x.at(44.0)!!.pass)
     }
 
+    @Test fun explicitFirstAndSecondEndingsSkipOnlyTheFirstTail() {
+        val bars = listOf(bar(), bar(open = 1), bar(), bar(odd = 7), bar(count = 2), bar(odd = 8), bar())
+        val c = chart(bars).course()
+        assertNull(c.warning)
+        assertEquals(listOf(0, 1, 2, 3, 4, 1, 2, 5, 6), c.order)
+        assertEquals(18_000_000L, c.endUs(grid, 0.0))
+        assertEquals(2, c.at(24.0)!!.pass)
+        assertEquals(5, c.at(28.0)!!.bar)
+        for ((i, change) in listOf(1 to bar(), 2 to bar(open = 1), 3 to bar(), 3 to bar(odd = 5),
+            4 to bar(count = 3), 5 to bar(), 5 to bar(count = 2, odd = 8))) {
+            val unsafe = chart(bars.toMutableList().apply { this[i] = change }).course()
+            assertNotNull(unsafe.warning)
+            assertEquals(0L, unsafe.endUs(grid, 0.0))
+        }
+    }
+
     @Test fun unreliableTimesNeverFollow() {
         for (bars in listOf(
             listOf(bar(5, 7)), listOf(bar(odd = 1)), listOf(bar(open = 1)),

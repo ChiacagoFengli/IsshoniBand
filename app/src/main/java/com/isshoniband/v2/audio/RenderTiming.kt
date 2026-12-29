@@ -1,5 +1,6 @@
 package com.isshoniband.v2.audio
 
+import com.isshoniband.v2.sync.Grid
 import com.isshoniband.v2.sync.RoomPlan
 import kotlin.math.ceil
 
@@ -41,19 +42,42 @@ internal class RenderClock {
 /** 每个计划、每一轮各自去重。即便静音或该拍没有音色，也推进指针。 */
 internal class ClickCursor {
     var lastClickK = Long.MIN_VALUE
+    private var previousGrid: Grid? = null
+    private var lastSoundUs = Double.NEGATIVE_INFINITY
+    private var guardUntilUs = Double.NEGATIVE_INFINITY
 
     inline fun render(plan: RoomPlan, turn: Long, restart: Boolean, t0: Double, t1: Double,
                       countOnly: Boolean, emit: (Long, Double) -> Unit) {
         val grid = plan.grid
         val recent = grid.beatIndexAtOrAfter(t0 - 20_000.0)
-        if (restart) lastClickK = recent - 1
+        val previous = previousGrid
+        previousGrid = grid
+        if (restart || previous == null) {
+            lastClickK = recent - 1
+            lastSoundUs = Double.NEGATIVE_INFINITY
+            guardUntilUs = Double.NEGATIVE_INFINITY
+        } else if (grid.previewStrike != null && previous !== grid && previous != grid) {
+            // 换拍网格后旧拍号不再有效。只能写尚未入队的 PCM，不追补蓝牙队列里过期的拍声。
+            lastClickK = recent - 1
+            guardUntilUs = lastSoundUs + grid.beatUs * .48
+            if (grid.previewStrike == true && grid.active && grid.anchorUs <= t0 &&
+                t0 - grid.anchorUs < grid.beatUs * .5 && t0 >= guardUntilUs &&
+                plan.clickAllowed(grid.anchorUs.toDouble(), turn, countOnly)) {
+                emit(0L, t0)
+                lastSoundUs = t0
+                lastClickK = 0L
+            }
+        }
         if (!grid.active) return
         var k = maxOf(recent, lastClickK + 1)
         while (true) {
             val beat = grid.beatTimeUs(k)
             if (beat >= t1) return
             lastClickK = k
-            if (plan.clickAllowed(beat, turn, countOnly)) emit(k, beat)
+            if (beat >= guardUntilUs && plan.clickAllowed(beat, turn, countOnly)) {
+                emit(k, beat)
+                lastSoundUs = maxOf(beat, t0)
+            }
             k++
         }
     }

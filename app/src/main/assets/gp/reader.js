@@ -22,12 +22,16 @@
         function changedAt(index) {
             if (!tempoBar || index + 1 < tempoBar) tempoBar = index + 1;
         }
+        // Preserve the five-integer local chart format. Legacy readers treat
+        // unfamiliar nonzero codes as manual-only. Never mask timing issues.
+        const hasSecond = doc.masterBars.some(m => m.alternateEndings === 2);
         const bars = doc.masterBars.map((m, i) => {
             if (m.tempoAutomations && m.tempoAutomations.some(a => Math.abs(a.value - doc.tempo) > 0.01)) changedAt(i);
-            // A non-zero reason is displayed only in score settings. See GpChart.
+            // Codes 7/8 mark the first/second ending; native readers validate the pair.
+            const mask = m.alternateEndings || 0;
+            const ending = mask === 1 && hasSecond ? 7 : mask === 2 ? 8 : mask ? 5 : 0;
             const reason = m.isFreeTime ? 2 : m.fermata && m.fermata.size ? 3 :
-                m.directions && m.directions.size ? 4 : m.alternateEndings > 0 ? 5 :
-                ticks[i] < 0 ? 6 : ticks[i] > 0 ? 0 : 1;
+                m.directions && m.directions.size ? 4 : ticks[i] < 0 ? 6 : ticks[i] > 0 ? ending : 1;
             return [m.timeSignatureNumerator, m.timeSignatureDenominator, m.isRepeatStart ? 1 : 0,
                 m.repeatCount || 0, reason];
         });

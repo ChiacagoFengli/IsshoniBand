@@ -13,8 +13,8 @@ android {
         applicationId = "com.isshoniband.v2"
         minSdk = 26
         targetSdk = 35
-        versionCode = 355
-        versionName = "3.5.3"
+        versionCode = 356
+        versionName = "3.5.4"
     }
 
     buildTypes {

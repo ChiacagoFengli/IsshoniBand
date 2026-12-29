@@ -89,11 +89,14 @@ internal suspend fun scanReference(
 
 // 只在本机试听的副本里关闭预备拍，应用到歌曲的仍是原网格。
 // 首拍前最多听一秒原曲。若首拍设在文件之前，仍从那个正式拍点开始。
-internal fun previewPlan(grid: Grid): RoomPlan {
+internal fun previewPlan(grid: Grid, bar: Int = 1): RoomPlan {
     val audition = grid.copy(active = true, countOnly = false, countInBars = 0, countInBeats = null)
     val intro = (audition.anchorUs - 1_000_000L).coerceAtLeast(0L)
-    return RoomPlan(state = com.isshoniband.v2.sync.PlanState.PLAYING, grid = audition,
-        positionUs = minOf(intro, audition.anchorUs), musicFromUs = intro, clicksFromUs = audition.anchorUs)
+    // 从副歌标记后再拖回主歌也能听拍。第 1 小节仍遵循所选首个拍点，避免引入预备拍。
+    val earlier = if (bar <= 1) 0L else (bar - 1L) * grid.beatsPerBar + grid.previewBeat - 1
+    val from = kotlin.math.floor(grid.beatTimeUs(-earlier)).toLong()
+    return RoomPlan(state = PlanState.PLAYING, grid = audition,
+        positionUs = minOf(intro, audition.anchorUs), musicFromUs = intro, clicksFromUs = from)
 }
 
 // 计划要提前发布。续听时在游标之前不出声，否则提前量会被当成一段可播放的音乐。
@@ -102,6 +105,13 @@ internal fun RoomPlan.fromCursor(position: Long) = copy(
     musicFromUs = maxOf(0L, position),
     clicksFromUs = maxOf(clicksFromUs, position)
 )
+
+// 试听中的节拍变化只换拍网格，保留音乐时间原点、已解码的音频和排队补偿。
+internal fun RoomPlan.regrid(next: Grid, strike: Boolean, bar: Int = 1): RoomPlan {
+    if (!isPlaying) return this
+    val preview = previewPlan(next, bar)
+    return copy(grid = preview.grid.copy(previewStrike = strike), clicksFromUs = maxOf(positionUs, preview.clicksFromUs))
+}
 
 internal class PreviewAudio(private val delayMs: Int) : RehearsalPlayer.TimeBase {
     private val output = RehearsalPlayer()
@@ -129,6 +139,10 @@ internal class PreviewAudio(private val delayMs: Int) : RehearsalPlayer.TimeBase
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { output.release() }
         }
+    }
+
+    fun retime(grid: Grid, bar: Int, strike: Boolean = false) {
+        current = current.regrid(grid, strike, bar)
     }
 
     fun clicks(enabled: Boolean) { output.clickGain = if (enabled) 1f else 0f }

@@ -103,6 +103,16 @@ internal fun TempoStep(
 ) {
     val available = enabled && if (delta < 0) grid.effectiveBpm > RoomBpmRange.first
         else grid.effectiveBpm < RoomBpmRange.last
+    RepeatStep(delta, available, modifier, filled, "$delta BPM",
+        if (filled) (if (delta < 0) "−" else "+") + abs(delta) else if (delta < 0) "− BPM" else "+ BPM",
+        onPress, step)
+}
+
+@Composable
+internal fun RepeatStep(
+    delta: Int, available: Boolean, modifier: Modifier, filled: Boolean, description: String, label: String,
+    onPress: () -> Unit = {}, step: (Int) -> Unit
+) {
     val active = available && LocalWindowInfo.current.isWindowFocused
     val currentStep by rememberUpdatedState(step)
     val currentPress by rememberUpdatedState(onPress)
@@ -114,11 +124,10 @@ internal fun TempoStep(
         filled -> colors.onSecondaryContainer
         else -> colors.legible(colors.primary, background)
     }
-    val label = (if (delta < 0) "−" else "+") + abs(delta)
     Box(
         modifier.heightIn(min = 48.dp).semantics {
             role = Role.Button
-            contentDescription = "$label BPM"
+            contentDescription = description
             if (!available) disabled()
             onClick { if (available) currentStep(delta); available }
         }.pointerInput(active, delta) {
@@ -158,7 +167,7 @@ internal fun TempoStep(
                 .padding(vertical = 6.dp),
             contentAlignment = Alignment.Center
         ) {
-            Text(if (filled) label else if (delta < 0) "− BPM" else "+ BPM",
+            Text(label,
                 color = ink, style = MaterialTheme.typography.labelMedium, maxLines = 1)
         }
     }

@@ -38,6 +38,8 @@ data class Grid(
     @Transient val previewBeat: Int = 1,
     val countOnly: Boolean = false,
     @Transient val previewRate: Double = 1.0,
+    // 仅用于本机试听。区分主动打首拍和微调，不改变房间协议。
+    @Transient val previewStrike: Boolean? = null,
     // 快捷键和旧曲目按小节跟随拍号。逐拍调整后固定总拍数。
     val countInBeats: Int? = null
 ) {

@@ -21,7 +21,7 @@ internal data class GpChart(
     val bpm: Double, val tempoChange: Boolean, val bars: List<List<Int>>, val tracks: List<GpTrack>,
     val ticks: List<Int> = emptyList(), val tempoBar: Int = 0, val numbers: List<String> = emptyList()
 ) {
-    // Each entry is [numerator, denominator, opens repeat, play count, timing issue from reader.js].
+    // Each entry is [numerator, denominator, opens repeat, play count, timing issue or ending marker from reader.js].
     fun course(): GpCourse {
         require(bars.size in 1..2400 && tracks.size in 1..64 && bars.size * tracks.size <= 24000)
         require(bars.all { it.size == 5 && it[0] in 1..255 && it[1] in 1..256 })
@@ -36,7 +36,7 @@ internal data class GpChart(
         val measures = bars.mapIndexed { i, bar ->
             val (n, d, _, _, issue) = bar
             val reason = when (issue) {
-                0 -> null
+                0, 7, 8 -> null
                 2 -> "是自由时值"
                 3 -> "有延长记号"
                 4 -> "有特殊跳转"
@@ -59,17 +59,34 @@ internal data class GpChart(
         val order = ArrayList<Int>()
         var start = -1
         var implicitStart = 0
+        var firstEnding = -1
+        var secondAt = -1
         for ((i, m) in bars.withIndex()) {
             if (m[2] == 1) {
                 if (start >= 0) return manual("${title(i)}有嵌套反复")
                 start = i
             }
+            if (m[4] == 7) {
+                if (start < 0 || i <= start || (firstEnding >= 0 && bars[i - 1][4] != 7))
+                    return manual("${title(i)}的一房标记不明确")
+                if (firstEnding < 0) firstEnding = i
+            } else if (m[4] == 8) {
+                if (secondAt != i || start >= 0 || m[3] != 0)
+                    return manual("${title(i)}的二房标记不明确")
+                secondAt = i + 1
+                implicitStart = i + 1
+            }
             order.add(i)
             if (m[3] != 0) {
                 val from = if (start >= 0) start else implicitStart
-                if (m[3] !in 2..32 || from > i || order.size + (i - from + 1) * (m[3] - 1) > 8192)
+                if (firstEnding >= 0 && (m[3] != 2 || bars.getOrNull(i + 1)?.get(4) != 8))
+                    return manual("${title(i)}的反复结尾未配对")
+                val repeatEnd = if (firstEnding >= 0) firstEnding else i + 1
+                if (m[3] !in 2..32 || from >= repeatEnd || order.size + (repeatEnd - from) * (m[3] - 1) > 8192)
                     return manual("${title(i)}反复次数或范围异常")
-                repeat(m[3] - 1) { for (j in from..i) order.add(j) }
+                repeat(m[3] - 1) { for (j in from until repeatEnd) order.add(j) }
+                if (firstEnding >= 0) secondAt = i + 1
+                firstEnding = -1
                 start = -1
                 implicitStart = i + 1
             }

@@ -169,7 +169,9 @@ function checkSlices() {
 async function checkRibbon(page, score, failed) {
     assert(!failed, failed?.message);
     const order = score.bars.map((_,i)=>i);
-    order.splice(4,0,0,1,2,3);
+    const endings = score.bars[3][4] === 7;
+    if (endings) order.splice(4,0,0,1,2);
+    else order.splice(4,0,0,1,2,3);
     const sendToPage = msg=>page.evaluate(data=>send(data),msg);
     const readyCount = ()=>page.evaluate(()=>events.filter(e=>e.type==='ready').length);
     async function reflow(action,layout) {
@@ -204,6 +206,13 @@ async function checkRibbon(page, score, failed) {
     const repeated = await at(4,1);
     const selected = await tap(repeated.x+1,repeated.y+repeated.height/2);
     assert.deepEqual([selected.bar,selected.visit,selected.beat],[0,4,1]);
+    if (endings) {
+        const tail = await at(6,3.35);
+        const active = await page.locator('#area').boundingBox();
+        const second = await tap(active.x+active.width+24,tail.y+tail.height/2);
+        assert.deepEqual([second.bar,second.visit],[4,7]);
+        return;
+    }
     const last = await at(8,2.5,{loop:[28,36,32],wrapped:true});
     const ahead = await page.locator('#area').boundingBox();
     assert.equal((await tap(ahead.x+ahead.width+24,last.y+last.height/2)).visit,7);
@@ -232,6 +241,15 @@ async function main() {
     try {
         await open(browser, exercise(), checkReader);
         await open(browser, exercise(), checkRibbon);
+        await open(browser, exercise(s => {
+            s.masterBars[3].alternateEndings = 1;
+            s.masterBars[4].alternateEndings = 2;
+        }), async (page, score, failed) => {
+            assert(!failed, failed?.message);
+            assert.deepEqual(score.bars[3],[4,4,0,2,7]);
+            assert.deepEqual(score.bars[4],[4,4,0,0,8]);
+            await checkRibbon(page, score, failed);
+        });
         await open(browser, exercise(s => {
             s.masterBars[5].tempoAutomations.push(tab.model.Automation.buildTempoAutomation(false, 0, 132, 2));
             s.masterBars[3].alternateEndings = 1;
@@ -271,7 +289,7 @@ async function main() {
         await open(browser, Buffer.from('PK\u0003\u0004invalid file'), (_, score, failed) => {
             assert(!score && failed?.message);
         });
-        console.log('GP reader passed: bars, mixed meter, pickup, sparse tails, 6/8 taps, repeat, rests, cursor, zoom, rotation, horizontal scroll, loop cuts, repeat taps, waiting, tracks, silent mode, invalid file');
+        console.log('GP reader passed: bars, mixed meter, pickup, sparse tails, 6/8 taps, repeat, first/second endings, rests, cursor, zoom, rotation, horizontal scroll, loop cuts, repeat taps, waiting, tracks, silent mode, invalid file');
     } finally {
         await browser.close();
     }
