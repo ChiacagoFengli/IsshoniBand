@@ -44,7 +44,7 @@ class HelpTopicsTest {
         mapOf("视频慢一拍" to "rescue", "慢1拍" to "rescue", "没有声音" to "sound",
             "没声音" to "sound", "第二遍" to "gprepeat", "gp 谱 导入" to "gp",
             "0 ms" to "delay", "选分轨" to "openpart", "下载更新" to "update",
-            "点按对齐首拍" to "align", "撤销微调" to "preview", "横向滚动" to "gpflow", "下一小节" to "gpflow", "逐行翻谱" to "gpflow",
+            "标记当前位置" to "align", "点按对齐首拍" to "align", "撤销微调" to "preview", "横向滚动" to "gpflow", "下一小节" to "gpflow", "逐行翻谱" to "gpflow",
             "双指下滑" to "gesture", "GP 定位" to "gpanchor", "GP谱怎么全屏" to "gpview", "两点校正" to "drift"
         ).forEach { (query, id) -> assertEquals(query, id, topics.searchHelp(query).firstOrNull()?.id) }
         assertEquals(topics, topics.searchHelp(" "))

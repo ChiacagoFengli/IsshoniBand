@@ -16,7 +16,7 @@ import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.sync.Grid
 import com.isshoniband.v2.sync.ScorePoint
 
-/** 拍尺只移动文件里的时间；这里独立指定这一下在乐谱上的坐标。 */
+/** 小节与拍数只修改标记的乐谱坐标，不改变试听位置。 */
 @Composable
 internal fun ScoreCoordinatePanel(
     point: ScorePoint, grid: Grid, duration: Long,

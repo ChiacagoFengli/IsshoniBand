@@ -37,19 +37,21 @@ internal fun TempoInput(
     onOpen: () -> Unit = {}, applyTempo: (Int) -> Unit
 ) {
     var editing by remember(enabled) { mutableStateOf(false) }
-    Row(
+    // 让外层负责圆角和触控范围，基线只在文字行内对齐，首位数字远离裁切区。
+    Box(
         modifier.heightIn(min = 48.dp).clip(MaterialTheme.shapes.small)
             .clickable(enabled = enabled, role = Role.Button, onClickLabel = "输入 BPM") {
                 onOpen()
                 editing = true
-            },
-        horizontalArrangement = Arrangement.spacedBy(5.dp, if (large) Alignment.CenterHorizontally else Alignment.Start),
-        verticalAlignment = Alignment.CenterVertically
+            }.padding(horizontal = 8.dp, vertical = 6.dp),
+        contentAlignment = if (large) Alignment.Center else Alignment.CenterStart
     ) {
-        Text(grid.tempoLabel, Modifier.alignByBaseline(),
-            style = if (large) MaterialTheme.typography.displaySmall else MaterialTheme.typography.titleMedium)
-        Text("BPM", Modifier.alignByBaseline(), style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(grid.tempoLabel, Modifier.alignByBaseline(),
+                style = if (large) MaterialTheme.typography.displaySmall else MaterialTheme.typography.titleMedium)
+            Text("BPM", Modifier.alignByBaseline(), style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
     if (!editing) return
 

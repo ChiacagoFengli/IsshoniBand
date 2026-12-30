@@ -1,6 +1,7 @@
 package com.isshoniband.v2.ui
 
 import com.isshoniband.v2.audio.ClickCursor
+import com.isshoniband.v2.analysis.BarHint
 import com.isshoniband.v2.sync.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -18,13 +19,39 @@ class LiveAlignmentTest {
             val k = (33 - 9L) * meter - (meter - 1)
             val boundary = floor(g.beatTimeUs(k)).toLong()
             assertEquals(32, mark.tap(boundary - 1).bar)
-            assertEquals(ScorePoint(boundary, 33, 1), mark.tap(boundary))
+            assertEquals(ScorePoint(boundary, 33, meter), mark.tap(boundary))
             val heard = (g.beatTimeUs(k) + .68 * g.beatUs).toLong()
             val tapped = mark.tap(heard)
-            assertEquals(ScorePoint(heard, 33, 1), tapped)
+            assertEquals(ScorePoint(heard, 33, meter), tapped)
             val next = g.copy(anchorUs = heard, previewBeat = 1)
             assertEquals(34, PreviewMark(next, 33, 1).tap(floor(next.beatTimeUs(meter.toLong())).toLong()).bar)
             assertEquals(s.tempoLabel, next.tempoLabel)
+        }
+    }
+
+    @Test fun silentOrLiveMarkRetainsTheSelectedBeatWithoutChangingTheRoom() {
+        val at = 9_307_000L
+        for (g in samples) for (meter in 1..12) {
+            val wanted = minOf(3, meter)
+            val local = g.copy(anchorUs = at, beatsPerBar = meter, previewBeat = wanted)
+            val point = PreviewMark(local, 6, wanted).tap(at)
+            assertEquals(ScorePoint(at, 6, wanted), point)
+            assertEquals(at.toDouble(), point.timing(local).at(point.scoreUs(local).toDouble()), .0001)
+            val moved = point.copy(bar = 9, beat = 1)
+            assertEquals(at, moved.fileUs)
+            assertEquals(0L, g.anchorUs)
+            assertEquals(g.effectiveBpm, local.effectiveBpm, 0.0)
+        }
+    }
+
+    @Test fun repeatedAccentsOnlyOfferUnambiguousSameTempoChoices() {
+        for (sample in samples) {
+            val bpm = sample.tempoCenti()
+            val hit = BarHint(bpm, 9000)
+            assertEquals(3, suggestedMeter(mapOf(3 to hit, 4 to BarHint(bpm + 1, 2000)), bpm))
+            assertNull(suggestedMeter(mapOf(3 to hit, 6 to hit), bpm))
+            assertNull(suggestedMeter(mapOf(3 to hit), bpm + 1))
+            assertNull(suggestedMeter(emptyMap(), bpm))
         }
     }
 

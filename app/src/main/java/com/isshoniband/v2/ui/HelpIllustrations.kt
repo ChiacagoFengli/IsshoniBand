@@ -42,7 +42,7 @@ internal fun guidePoints(art: String): List<GuidePoint> = when (art) {
     "library" -> listOf(GuidePoint(25, 23, "导入曲目包"), GuidePoint(87, 73, "添加 GP 谱"), GuidePoint(65, 81, "导出曲目包"))
     "share" -> listOf(GuidePoint(49, 13, "我的共享"), GuidePoint(20, 51, "共享当前曲目"), GuidePoint(19, 78, "共享分轨"))
     "transfer" -> listOf(GuidePoint(13, 13, "附近设备"), GuidePoint(65, 13, "收件箱"), GuidePoint(66, 37, "选择接收设备"))
-    "align" -> listOf(GuidePoint(52, 13, "文件波形"), GuidePoint(49, 26, "拍尺"), GuidePoint(49, 36, "对应位置"))
+    "align" -> listOf(GuidePoint(46, 16, "当前位置与标记"), GuidePoint(77, 52, "标记当前位置"), GuidePoint(47, 95, "标记对应乐谱"))
     "video" -> listOf(GuidePoint(13, 20, "播放模式"), GuidePoint(37, 52, "播放和暂停"), GuidePoint(25, 81, "视频声音"))
     "rescue" -> listOf(GuidePoint(60, 86, "前进 1 拍"), GuidePoint(18, 84, "自动对拍"), GuidePoint(25, 84, "恢复同步"))
     "full" -> listOf(GuidePoint(69, 22, "编辑布局"), GuidePoint(87, 44, "直接全屏"), GuidePoint(24, 53, "控制条时长"))
@@ -52,9 +52,9 @@ internal fun guidePoints(art: String): List<GuidePoint> = when (art) {
     "device" -> listOf(GuidePoint(86, 23, "声音补偿"), GuidePoint(18, 42, "延迟校准"), GuidePoint(84, 60, "震动补偿"))
     "calibrate" -> listOf(GuidePoint(70, 13, "当前补偿"), GuidePoint(18, 36, "跟拍校准"), GuidePoint(18, 44, "从当前值试听"))
     "tuner" -> listOf(GuidePoint(88, 28, "音高指示"), GuidePoint(71, 51, "自动识别"), GuidePoint(18, 79, "麦克风权限"))
-    "soft" -> listOf(GuidePoint(53, 13, "外观"), GuidePoint(50, 22, "屏幕常亮"), GuidePoint(69, 61, "存储管理"))
+    "soft" -> listOf(GuidePoint(59, 14, "检查更新"), GuidePoint(50, 22, "外观"), GuidePoint(65, 69, "存储管理"))
     "storage" -> listOf(GuidePoint(70, 22, "本机分轨"), GuidePoint(70, 29, "收件箱"), GuidePoint(53, 48, "波形缓存"))
-    "about" -> listOf(GuidePoint(64, 42, "使用说明"), GuidePoint(64, 50, "检查更新"), GuidePoint(64, 59, "反馈问题"))
+    "about" -> listOf(GuidePoint(64, 42, "使用说明"), GuidePoint(64, 50, "反馈问题"), GuidePoint(64, 67, "开源许可"))
     else -> emptyList()
 }
 

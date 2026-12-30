@@ -11,18 +11,16 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -85,8 +83,7 @@ internal fun BeatPreview(
     }
     val pair = combined(point)
     val audition = grid.copy(previewRate = pair.timing(grid, followCenti).rate)
-    val base = remember(audition) { previewPlan(audition) }
-    var position by remember { mutableLongStateOf(base.positionUs) }
+    var position by remember { mutableLongStateOf(original.fileUs) }
     var playing by remember { mutableStateOf(false) }
     var clicks by remember { mutableStateOf(true) }
     var duration by remember { mutableLongStateOf(0) }
@@ -119,27 +116,6 @@ internal fun BeatPreview(
         val current = combined(ScorePoint(grid.anchorUs, bar, selectedBeat))
         return grid.copy(previewRate = current.timing(grid, followCenti).rate)
     }
-    fun edit(value: Grid) {
-        fineOrigin = null
-        // 拖动和手动选拍必须优先于未返回的自动结果。
-        scan?.detecting = false
-        barHints = emptyMap()
-        if (suggestion != null || other != null || value.autoBpmCenti != grid.autoBpmCenti) tempos = emptyList()
-        suggestion = null
-        status = ""
-        reset = false
-        grid = value.copy(previewRate = 1.0)
-        park(previewPlan(grid).positionUs)
-    }
-    fun anchor(us: Long) {
-        if (duration <= 0) return
-        edit(grid.copy(anchorUs = us.coerceIn(-30_000_000L, duration - 1)))
-    }
-    fun locate(next: ScorePoint) {
-        bar = next.bar
-        selectedBeat = next.beat
-        edit(grid.copy(anchorUs = next.fileUs, previewBeat = next.beatIn(grid)))
-    }
     fun live(value: Grid, strike: Boolean = false) {
         scan?.detecting = false
         suggestion = null
@@ -148,15 +124,26 @@ internal fun BeatPreview(
         grid = value
         if (playing) audio.retime(audibleGrid(), bar, strike)
     }
-    fun tapDownbeat() {
-        if (!playing || duration <= 0) return
-        val heard = audio.position()
+    fun relocate(next: ScorePoint) {
+        if (grid.anchorUs != next.fileUs) fineOrigin = null
+        bar = next.bar
+        selectedBeat = next.beat
+        live(grid.copy(anchorUs = next.fileUs, previewBeat = next.beatIn(grid)))
+    }
+    fun markNow() {
+        if (duration <= 0) return
+        // 按下时直接读取声音时钟，暂停时使用滑杆的精确游标。
+        val heard = if (playing) audio.position() else position
         if (heard >= duration || (editingSecond && heard < 0)) return
         val tapped = PreviewMark(audibleGrid(), bar, selectedBeat).tap(heard)
-        fineOrigin = null
         bar = tapped.bar
-        selectedBeat = 1
-        live(grid.copy(anchorUs = heard, previewBeat = 1), strike = true)
+        selectedBeat = tapped.beat
+        fineOrigin = null
+        live(grid.copy(anchorUs = heard, previewBeat = tapped.beat), strike = playing)
+    }
+    fun moveMark(us: Long) {
+        if (duration > 0) relocate(point.copy(fileUs =
+            us.coerceIn(if (editingSecond) 0L else -30_000_000L, duration - 1)))
     }
     fun nudge(ms: Int) {
         if (duration <= 0) return
@@ -169,11 +156,9 @@ internal fun BeatPreview(
     fun restoreDetection() {
         val mark = detectedMark ?: return
         if (other != null) return
-        bar = mark.bar
-        selectedBeat = mark.beat
+        // 恢复自动识别只恢复速度与标记时间。小节、拍数由乐手明确指定。
         fineOrigin = null
-        live(mark.grid)
-        if (!playing) park(previewPlan(grid).positionUs)
+        live(mark.grid.copy(beatsPerBar = grid.beatsPerBar, previewBeat = grid.previewBeat))
         status = "已恢复识别结果，点「应用」保存。"
     }
     fun switchPoint() {
@@ -184,13 +169,27 @@ internal fun BeatPreview(
         }
         other = point
         editingSecond = !editingSecond
-        locate(target)
+        fineOrigin = null
+        relocate(target)
     }
     fun play(us: Long) {
-        if (issue != null || decoderFailed || !ready) return
+        if (issue != null || decoderFailed || !ready || us >= duration) return
         position = us
         audio.play(previewPlan(audibleGrid(), bar), us)
         playing = true
+    }
+    var resumeAfterScrub by remember { mutableStateOf<Boolean?>(null) }
+    fun scrub(us: Long) {
+        scan?.detecting = false
+        if (resumeAfterScrub == null) {
+            resumeAfterScrub = playing
+            park(us)
+        } else position = us
+    }
+    fun finishScrub() {
+        val resume = resumeAfterScrub ?: return
+        resumeAfterScrub = null
+        if (resume && position < duration) play(position) else park(position)
     }
     fun changeBeats(count: Int) {
         val next = grid.withBeats(count)
@@ -209,7 +208,7 @@ internal fun BeatPreview(
         val candidate = suggestion
         if (candidate == null && grid.autoBpmCenti == centi) return
         val cursor = when {
-            candidate != null -> previewPlan(candidate).positionUs
+            candidate != null -> candidate.anchorUs
             playing -> audio.position().coerceAtMost(duration)
             else -> position
         }
@@ -249,6 +248,7 @@ internal fun BeatPreview(
             audio.hold(file) { end ->
                 ready = true
                 duration = end.takeIf { it > 0 } ?: measuredDuration
+                if (duration > 0) position = position.coerceAtMost(duration)
                 audio.seek(position)
             }
         } catch (e: CancellationException) {
@@ -260,7 +260,10 @@ internal fun BeatPreview(
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner, audio) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE && playing) park(audio.position())
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                resumeAfterScrub = null
+                if (playing) park(audio.position())
+            }
         }
         owner.lifecycle.addObserver(observer)
         onDispose {
@@ -294,10 +297,9 @@ internal fun BeatPreview(
                     val candidate = (if (canEditTempo) detected else grid).copy(anchorUs = guess.beatUs)
                     detectedMark = PreviewMark(candidate, bar, selectedBeat)
                     if (guess.reliable) {
-                        if (playing) {
-                            fineOrigin = null
-                            live(candidate)
-                        } else edit(candidate)
+                        fineOrigin = null
+                        live(candidate)
+                        if (!playing) park(candidate.anchorUs)
                     } else suggestion = candidate
                     if (canEditTempo && other == null) barHints = guess.barHints
                     if (canEditTempo && guess.alternateBpmCenti != null) {
@@ -325,7 +327,7 @@ internal fun BeatPreview(
     ) {
         ScreenAwake(playing)
         val colors = MaterialTheme.colorScheme
-        Surface(Modifier.fillMaxSize(), color = colors.surface) {
+        Surface(Modifier.fillMaxSize(), color = colors.background) {
             Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
                 contentAlignment = Alignment.TopCenter) {
                 BoxWithConstraints(Modifier.widthIn(max = 1040.dp).fillMaxSize().padding(horizontal = 12.dp)) {
@@ -334,20 +336,20 @@ internal fun BeatPreview(
                         PreviewSizing(maxWidth.value, maxHeight.value, scale)
                     }
                     val controls: @Composable () -> Unit = {
-                        PreviewControls(sizing, ready = duration > 0 && issue == null && !decoderFailed,
+                        PreviewControls(sizing, ready = duration > 0 && issue == null && !decoderFailed && resumeAfterScrub == null,
                             action = when {
                                 playing -> "暂停"
-                                position == base.positionUs || position >= duration -> "播放"
+                                position == grid.anchorUs || position == 0L || position >= duration -> "播放"
                                 else -> "继续"
                             },
                             clicks = clicks, onToggleClicks = { clicks = it; audio.clicks(it) },
                             onPlay = {
                                 if (playing) park(audio.position())
-                                else play(if (position >= duration) base.positionUs else position)
+                                else play(if (position >= duration) 0L else position)
                             },
                             onReplay = {
                                 val at = grid.anchorUs
-                                if (playing) play(at) else park(at)
+                                if (at < duration) { if (playing) play(at) else park(at) }
                             })
                     }
                     Column(Modifier.fillMaxSize()) {
@@ -363,38 +365,35 @@ internal fun BeatPreview(
                                 }
                                 onApply(song, updated)
                             }, inline = if (sizing.inlineControls) controls else null)
-                        if (!sizing.inlineControls && !sizing.split) controls()
-                        val align: @Composable () -> Unit = {
-                            DownbeatPad(playing && duration > 0 && (!editingSecond || position >= 0),
-                                grid.singleBeat, ::tapDownbeat)
+                        val wave: @Composable () -> Unit = {
+                            if (duration > 0) PreviewTimeline(audition, peaks, position, duration, bar,
+                                sizing.waveHeight.dp, ::scrub, ::finishScrub)
                         }
-                        if (!sizing.split) align()
-                        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-                            val dockHeight = sizing.dockHeight(maxHeight.value).dp
+                        val player: @Composable () -> Unit = {
+                            Panel(inset = 10.dp) {
+                                if (sizing.pinWave) wave()
+                                if (!sizing.inlineControls) controls()
+                                MarkPad(duration > 0 && position < duration && resumeAfterScrub == null &&
+                                    (!editingSecond || position >= 0), ::markNow)
+                            }
+                        }
+                        Box(Modifier.fillMaxWidth().weight(1f)) {
                             val meter: @Composable () -> Unit = {
+                                if (!sizing.pinWave && duration > 0) Panel(inset = 10.dp) { wave() }
                                 if (decoderFailed) Notice("音轨解码中断，请重新打开试听定位。", error = true)
                                 if (issue != null) {
                                     Notice("试听音频输出失败，请重试。", error = true)
                                     TextButton({ audio.retry() }, colors = textActionColors()) { Text("恢复试听输出") }
                                 }
                                 if (duration > 0) {
-                                    PositionLabels(audition, position, duration, playing, bar)
-                                    PreviewSlider(position.toFloat().coerceIn(0f, duration.toFloat()), {
-                                        scan?.detecting = false
-                                        park(it.roundToLong())
-                                    }, modifier = Modifier.semantics { contentDescription = "全曲进度" },
-                                        valueRange = 0f..duration.toFloat())
-                                    BeatDock(audition, peaks, 0, position, duration, playing, dockHeight,
-                                        onDragStart = { scan?.detecting = false }, onPick = ::anchor)
-                                    AnchorControls(audition, duration, ::anchor) {
-                                        anchor(if (playing) audio.position() else position)
+                                    Panel(Modifier.padding(top = 8.dp), inset = 8.dp) {
+                                        FineControls(grid.anchorUs, fineOrigin, duration, editingSecond, ::nudge,
+                                            undo = {
+                                                fineOrigin?.let { live(grid.copy(anchorUs = it)) }
+                                                fineOrigin = null
+                                            },
+                                            restore = if (detectedMark != null && other == null) ::restoreDetection else null)
                                     }
-                                    FineControls(grid.anchorUs, fineOrigin, duration, editingSecond, ::nudge,
-                                        undo = {
-                                            fineOrigin?.let { live(grid.copy(anchorUs = it)) }
-                                            fineOrigin = null
-                                        },
-                                        restore = if (detectedMark != null && other == null) ::restoreDetection else null)
                                 } else if (failed || (ready && scan == null)) {
                                     Notice("无法试听，请检查文件是否能在本机播放。", error = true)
                                 } else {
@@ -402,11 +401,13 @@ internal fun BeatPreview(
                                 }
                             }
                             val tempo: @Composable () -> Unit = {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                val speed: @Composable (Modifier) -> Unit = { area ->
                                     TempoInput(grid, canEditTempo && other == null && duration > 0,
-                                        Modifier.weight(1f), onOpen = { scan?.detecting = false }) {
+                                        area, onOpen = { scan?.detecting = false }) {
                                         live(grid.withManualTempo(it))
                                     }
+                                }
+                                val detect: @Composable () -> Unit = {
                                     TextButton(onClick = {
                                         if (detecting) {
                                             scan?.detecting = false
@@ -424,6 +425,17 @@ internal fun BeatPreview(
                                         Text(if (detecting) "取消识别 $progress%" else "识别节拍")
                                     }
                                 }
+                                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                    if (sizing.stackTempo(maxWidth.value)) {
+                                        Column {
+                                            speed(Modifier.fillMaxWidth())
+                                            detect()
+                                        }
+                                    } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        speed(Modifier.weight(1f))
+                                        detect()
+                                    }
+                                }
                                 if (detecting || scan?.building == true) {
                                     LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
                                     if (!detecting) SupportingText("正在绘制波形 $progress%")
@@ -431,21 +443,29 @@ internal fun BeatPreview(
                                 if (status.isNotEmpty()) SupportingText(status)
                             }
                             val tools: @Composable () -> Unit = {
-                                if (sizing.split) tempo()
+                                tempo()
                                 if (scopeNote.isNotEmpty()) SupportingText(scopeNote)
                                 if (followCenti != null && pair.second == null && audition.previewRate != 1.0)
                                     SupportingText("分轨跟随曲目 · " + speedLabel(audition.previewRate))
                                 if (!canEditTempo) SupportingText("按主机的 BPM 和每小节拍数试听。")
                                 if (otherReference && !tempoOnly) SupportingText("调整参考分轨的拍点，应用后才会更新。")
                                 BeatsPerBarPicker(grid, canEditTempo) { changeBeats(it) }
+                                val meterHint = suggestedMeter(barHints, grid.tempoCenti())
+                                if (canEditTempo && other == null && meterHint != null &&
+                                    meterHint != grid.beatsPerBar && !grid.singleBeat) {
+                                    TextButton({ changeBeats(meterHint) }, colors = textActionColors()) {
+                                        Text("试试每小节 $meterHint 拍")
+                                    }
+                                }
                                 val hint = barHints[grid.beatsPerBar]
                                 if (hint != null && other == null && hint.timeUs in 0L until duration &&
                                     (grid.anchorUs != hint.timeUs || grid.previewBeat != 1 || grid.autoBpmCenti != hint.bpmCenti)) {
                                     val head = grid.withAutoTempo(hint.bpmCenti).copy(anchorUs = hint.timeUs, previewBeat = 1)
                                     TextButton({
                                         selectedBeat = 1
-                                        edit(head)
-                                        play(previewPlan(head).positionUs)
+                                        fineOrigin = null
+                                        live(head)
+                                        play(head.anchorUs)
                                         status = "正在试听建议首拍，点「应用」才会保存。"
                                     }, colors = textActionColors()) {
                                         Text("试听建议首拍 · ${head.tempoLabel} BPM · ${stamp(head.anchorUs)}")
@@ -459,8 +479,9 @@ internal fun BeatPreview(
                                         enabled = duration > 0) { index -> auditionTempo(options[index]) }
                                 } else suggestion?.let { candidate ->
                                     TextButton({
-                                        edit(candidate)
-                                        play(previewPlan(candidate).positionUs)
+                                        fineOrigin = null
+                                        live(candidate)
+                                        play(candidate.anchorUs)
                                         status = "正在试听候选拍点，点「应用」才会保存。"
                                     }, enabled = duration > 0, colors = textActionColors()) {
                                         Text(if (canEditTempo) "试听 ${candidate.tempoLabel} BPM" else "试听候选拍点")
@@ -475,12 +496,20 @@ internal fun BeatPreview(
                                     HorizontalDivider(Modifier.padding(vertical = 8.dp), color = colors.outlineVariant)
                                     if (!tempoOnly) {
                                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                            Text("对应乐谱", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                            Text("标记对应乐谱", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                                             Text(stamp(grid.anchorUs), color = colors.legible(colors.primary),
                                                 style = MaterialTheme.typography.titleSmall)
                                         }
                                         ScoreCoordinatePanel(point, grid, duration,
-                                            onEdit = { scan?.detecting = false; park(position) }, onChange = ::locate)
+                                            onEdit = { scan?.detecting = false }, onChange = ::relocate)
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            TextButton({ moveMark(audition.beatTimeUs(-1).roundToLong()) },
+                                                enabled = grid.anchorUs > (if (editingSecond) 0L else -30_000_000L),
+                                                colors = textActionColors()) { Text("标记前移一拍") }
+                                            TextButton({ moveMark(audition.beatTimeUs(1).roundToLong()) },
+                                                enabled = audition.beatTimeUs(1) < duration,
+                                                colors = textActionColors()) { Text("标记后移一拍") }
+                                        }
                                         if (other != null) {
                                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -493,7 +522,8 @@ internal fun BeatPreview(
                                                     val first = if (editingSecond) other!! else point
                                                     other = null
                                                     editingSecond = false
-                                                    locate(first)
+                                                    fineOrigin = null
+                                                    relocate(first)
                                                 }, colors = textActionColors()) { Text("移除第二点") }
                                             }
                                             if (correctionIssue == null) {
@@ -508,13 +538,13 @@ internal fun BeatPreview(
                                         } else SupportingText("调整两处拍点后，仅本机音视频速度和音高会略变。")
                                     } else SupportingText("只应用 BPM 和每小节拍数，不改参考分轨的定位。")
                                     if (bookmarks.isNotEmpty()) {
-                                        SupportingText("从书签取文件位置")
+                                        SupportingText("把标记移到书签位置")
                                         Row(Modifier.horizontalScroll(rememberScrollState()),
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             bookmarks.forEach { mark ->
                                                 val at = mark.exactUs(initial)
                                                 val us = original.timing(initial, followCenti).at(at.toDouble()).roundToLong()
-                                                PreviewPill(mark.name.ifBlank { stamp(at) }, { anchor(us) },
+                                                PreviewPill(mark.name.ifBlank { stamp(at) }, { moveMark(us) },
                                                     enabled = us in 0L until duration)
                                             }
                                         }
@@ -523,7 +553,8 @@ internal fun BeatPreview(
                                 if (duration > 0 && !tempoOnly) TextButton({
                                     other = null
                                     editingSecond = false
-                                    locate(ScorePoint())
+                                    fineOrigin = null
+                                    relocate(ScorePoint())
                                     reset = true
                                     status = "已回到默认起点，点「应用」保存。"
                                 }, colors = textActionColors()) { Text("恢复默认定位") }
@@ -535,21 +566,20 @@ internal fun BeatPreview(
                             if (sizing.split) {
                                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Column(Modifier.weight(sizing.leftFraction).fillMaxHeight()) {
-                                        if (!sizing.inlineControls) controls()
-                                        align()
-                                        ScrollColumn(Modifier.fillMaxWidth().weight(1f), inner,
-                                            outer = 8.dp, background = colors.surface) { meter() }
+                                        player()
+                                        ScrollColumn(Modifier.fillMaxWidth().weight(1f), inner, outer = 8.dp) { meter() }
                                     }
-                                    VerticalDivider(color = colors.outlineVariant)
-                                    ScrollColumn(Modifier.weight(1f - sizing.leftFraction).fillMaxHeight(), inner,
-                                        outer = 8.dp, background = colors.surface) { tools() }
+                                    ScrollColumn(Modifier.weight(1f - sizing.leftFraction).fillMaxHeight(), inner, outer = 8.dp) {
+                                        Panel(inset = 10.dp) { tools() }
+                                    }
                                 }
                             } else {
-                                ScrollColumn(Modifier.fillMaxSize(), inner, outer = 8.dp, background = colors.surface) {
-                                    tempo()
-                                    meter()
-                                    HorizontalDivider(Modifier.padding(vertical = 4.dp), color = colors.outlineVariant)
-                                    tools()
+                                Column(Modifier.fillMaxSize()) {
+                                    player()
+                                    ScrollColumn(Modifier.fillMaxWidth().weight(1f), inner, outer = 8.dp) {
+                                        meter()
+                                        Panel(Modifier.padding(top = 8.dp), inset = 10.dp) { tools() }
+                                    }
                                 }
                             }
                         }
@@ -560,33 +590,12 @@ internal fun BeatPreview(
     }
 }
 
-@Composable
-private fun AnchorControls(grid: Grid, duration: Long, anchor: (Long) -> Unit, selectNow: () -> Unit) {
-    val scale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val tiny = maxWidth < 242.dp * scale
-        Column {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton({ anchor(grid.beatTimeUs(-1).roundToLong()) },
-                    enabled = grid.anchorUs > -30_000_000L, colors = textActionColors()) { Text("前一拍") }
-                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    TextButton(selectNow, colors = textActionColors(), contentPadding = PaddingValues(2.dp)) {
-                        Text(if (tiny) "选中" else "选中此刻", maxLines = 1)
-                    }
-                }
-                TextButton({ anchor(grid.beatTimeUs(1).roundToLong()) },
-                    enabled = grid.beatTimeUs(1) < duration, colors = textActionColors()) { Text("后一拍") }
-            }
-        }
-    }
-}
-
 // 固定在滚动区外。按下时就取音频时钟，不等松手或下一帧 UI 刷新。
 @Composable
-private fun DownbeatPad(enabled: Boolean, single: Boolean, action: () -> Unit) {
+private fun MarkPad(enabled: Boolean, action: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val current by rememberUpdatedState(action)
-    val title = if (single) "点按对齐当前拍" else "点按对齐首拍"
+    val title = "标记当前位置"
     var pressed by remember { mutableStateOf(false) }
     Surface(
         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).heightIn(min = 48.dp)
@@ -612,7 +621,7 @@ private fun DownbeatPad(enabled: Boolean, single: Boolean, action: () -> Unit) {
     ) {
         Box(Modifier.background(colors.onPrimary.copy(alpha = if (pressed) .18f else 0f)).padding(6.dp),
             contentAlignment = Alignment.Center) {
-            Text(if (enabled) title else "播放后$title", style = MaterialTheme.typography.titleSmall)
+            Text(title, style = MaterialTheme.typography.titleSmall)
         }
     }
 }
@@ -636,7 +645,7 @@ private fun FineControls(
         }
         Column {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("微调  $total ms", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                Text("标记微调  $total ms", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
                 TextButton(undo, enabled = origin != null && origin != at, colors = textActionColors(),
                     contentPadding = PaddingValues(horizontal = 5.dp)) { Text("撤销微调") }
             }
@@ -657,36 +666,49 @@ private fun PreviewControls(
     onPlay: () -> Unit, onReplay: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    Row(if (sizing.inlineControls) Modifier else Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically) {
-        val compact = sizing.compactControls
-        val space = if (compact) 4.dp else 8.dp
-        Button(
-            elevation = null, onClick = onPlay, enabled = ready, border = buttonEdge(),
-            contentPadding = PaddingValues(horizontal = if (compact) 8.dp else 16.dp)
-        ) { Text(action, maxLines = 1) }
-        Spacer(Modifier.width(space))
-        if (compact) {
-            IconButton(onClick = onReplay, enabled = ready) {
-                Icon(Icons.Filled.Refresh, "回到首拍")
+    val compact = sizing.compactControls || sizing.inlineControls
+    val ink = colors.onSurface
+    val playInk = colors.surface
+    val wrapper = if (sizing.inlineControls) Modifier.width(202.dp) else Modifier.fillMaxWidth()
+    Row(wrapper.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = onReplay, enabled = ready, modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(0.dp)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Canvas(Modifier.size(18.dp).semantics { if (compact) contentDescription = "回到标记" }) {
+                    drawRect(ink, size = size.copy(width = size.width * .12f))
+                    drawPath(Path().apply {
+                        moveTo(size.width * .22f, center.y)
+                        lineTo(size.width, 0f)
+                        lineTo(size.width, size.height)
+                        close()
+                    }, ink)
+                }
+                if (!compact) Text("回到标记", style = MaterialTheme.typography.labelMedium, color = ink)
             }
-        } else {
-            PreviewPill("回到首拍", onReplay, enabled = ready)
         }
-        Spacer(if (sizing.inlineControls) Modifier.width(16.dp) else Modifier.weight(1f))
-        Row(
-            Modifier.heightIn(min = 48.dp)
-                .toggleable(value = clicks, role = Role.Switch, onValueChange = onToggleClicks)
-                .semantics { contentDescription = "节拍器" },
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (compact) BandIcon(Symbol.Metronome, Modifier.size(19.dp))
-            else Text("节拍器", style = MaterialTheme.typography.labelMedium, maxLines = 1)
-            Spacer(Modifier.width(space))
-            Switch(checked = clicks, onCheckedChange = null,
-                colors = SwitchDefaults.colors(
-                    checkedBorderColor = if (colors.needsEdge(colors.primary)) colors.outline else colors.primary
-                ))
+        Surface(onClick = onPlay, enabled = ready, color = if (ready) ink else colors.outline,
+            modifier = Modifier.size(if (compact) 46.dp else 56.dp).semantics { contentDescription = action },
+            shape = CircleShape) {
+            Box(contentAlignment = Alignment.Center) {
+                if (action == "暂停") Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    repeat(2) { Box(Modifier.size(5.dp, 18.dp).background(playInk)) }
+                } else Canvas(Modifier.size(16.dp, 19.dp).offset(x = 1.dp)) {
+                    drawPath(Path().apply {
+                        moveTo(0f, 0f); lineTo(size.width, center.y); lineTo(0f, size.height); close()
+                    }, playInk)
+                }
+            }
+        }
+        val tick = if (clicks) colors.legible(colors.primary) else colors.onSurfaceVariant
+        Column(Modifier.weight(1f).heightIn(min = 48.dp)
+            .toggleable(value = clicks, role = Role.Switch, onValueChange = onToggleClicks)
+            .semantics { contentDescription = "节拍器" },
+            verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                BandIcon(Symbol.Metronome, Modifier.size(22.dp), tick)
+                if (clicks) Box(Modifier.size(6.dp).background(colors.primary, CircleShape))
+            }
+            if (!compact) Text("节拍器", style = MaterialTheme.typography.labelMedium, color = tick)
         }
     }
 }
@@ -696,7 +718,6 @@ private fun PreviewHeader(
     sizing: PreviewSizing, canApply: Boolean, onDismiss: () -> Unit,
     onApply: () -> Unit, inline: (@Composable () -> Unit)?
 ) {
-    val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onDismiss) {
             Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
@@ -713,7 +734,7 @@ private fun PreviewHeader(
             Text("应用", maxLines = 1)
         }
     }
-    HorizontalDivider(Modifier.padding(top = 4.dp), color = colors.outlineVariant)
+    Spacer(Modifier.height(6.dp))
 }
 
 @Composable
@@ -759,53 +780,4 @@ private fun TempoButtons(grid: Grid, edit: (Grid) -> Unit, onPress: () -> Unit, 
             if (!single) Row(Modifier.fillMaxWidth(), horizontalArrangement = gap) { pair(false) }
         }
     }
-}
-
-@Composable
-private fun PositionLabels(grid: Grid, position: Long, duration: Long, playing: Boolean, bar: Int) {
-    val colors = MaterialTheme.colorScheme
-    val beat = grid.previewIndex(position)
-    val now = when {
-        !playing -> "当前位置"
-        position < grid.anchorUs && bar == 1 -> "定位前"
-        grid.singleBeat -> "第 ${grid.previewBarAt(bar, position)} 拍"
-        else -> "第 ${grid.previewBarAt(bar, position)} 小节 · 第 ${grid.posInBar(beat) + 1} 拍"
-    }
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp)) {
-        val small = maxWidth < 248.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val style = if (small) MaterialTheme.typography.labelMedium else MaterialTheme.typography.titleMedium
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text(now, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(stamp(position), style = style)
-            }
-            Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
-                Text("全曲", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                Text(stamp(duration), style = style)
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun PreviewSlider(
-    value: Float, onValueChange: (Float) -> Unit, modifier: Modifier = Modifier,
-    valueRange: ClosedFloatingPointRange<Float>, onValueChangeFinished: (() -> Unit)? = null
-) {
-    val colors = MaterialTheme.colorScheme
-    val fraction = ((value - valueRange.start) / (valueRange.endInclusive - valueRange.start)).coerceIn(0f, 1f)
-    Slider(value, onValueChange, modifier.fillMaxWidth(), valueRange = valueRange,
-        onValueChangeFinished = onValueChangeFinished,
-        thumb = {
-            Box(Modifier.size(16.dp).background(colors.primary, CircleShape).colorEdge(colors.primary, CircleShape))
-        },
-        track = {
-            Canvas(Modifier.fillMaxWidth().height(8.dp)) {
-                val start = Offset(0f, center.y)
-                drawLine(colors.onSurface.copy(alpha = .2f), start, Offset(size.width, center.y), 4.dp.toPx(), StrokeCap.Round)
-                drawLine(colors.primary, start, Offset(size.width * fraction, center.y), 4.dp.toPx(), StrokeCap.Round)
-            }
-        })
 }

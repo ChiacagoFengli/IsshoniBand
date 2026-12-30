@@ -1,147 +1,126 @@
 package com.isshoniband.v2.ui
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.sync.Grid
 import kotlin.math.*
 
-private val stickHeights = floatArrayOf(68f, 12f, 21f, 31f, 37f, 39f)
-
-private fun stickHeight(distance: Float, boost: Float): Float {
-    val i = distance.toInt()
-    if (i >= stickHeights.lastIndex) return stickHeights.last()
-    val mix = (1f - cos((distance - i) * PI.toFloat())) / 2
-    val h = stickHeights[i] + if (i == 0) 8 * boost else 0f
-    return h + mix * (stickHeights[i + 1] - h)
-}
-
+// 圆点和小旗共用文件时间轴。只有滑杆可拖动，波形和标记没有横向手势。
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun BeatDock(
-    grid: Grid, peaks: FloatArray, offsetMs: Int, position: Long, end: Long,
-    playing: Boolean, height: Dp, onDragStart: () -> Unit, onPick: (Long) -> Unit
+internal fun PreviewTimeline(
+    grid: Grid, peaks: FloatArray, position: Long, duration: Long, bar: Int, height: Dp,
+    seek: (Long) -> Unit, finish: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
-    val ink = colors.primary
-    val marker = colors.secondary
-    val waveform = colors.legible(ink).copy(alpha = .53f)
-    val pick by rememberUpdatedState(onPick)
-    val dragStart by rememberUpdatedState(onDragStart)
-    BoxWithConstraints(Modifier.fillMaxWidth().height(height)) {
-        val half = visibleHalf(maxWidth.value)
-        val lens = remember(half) { BeatLens(half) }
-        var hover by remember(grid, half) { mutableStateOf<Int?>(null) }
-        // 播放时整段翻页。选拍期间固定当页，防止落点在抬手前跳到另一页。
-        val cursor = (position - grid.anchorUs) / grid.beatUs
-        val start = remember(grid) { previewPlan(grid).positionUs }
-        val page = if (position == start && !playing) 0L
-            else Math.floorDiv(cursor.roundToLong() + half, lens.count.toLong()) * lens.count
-        var heldPage by remember(grid, half) { mutableStateOf<Long?>(null) }
-        val window = heldPage ?: page
-        val focus by animateFloatAsState(
-            (hover ?: if (window == 0L) 0 else -lens.count).toFloat(), tween(95), label = "beat"
-        )
-        val zoom by animateFloatAsState(if (hover == null) 0f else 1f, tween(120), label = "zoom")
-        val columns = (maxWidth.value / 2f).roundToInt().coerceAtLeast(1)
-        val wave = remember(peaks, grid, window, offsetMs, columns, lens) {
-            projectWave(peaks, grid, offsetMs, window, lens, columns)
-        }
-        fun tickColor(i: Int): androidx.compose.ui.graphics.Color {
-            val time = grid.beatTimeUs(window + i)
-            return when {
-                time < -30_000_000.0 || time >= end -> colors.onSurface.copy(alpha = .14f)
-                i == focus.roundToInt() -> ink
-                grid.isDownbeat(window + i) -> marker
-                else -> colors.onSurfaceVariant.copy(alpha = .52f)
-            }
-        }
-
-        Column(Modifier.fillMaxSize()) {
-            // 波形没有手势处理器。即使从这里滑进下方拍尺，也不会改动定位。
-            Canvas(Modifier.fillMaxWidth().weight(.43f)) {
-                for (i in wave.indices) {
-                    val h = maxOf(1.dp.toPx(), wave[i] * center.y * .88f)
-                    val x = (i + .5f) * size.width / columns
-                    drawLine(waveform, Offset(x, center.y - h), Offset(x, center.y + h), 1.4.dp.toPx())
-                }
-                for (i in -half..half) {
-                    val x = lens.tick(i).toFloat() * size.width
-                    val color = tickColor(i).copy(alpha = if (i == focus.roundToInt()) .82f else .20f)
-                    drawLine(color, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
-                }
-                val playhead = lens.fraction(cursor - window).toFloat() * size.width
-                if (playhead in 0f..size.width) {
-                    drawLine(colors.onSurface, Offset(playhead, 0f), Offset(playhead, size.height), 2.dp.toPx())
-                    drawCircle(colors.onSurface, 3.dp.toPx(), Offset(playhead, size.height))
-                }
-            }
-            Spacer(Modifier.height(4.dp))
-            Canvas(Modifier.fillMaxWidth().weight(.57f)
-                .semantics { contentDescription = "拍尺，轻点或左右滑动选拍" }
-                .pointerInput(grid, lens, end, window) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown()
-                        fun index(x: Float) = lens.nearest(x.toDouble() / size.width.coerceAtLeast(1))
-                        val slop = viewConfiguration.touchSlop
-                        var dragging = false
-                        heldPage = window
-                        try {
-                            while (true) {
-                                val change = awaitPointerEvent().changes.singleOrNull() ?: break
-                                if (change.isConsumed || change.id != down.id) break
-                                if (!dragging) {
-                                    val delta = change.position - down.position
-                                    if (delta.getDistance() > slop) {
-                                        if (abs(delta.y) >= abs(delta.x)) break
-                                        dragging = true
-                                        dragStart()
-                                    }
-                                }
-                                val i = index(change.position.x)
-                                if (dragging) hover = i
-                                if (dragging || !change.pressed) change.consume()
-                                if (!change.pressed) {
-                                    val time = grid.beatTimeUs(window + i).roundToLong()
-                                    if (time in -30_000_000L until end) pick(time)
-                                    break
-                                }
-                            }
-                        } finally {
-                            hover = null
-                            heldPage = null
-                        }
+    val cursor = progressOnFile(position, duration)
+    val mark = progressOnFile(grid.anchorUs, duration)
+    val playColor = colors.legible(colors.primary)
+    val flagColor = colors.legible(colors.secondary)
+    val index = grid.previewIndex(position)
+    val currentBeat = grid.posInBar(index)
+    val currentBar = grid.previewBarAt(bar, position)
+    val before = index + grid.previewBeat - 1 + (bar - 1L) * grid.beatsPerBar < 0
+    val label = when {
+        before -> "乐谱开始前"
+        grid.singleBeat -> "第 $currentBar 拍"
+        else -> "第 $currentBar 小节 · 第 ${currentBeat + 1} 拍"
+    }
+    Row(Modifier.fillMaxWidth().padding(top = 5.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        @Composable fun RowScope.time(marked: Boolean) {
+            val tint = if (marked) flagColor else playColor
+            Column(Modifier.weight(1f), horizontalAlignment = if (marked) Alignment.End else Alignment.Start) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Canvas(Modifier.size(12.dp)) {
+                        if (marked) {
+                            drawLine(tint, Offset(1f, 0f), Offset(1f, size.height), 1.5.dp.toPx())
+                            drawRect(tint, size = size.copy(height = size.height * .57f))
+                        } else drawCircle(tint, radius = size.minDimension * .39f)
                     }
+                    Spacer(Modifier.width(5.dp))
+                    Text(if (marked) "标记位置" else "当前播放位置",
+                        style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                 }
-            ) {
-                for (i in -half..half) {
-                    val hot = i == focus.roundToInt()
-                    val x = lens.tick(i).toFloat() * size.width
-                    val h = stickHeight(abs(i - focus), zoom) / 76f * (center.y - 4.dp.toPx())
-                    val gap = abs(lens.tick(i) - lens.tick(if (i < 0) i + 1 else i - 1)).toFloat() * size.width
-                    val width = if (hot) min((5 + zoom * 2).dp.toPx(), gap * .85f)
-                        else min(3.dp.toPx(), gap * .46f)
-                    val color = tickColor(i)
-                    val from = Offset(x, center.y - h)
-                    val to = Offset(x, center.y + h)
-                    if ((color == ink || color == marker) && colors.needsEdge(color)) {
-                        drawLine(colors.outline, from, to, width + 1.5.dp.toPx(), StrokeCap.Round)
-                    }
-                    drawLine(color, from, to, width, StrokeCap.Round)
-                }
+                Text(stamp(if (marked) grid.anchorUs else position),
+                    style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
+        time(false)
+        time(true)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+        val columns = (maxWidth.value / 3.2f).roundToInt().coerceIn(1, 512)
+        val wave = remember(peaks, duration, columns) { projectWave(peaks, duration, columns) }
+        Canvas(Modifier.fillMaxWidth().height(height)) {
+            val dx = size.width / columns
+            val y = size.height * .56f
+            val maxY = size.height * .37f
+            val px = cursor * size.width
+            val mx = mark * size.width
+            val step = size.width * grid.beatUs / duration
+            // 只在拍线有可见间隔时绘制。长曲不叠出大片灰色底纹。
+            if (step >= 9.dp.toPx()) {
+                val n = grid.beatIndexAtOrAfter(0.0)
+                for (i in 0..ceil(size.width / step).toInt()) {
+                    val t = grid.beatTimeUs(n + i)
+                    if (t > duration) break
+                    val x = (size.width * t / duration).toFloat()
+                    drawLine(colors.onSurface.copy(alpha = if (grid.isDownbeat(n + i)) .19f else .08f),
+                        Offset(x, y - maxY), Offset(x, y + maxY), 1.dp.toPx())
+                }
+            }
+            wave.forEachIndexed { i, v ->
+                val x = (i + .5f) * dx
+                val peak = max(1.dp.toPx(), maxY * v)
+                drawLine(if (x <= px) colors.primary else colors.onSurface.copy(alpha = .24f),
+                    Offset(x, y - peak), Offset(x, y + peak), dx * .59f, StrokeCap.Round)
+            }
+            val base = size.height + 20.dp.toPx()
+            drawLine(playColor, Offset(px, 14.dp.toPx()), Offset(px, base), 1.6.dp.toPx())
+            val w = 13.dp.toPx() * if (mark > .92f) -1f else 1f
+            val h = 10.dp.toPx()
+            drawLine(colors.surface, Offset(mx, 0f), Offset(mx, size.height), 4.dp.toPx())
+            drawLine(flagColor, Offset(mx, 0f), Offset(mx, size.height), 2.dp.toPx())
+            drawPath(Path().apply {
+                moveTo(mx, 0f); lineTo(mx + w, 0f); lineTo(mx + .72f * w, h * .5f)
+                lineTo(mx + w, h); lineTo(mx, h); close()
+            }, flagColor)
+        }
+    }
+    Slider(cursor, { seek((duration * it.toDouble()).roundToLong().coerceIn(0, duration)) },
+        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "全曲进度" },
+        onValueChangeFinished = finish,
+        thumb = { Box(Modifier.size(16.dp).background(colors.primary, CircleShape).colorEdge(colors.primary, CircleShape)) },
+        track = {
+            Canvas(Modifier.fillMaxWidth().height(6.dp)) {
+                val start = Offset(0f, center.y)
+                drawLine(colors.onSurface.copy(alpha = .16f), start, Offset(size.width, center.y), 4.dp.toPx(), StrokeCap.Round)
+                drawLine(colors.primary, start, Offset(size.width * cursor, center.y), 4.dp.toPx(), StrokeCap.Round)
+            }
+        })
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (!before && !grid.singleBeat && grid.beatsPerBar <= 6) {
+            repeat(grid.beatsPerBar) { i ->
+                Box(Modifier.padding(end = 3.dp).size(if (i == currentBeat) 7.dp else 5.dp)
+                    .background(if (i == currentBeat) flagColor else colors.onSurface.copy(alpha = .22f), CircleShape))
+            }
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(label, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
+        Text("全长 ${stamp(duration)}", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
     }
 }

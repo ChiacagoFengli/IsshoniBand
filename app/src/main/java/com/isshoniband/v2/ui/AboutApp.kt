@@ -18,15 +18,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.isshoniband.v2.BuildConfig
 import com.isshoniband.v2.R
 import com.isshoniband.v2.update.PROJECT_URL
-import com.isshoniband.v2.update.UpdateViewModel
 
 @Composable
 internal fun AboutApp(onLicenses: () -> Unit, onDismiss: () -> Unit) {
-    val updates = viewModel<UpdateViewModel>().updates
     val help = remember { mutableStateOf(false) }
     if (help.value) {
         HelpManual { help.value = false }
@@ -50,8 +47,6 @@ internal fun AboutApp(onLicenses: () -> Unit, onDismiss: () -> Unit) {
         Panel {
             SettingRow("使用说明", onClick = { help.value = true })
             PanelDivider()
-            SettingRow("检查更新", onClick = updates::check)
-            PanelDivider()
             SettingRow("反馈问题", onClick = { open("$PROJECT_URL/issues") })
             PanelDivider()
             SettingRow("项目主页", value = "GitHub", onClick = { open(PROJECT_URL) })
@@ -59,7 +54,6 @@ internal fun AboutApp(onLicenses: () -> Unit, onDismiss: () -> Unit) {
             SettingRow("开源许可", onClick = onLicenses)
         }
     }
-    UpdatePrompt(updates, ::open)
 }
 
 @Composable

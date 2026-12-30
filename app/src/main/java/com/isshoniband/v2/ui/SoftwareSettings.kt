@@ -1,5 +1,10 @@
 package com.isshoniband.v2.ui
 
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.isshoniband.v2.update.UpdateViewModel
 import com.isshoniband.v2.BuildConfig
 import android.content.Context
 import android.content.SharedPreferences
@@ -114,8 +119,13 @@ internal fun SoftwareSettings(
     mode: Int, onAppearance: () -> Unit, onScreen: () -> Unit, onVideo: () -> Unit,
     onStorage: () -> Unit, onAbout: () -> Unit, onDismiss: () -> Unit
 ) {
+    val updates = viewModel<UpdateViewModel>().updates
+    val context = LocalContext.current
+    val browser = LocalUriHandler.current
     SettingsSheet("软件设置", onDismiss) {
         Panel {
+            SettingRow("检查更新", value = "v${BuildConfig.VERSION_NAME}", onClick = updates::check)
+            PanelDivider()
             SettingRow(
                 "外观", value = when (mode) {
                     Appearance.LIGHT -> "浅色"
@@ -143,7 +153,12 @@ internal fun SoftwareSettings(
         Panel(Modifier.padding(top = 16.dp)) {
             SettingRow("存储管理", onClick = onStorage)
             PanelDivider(16.dp)
-            SettingRow("关于一休尼帮多", value = "v${BuildConfig.VERSION_NAME}", onClick = onAbout)
+            SettingRow("关于一休尼帮多", onClick = onAbout)
+        }
+    }
+    UpdatePrompt(updates) { url ->
+        runCatching { browser.openUri(url) }.onFailure {
+            Toast.makeText(context, "无法打开链接，请检查浏览器。", Toast.LENGTH_SHORT).show()
         }
     }
 }
