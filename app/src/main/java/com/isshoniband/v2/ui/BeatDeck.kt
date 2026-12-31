@@ -57,37 +57,43 @@ import androidx.compose.ui.unit.sp
 import com.isshoniband.v2.sync.PlanState
 import com.isshoniband.v2.sync.RoomPlan
 import com.isshoniband.v2.sync.Session
+import com.isshoniband.v2.sync.beatAt
 import kotlin.math.ceil
 
-internal data class BeatReading(val active: Int, val caption: String)
+internal data class BeatReading(val active: Int, val caption: String, val count: Int = 4, val tempo: String = "")
 
 /** 和音频共用 Grid。首拍前可以已经有音乐，界面不显示负小节。 */
-internal fun readBeat(plan: RoomPlan, now: Double, timeMode: Boolean = false): BeatReading {
+internal fun readBeat(plan: RoomPlan, now: Double, timeMode: Boolean = false, showPosition: Boolean = false): BeatReading {
     val grid = plan.grid
-    val beat = grid.beatIndexAtOrBefore(now)
+    // 定位落在向下取整的微秒上。与进退拍及起播提示同一边界，音频仍按精确拍头调度。
+    val beat = if (plan.isPlaying) grid.beatIndexAtOrBefore(now) else grid.beatAt(now.toLong())
     val turn = if (plan.loop == null) 0L else plan.turnAt(com.isshoniband.v2.sync.Clock.nowUs().toDouble())
     val music = plan.nominalEntry(turn)
     val started = plan.isPlaying && now >= plan.turnStart(turn)
     val hits = started && plan.clickAllowed(grid.beatTimeUs(beat), turn)
     // 单拍只有一个灯，亮一小段再熄灭，下一拍才能看出跳动。
-    val lit = !grid.singleBeat || now - grid.beatTimeUs(beat) < minOf(105_000.0, grid.beatUs * .5)
+    val count = grid.countAt(beat)
+    val lit = count != 1 || now - grid.beatTimeUs(beat) < minOf(105_000.0, 30e6 / grid.speedAt(beat))
     val active = if (hits && lit) grid.posInBar(beat) else -1
     val caption = when {
-        plan.state == PlanState.STOPPED -> "已停止"
-        plan.state == PlanState.PAUSED -> if (timeMode) "已暂停 · ${fmtTime(now.coerceAtLeast(0.0))}" else "已暂停"
-        !started -> "准备起拍"
-        !grid.active -> "节拍器已关"
-        now < music || (hits && beat < 0 && grid.totalCountInBeats > 0 && plan.loop == null) -> {
+        !showPosition && plan.state == PlanState.STOPPED -> "已停止"
+        !showPosition && plan.state == PlanState.PAUSED -> if (timeMode) "已暂停 · ${fmtTime(now.coerceAtLeast(0.0))}" else "已暂停"
+        plan.isPlaying && !started -> "准备起拍"
+        !grid.active && !showPosition -> "节拍器已关"
+        started && (now < music || (hits && beat < 0 && grid.totalCountInBeats > 0 && plan.loop == null)) -> {
             val entry = if (now < music) music else grid.anchorUs
-            val left = ceil((entry - now - 1.0) / grid.beatUs).toInt().coerceAtLeast(1)
+            val left = ceil(grid.fractionalBeat(entry.toDouble()) - grid.fractionalBeat(now + 1.0)).toInt().coerceAtLeast(1)
             "预备 · $left 拍"
         }
         timeMode -> "练习 · ${fmtTime(now.coerceAtLeast(0.0))}"
         beat < 0 -> "前奏"
-        grid.singleBeat -> "第 ${beat + 1} 拍"
-        else -> "第 ${beat / grid.beatsPerBar.coerceAtLeast(1) + 1} 小节"
+        grid.singleBeat && grid.changes.isEmpty() -> "第 ${beat + 1} 拍"
+        showPosition -> "第 ${grid.barOf(beat)} 小节 · 第 ${grid.posInBar(beat) + 1} 拍"
+        else -> "第 ${grid.barOf(beat)} 小节"
     }
-    return BeatReading(active, caption)
+    val tempo = if (grid.changes.isEmpty()) grid.tempoLabel
+        else java.lang.String.format(java.util.Locale.US, "%.2f", grid.speedAt(beat)).removeSuffix(".00")
+    return BeatReading(active, caption, count, tempo)
 }
 
 @Composable
@@ -153,14 +159,14 @@ internal fun BeatDeck(
                 if (pinned || landscape) caption()
                 if (pinned) Spacer(Modifier.weight(0.6f))
                 TempoRow(
-                    bpm = plan.grid.tempoLabel, active = plan.grid.active, single = plan.grid.singleBeat,
+                    bpm = reading.tempo, active = plan.grid.active, single = reading.count == 1,
                     accentEnabled = accentEnabled, onToggle = onToggleAccent, compact = compact
                 )
                 if (pinned) Spacer(Modifier.weight(1f)) else Spacer(Modifier.height(14.dp))
                 BeatPads(
-                    count = plan.grid.beatsPerBar.coerceIn(1, 12),
+                    count = reading.count.coerceIn(1, 12),
                     active = reading.active,
-                    accentEnabled = !plan.grid.singleBeat && plan.grid.active && accentEnabled,
+                    accentEnabled = reading.count > 1 && plan.grid.active && accentEnabled,
                     maxDiameter = maxPadDiameter
                 )
                 if (pinned) Spacer(Modifier.weight(1.5f)) else Spacer(Modifier.height(16.dp))
@@ -177,7 +183,9 @@ internal fun BeatDeck(
 @Composable
 private fun TempoRow(bpm: String, active: Boolean, single: Boolean, accentEnabled: Boolean, onToggle: () -> Unit, compact: Boolean) {
     val colors = MaterialTheme.colorScheme
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
+    // 速度位数、单拍与重音开关切换时，保持拍灯和下方菜单原位。
+    BoxWithConstraints(Modifier.fillMaxWidth().heightIn(min = if (compact) 48.dp else 70.dp),
+        contentAlignment = Alignment.CenterStart) {
         val density = LocalDensity.current
         val minimumWidth = if (bpm.length > 3) 300.dp else 244.dp
         val shortLabel = maxWidth < minimumWidth * density.fontScale.coerceAtLeast(1f)
@@ -263,13 +271,14 @@ internal fun BeatPads(count: Int, active: Int, accentEnabled: Boolean, maxDiamet
     val firstNumber = colors.legible(colors.secondary, colors.surfaceVariant)
     val description = if (count == 1) "单拍" else if (active >= 0) "第 ${active + 1} 拍，共 $count 拍" else "每小节 $count 拍"
     BoxWithConstraints(
-        modifier = Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = description },
+        modifier = Modifier.fillMaxWidth().height(maxDiameter * 1.22f)
+            .clearAndSetSemantics { contentDescription = description },
         contentAlignment = Alignment.Center
     ) {
         // 一行放不下可读的两位数字时，按顺序分两行。每行的拍点同样大，尾行居中。
         val rows = beatPadRowCount(count, maxWidth.value, maxDiameter.value)
         val columns = (count + rows - 1) / rows
-        val cell = minOf(maxWidth / columns, maxDiameter * 1.26f / rows)
+        val cell = minOf(maxWidth / columns, maxDiameter * 1.26f / rows, maxHeight / rows)
         val diameter = cell * 0.79f
         val digit = with(LocalDensity.current) { (diameter * if (count > 9) 0.38f else 0.45f).toSp() }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {

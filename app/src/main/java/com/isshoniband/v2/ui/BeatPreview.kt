@@ -82,7 +82,7 @@ internal fun BeatPreview(
         return first.copy(second = SecondPoint(last.fileUs, last.bar, last.beat))
     }
     val pair = combined(point)
-    val audition = grid.copy(previewRate = pair.timing(grid, followCenti).rate)
+    val audition = grid.copy(previewRate = pair.timing(grid, followCenti).rate).previewAt(bar)
     var position by remember { mutableLongStateOf(original.fileUs) }
     var playing by remember { mutableStateOf(false) }
     var clicks by remember { mutableStateOf(true) }
@@ -114,7 +114,7 @@ internal fun BeatPreview(
     }
     fun audibleGrid(): Grid {
         val current = combined(ScorePoint(grid.anchorUs, bar, selectedBeat))
-        return grid.copy(previewRate = current.timing(grid, followCenti).rate)
+        return grid.copy(previewRate = current.timing(grid, followCenti).rate).previewAt(bar)
     }
     fun live(value: Grid, strike: Boolean = false) {
         scan?.detecting = false
@@ -233,7 +233,7 @@ internal fun BeatPreview(
         if (!canEditTempo && initial.copy(anchorUs = grid.anchorUs, previewBeat = point.beatIn(initial)) != grid) {
             park(position)
             changeBeats(initial.beatsPerBar)
-            grid = initial.copy(anchorUs = grid.anchorUs, previewBeat = selectedBeat.coerceIn(1, initial.beatsPerBar))
+            grid = initial.copy(anchorUs = grid.anchorUs, previewBeat = selectedBeat.coerceIn(1, initial.countAt(initial.firstOf(bar.toLong()))))
             barHints = emptyMap()
             suggestion = null
             tempos = emptyList()
@@ -383,7 +383,7 @@ internal fun BeatPreview(
                                 if (decoderFailed) Notice("音轨解码中断，请重新打开试听定位。", error = true)
                                 if (issue != null) {
                                     Notice("试听音频输出失败，请重试。", error = true)
-                                    TextButton({ audio.retry() }, colors = textActionColors()) { Text("恢复试听输出") }
+                                    ActionPill({ audio.retry() }) { Text("恢复试听输出") }
                                 }
                                 if (duration > 0) {
                                     Panel(Modifier.padding(top = 8.dp), inset = 8.dp) {
@@ -408,7 +408,7 @@ internal fun BeatPreview(
                                     }
                                 }
                                 val detect: @Composable () -> Unit = {
-                                    TextButton(onClick = {
+                                    ActionPill(onClick = {
                                         if (detecting) {
                                             scan?.detecting = false
                                             status = "已取消识别"
@@ -421,7 +421,7 @@ internal fun BeatPreview(
                                             status = ""
                                             scan = Scan(true)
                                         }
-                                    }, enabled = other == null, colors = textActionColors()) {
+                                    }, enabled = other == null) {
                                         Text(if (detecting) "取消识别 $progress%" else "识别节拍")
                                     }
                                 }
@@ -453,7 +453,7 @@ internal fun BeatPreview(
                                 val meterHint = suggestedMeter(barHints, grid.tempoCenti())
                                 if (canEditTempo && other == null && meterHint != null &&
                                     meterHint != grid.beatsPerBar && !grid.singleBeat) {
-                                    TextButton({ changeBeats(meterHint) }, colors = textActionColors()) {
+                                    ActionPill({ changeBeats(meterHint) }) {
                                         Text("试试每小节 $meterHint 拍")
                                     }
                                 }
@@ -461,13 +461,13 @@ internal fun BeatPreview(
                                 if (hint != null && other == null && hint.timeUs in 0L until duration &&
                                     (grid.anchorUs != hint.timeUs || grid.previewBeat != 1 || grid.autoBpmCenti != hint.bpmCenti)) {
                                     val head = grid.withAutoTempo(hint.bpmCenti).copy(anchorUs = hint.timeUs, previewBeat = 1)
-                                    TextButton({
+                                    ActionPill({
                                         selectedBeat = 1
                                         fineOrigin = null
                                         live(head)
                                         play(head.anchorUs)
                                         status = "正在试听建议首拍，点「应用」才会保存。"
-                                    }, colors = textActionColors()) {
+                                    }) {
                                         Text("试听建议首拍 · ${head.tempoLabel} BPM · ${stamp(head.anchorUs)}")
                                     }
                                 }
@@ -478,17 +478,17 @@ internal fun BeatPreview(
                                         if (suggestion == null) options.indexOf(grid.autoBpmCenti ?: -1) else -1,
                                         enabled = duration > 0) { index -> auditionTempo(options[index]) }
                                 } else suggestion?.let { candidate ->
-                                    TextButton({
+                                    ActionPill({
                                         fineOrigin = null
                                         live(candidate)
                                         play(candidate.anchorUs)
                                         status = "正在试听候选拍点，点「应用」才会保存。"
-                                    }, enabled = duration > 0, colors = textActionColors()) {
+                                    }, enabled = duration > 0) {
                                         Text(if (canEditTempo) "试听 ${candidate.tempoLabel} BPM" else "试听候选拍点")
                                     }
                                 }
                                 if (duration > 0) {
-                                    if (other != null) SupportingText("按当前 BPM 对拍。移除第二点后可重新识别或调整速度。")
+                                    if (other != null) SupportingText("不建议两点之间包含变拍。移除第二点后可重新识别或调整速度。")
                                     if (canEditTempo && other == null) TempoButtons(grid, ::adjustTempo,
                                         onPress = { scan?.detecting = false }) {
                                         live(grid.stepTempo(it))
@@ -503,12 +503,10 @@ internal fun BeatPreview(
                                         ScoreCoordinatePanel(point, grid, duration,
                                             onEdit = { scan?.detecting = false }, onChange = ::relocate)
                                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            TextButton({ moveMark(audition.beatTimeUs(-1).roundToLong()) },
-                                                enabled = grid.anchorUs > (if (editingSecond) 0L else -30_000_000L),
-                                                colors = textActionColors()) { Text("标记前移一拍") }
-                                            TextButton({ moveMark(audition.beatTimeUs(1).roundToLong()) },
-                                                enabled = audition.beatTimeUs(1) < duration,
-                                                colors = textActionColors()) { Text("标记后移一拍") }
+                                            ActionPill({ moveMark(audition.beatTimeUs(-1).roundToLong()) },
+                                                enabled = grid.anchorUs > (if (editingSecond) 0L else -30_000_000L)) { Text("标记前移一拍") }
+                                            ActionPill({ moveMark(audition.beatTimeUs(1).roundToLong()) },
+                                                enabled = audition.beatTimeUs(1) < duration) { Text("标记后移一拍") }
                                         }
                                         if (other != null) {
                                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -518,13 +516,13 @@ internal fun BeatPreview(
                                                         if ((it == 1) != editingSecond) switchPoint()
                                                     }
                                                 }
-                                                TextButton({
+                                                ActionPill({
                                                     val first = if (editingSecond) other!! else point
                                                     other = null
                                                     editingSecond = false
                                                     fineOrigin = null
                                                     relocate(first)
-                                                }, colors = textActionColors()) { Text("移除第二点") }
+                                                }, danger = true) { Text("移除第二点") }
                                             }
                                             if (correctionIssue == null) {
                                                 SupportingText("正在调第${if (editingSecond) "二" else "一"}点 · 本机 ${speedLabel(audition.previewRate)}")
@@ -545,22 +543,22 @@ internal fun BeatPreview(
                                                 val at = mark.exactUs(initial)
                                                 val us = original.timing(initial, followCenti).at(at.toDouble()).roundToLong()
                                                 PreviewPill(mark.name.ifBlank { stamp(at) }, { moveMark(us) },
-                                                    enabled = us in 0L until duration)
+                                                    enabled = mark.issue(initial) == null && us in 0L until duration)
                                             }
                                         }
                                     }
                                 }
-                                if (duration > 0 && !tempoOnly) TextButton({
+                                if (duration > 0 && !tempoOnly) ActionPill({
                                     other = null
                                     editingSecond = false
                                     fineOrigin = null
                                     relocate(ScorePoint())
                                     reset = true
                                     status = "已回到默认起点，点「应用」保存。"
-                                }, colors = textActionColors()) { Text("恢复默认定位") }
+                                }) { Text("恢复默认定位") }
                                 Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                                SupportingText("仅本机试听。变速歌曲建议提前把节拍声混入音轨。")
+                                SupportingText("仅本机试听。变速曲可在曲目标签中设置变速，分轨已含拍声时可关闭节拍器。")
                             }
                             val inner = Modifier.padding(bottom = 10.dp)
                             if (sizing.split) {
@@ -646,7 +644,7 @@ private fun FineControls(
         Column {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("标记微调  $total ms", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                TextButton(undo, enabled = origin != null && origin != at, colors = textActionColors(),
+                ActionPill(undo, enabled = origin != null && origin != at,
                     contentPadding = PaddingValues(horizontal = 5.dp)) { Text("撤销微调") }
             }
             Row(Modifier.fillMaxWidth()) {
@@ -654,7 +652,7 @@ private fun FineControls(
                 if (!narrow) group(listOf(1, 10, 50))
             }
             if (narrow) Row(Modifier.fillMaxWidth()) { group(listOf(1, 10, 50)) }
-            if (restore != null) TextButton(restore, colors = textActionColors()) { Text("恢复识别结果") }
+            if (restore != null) ActionPill(restore) { Text("恢复识别结果") }
         }
     }
 }

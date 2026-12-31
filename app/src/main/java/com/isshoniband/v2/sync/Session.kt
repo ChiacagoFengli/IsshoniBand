@@ -70,6 +70,7 @@ data class SessionState(
     val personal: Boolean = false,
     val shares: List<ShareListing> = emptyList(),
     val transferring: Boolean = false,
+    val pendingReview: List<MemberInfo> = emptyList(),
     val exchangeStatus: String = ""
 ) {
     /** 房间时间轴长度：所有人分轨结束位置里最晚的那个 */
@@ -129,6 +130,7 @@ object Session {
     @Volatile private var lastEndUs = 0L
     @Volatile private var lastLocated = false
     @Volatile private var lastReview = false
+    @Volatile private var editingCues = false
 
     fun init(context: Context) {
         if (appContext == null) {
@@ -226,7 +228,7 @@ object Session {
                     else if (peer != null && peer === client) peer.send(msg)
                 }
             }
-        }, reload = { library -> songs?.reload(library) })
+        }, reload = { library -> songs?.reload(library); refreshLanes() })
     }
 
     internal fun recordSource(file: File, grid: Grid, point: ScorePoint?) {
@@ -292,6 +294,11 @@ object Session {
                     }
 
                     MsgType.TRACK -> newHost.updateTrack(fromId, msg)
+                    MsgType.RESYNC -> {
+                        val b = _state.value.bookmarks
+                        newHost.sendTo(fromId, Msg(MsgType.BOOKMARKS, from = "host", bookmarks = b))
+                        newHost.sendTo(fromId, Msg(MsgType.PLAN, from = "host", songId = b.songId, plan = _plan.value))
+                    }
                     MsgType.SONG_OFFER -> scope?.launch(Dispatchers.Main.immediate) {
                         if (host === newHost) exchange?.receiveDirectory(msg, newHost, fromId)
                     }
@@ -464,6 +471,7 @@ object Session {
     fun startRoomAudio(context: Context) {
         if (_controller.value == null && _state.value.role != Role.NONE) {
             _controller.value = RoomController(context.applicationContext).also { it.start() }
+            refreshLanes()
             reportOutputLead()
         }
     }
@@ -499,6 +507,7 @@ object Session {
         lastEndUs = 0L
         lastLocated = false
         lastReview = false
+        editingCues = false
         setPlan(RoomPlan())
         _state.update { SessionState(selfName = it.selfName,
             screen = if (stayOnJoin) SessionState.SCREEN_JOIN else SessionState.SCREEN_HOME) }
@@ -515,6 +524,7 @@ object Session {
         val server = host
         val before = book.snapshot
         book.edit()
+        refreshLanes()
         val next = book.snapshot
         if (next === before) return
         if (before.changedSong(next)) exchange?.clear() else exchange?.withdraw(true)
@@ -647,6 +657,46 @@ object Session {
         editSongs { saveWithPart(name, _plan.value.grid, ctrl.trackFile?.name.orEmpty()) }
         if (_state.value.bookmarks.presetName == name) ctrl.onSongSaved(name)
     }
+    private fun personalBook(): HostSongBook? {
+        val ctrl = _controller.value ?: return null
+        return songs ?: PresetStore(appContext ?: return null).previewBook(ctrl.trackFile?.name ?: ("/member/" + _state.value.bookmarks.songId), ctrl.cueSong)
+    }
+
+    internal fun refreshLanes() {
+        val ctrl = _controller.value ?: return
+        ctrl.applyLanes(personalBook()?.lanes.orEmpty(), _plan.value.grid)
+    }
+
+    internal fun setLanes(next: List<CueLane>): Boolean {
+        val book = personalBook() ?: return false
+        if (runCatching { next.validateLanes(next.map { it.media }.toSet()) }.isFailure) return false
+        val media = next.map { it.media }.filter { it.isNotEmpty() }
+        // 个人提示的媒体关联不属于公共编排。不要改书签修订号、广播或重置排练。
+        book.includeParts(media, localOnly = true)
+        if (book.lanes != next) {
+            exchange?.withdraw(true)
+            exchange?.withdraw(false)
+        }
+        book.setLanes(next)
+        refreshLanes()
+        return true
+    }
+
+    internal fun copyRoomArrangement(): String {
+        val ctrl = _controller.value ?: return ""
+        if (songs != null || _plan.value.isPlaying) return ""
+        val store = PresetStore(appContext ?: return "")
+        val copy = store.previewBook("")
+        val room = _state.value.bookmarks
+        copy.newSong(room.presetName.ifEmpty { "房间编排" }, "", _plan.value.grid)
+        copy.replaceLabels(room.items.singleFunctionMarks(), _plan.value.grid)
+        copy.includeParts(listOfNotNull(ctrl.trackFile?.name) + ctrl.cueLanes.map { it.media })
+        copy.setLanes(ctrl.cueLanes)
+        ctrl.cueSong = copy.snapshot.presetName
+        refreshLanes()
+        return ctrl.cueSong
+    }
+
     fun deleteSong(name: String) = editSongs { delete(name) }
 
     // 每次点击都用最新书签列表和主机时钟，连续点击不依赖上一帧的界面快照。
@@ -667,12 +717,72 @@ object Session {
     internal fun editBookmark(draft: BookmarkDraft, name: String, positionMs: Long, bar: Int?, beat: Int?) =
         editSongs { edit(draft, name, positionMs, bar, beat) }
 
-    internal fun deleteBookmark(draft: BookmarkDraft) = editSongs { remove(draft) }
+    internal fun newLabel(): BookmarkDraft = _state.value.bookmarks.capture(_plan.value, hostNowUs()).copy(creating = true)
+
+    internal fun saveLabel(draft: BookmarkDraft, mark: SongBookmark?): String? {
+        val book = _state.value.bookmarks
+        if (!isHost() || draft.revision != book.revision) return "标签已更新，请重新打开"
+        if (mark != null && (mark.id != draft.mark.id || (mark.meterChange != null && mark.tempoChange != null)))
+            return "每个标签只能选一种功能"
+        val old = book.items.find { it.id == draft.mark.id }
+        if (draft.creating && old != null) return "标签已存在，请重新打开"
+        if (draft.creating && book.items.size >= BookmarkCountLimit) return "标签数量已达上限"
+        if (!draft.creating && old == null) return "找不到原标签"
+        val marks = book.items.filterNot { it.id == draft.mark.id } + listOfNotNull(mark)
+        val current = _plan.value
+        val g = current.grid.withArrangement(marks)
+        if (current.isPlaying && g != current.grid) return "请暂停后再调整编排"
+        editSongs { replaceLabels(marks, g) }
+        if (g != current.grid) {
+            publish(current.copy(grid = g, epoch = epochCounter.incrementAndGet(), loop = null))
+            refreshPractice()
+        }
+        return null
+    }
+
+    internal fun deleteBookmark(draft: BookmarkDraft) = saveLabel(draft, null)
+
+    /** 只把曲目标签随房间广播。音频和屏幕文字永远由本机保存。 */
+    internal fun moveLabel(draft: BookmarkDraft, row: CueRow?, song: SongBookmark?, cue: Cue?): String? {
+        val book = _state.value.bookmarks
+        val ctrl = _controller.value ?: return "请重新打开标签"
+        if (!isHost() || ctrl.loading || draft.revision != book.revision || draft.creating ||
+            _plan.value.isPlaying) return "请暂停后重新打开标签"
+        val current = _plan.value
+        val lanes = ctrl.cueLanes
+        val media = ctrl.trackFile?.name.orEmpty()
+        val marks: List<SongBookmark>
+        val next: List<CueLane>
+        if (row == null) {
+            if (song != null || cue == null || !cue.singleFunction() || draft.mark !in book.items ||
+                cue.mark.id != draft.mark.id) return "原标签已变化"
+            marks = book.items.filterNot { it.id == draft.mark.id }
+            val ids = lanes.firstOrNull { it.enabled && it.media == media }?.cues.orEmpty().map { it.mark.id }
+            next = lanes.withPersonalCue(media, cue.copy(mark = cue.mark.uniqueAgainst(ids)))
+        } else {
+            if (song == null || cue != null || song.id != row.cue.mark.id ||
+                (song.meterChange != null && song.tempoChange != null)) return "标签内容无效"
+            if (book.items.size >= BookmarkCountLimit) return "曲目标签数量已达上限"
+            marks = book.items + song.uniqueAgainst(book.items.map { it.id })
+            next = lanes.editCue(row, null, media) ?: return "原音轨标签已变化"
+        }
+        val g = current.grid.withArrangement(marks)
+        var saved = false
+        editSongs { saved = moveLabel(book, lanes, marks, next, g) }
+        if (!saved) return "未转换，请检查标签数量、语音容量和当前分轨"
+        exchange?.withdraw(false)
+        if (g != current.grid) {
+            publish(current.copy(grid = g, epoch = epochCounter.incrementAndGet(), loop = null))
+            refreshPractice()
+        }
+        return null
+    }
 
     fun jumpToBookmark(id: String): String? {
         if (!isHost()) return null
         val mark = songs?.snapshot?.items?.find { it.id == id } ?: return null
         val state = _state.value
+        mark.issue(_plan.value.grid)?.let { return it }
         val point = mark.exactUs(_plan.value.grid)
         if (!point.insideSong(state.roomEndUs)) return "书签已超出当前分轨范围。"
         if (state.practice != null && point !in state.practice) return "请先关闭循环练习，再跳到区间外。"
@@ -736,10 +846,46 @@ object Session {
     }
 
     @Synchronized
-    fun play() {
+    fun play() = requestPlay(false)
+
+    fun resolveReview(proceed: Boolean, quiet: Boolean) {
+        val pending = _state.value.pendingReview
+        _state.update { it.copy(pendingReview = emptyList()) }
+        if (!proceed || pending.isEmpty()) return
+        if (quiet) appContext?.getSharedPreferences("arrangement", 0)?.edit()
+            ?.putLong("ignoreUntil", System.currentTimeMillis() + 86_400_000L)?.apply()
+        requestPlay(true)
+    }
+
+    @Synchronized private fun requestPlay(confirmed: Boolean) {
         if (!isHost() || _controller.value?.loading == true) return
         val cur = _plan.value
         val state = _state.value
+        val problem = cur.grid.arrangement?.errors?.values?.firstOrNull()
+        fun notice(text: String) { _controller.value?.errorText = text }
+        if (problem != null) return notice("编排未能播放 · $problem")
+        val members = host?.membersSnapshot() ?: state.members
+        val waiting = members.filter { it.id != "host" && (!it.ready || it.appliedEpoch != cur.epoch) }
+        if (waiting.isNotEmpty()) {
+            val server = host
+            netScope?.launch {
+                val b = _state.value.bookmarks
+                for (member in waiting) {
+                    server?.sendTo(member.id, Msg(MsgType.BOOKMARKS, from = "host", bookmarks = b))
+                    server?.sendTo(member.id, Msg(MsgType.PLAN, from = "host", plan = _plan.value, songId = b.songId))
+                }
+            }
+            return notice("正在同步 " + waiting.joinToString("、") { it.name } + " 的编排和时钟，请稍后再开始")
+        }
+        val invalid = members.map {
+            if (it.id == "host") it.copy(trackName = lastTrackName, review = lastReview) else it
+        }.filter { it.review && it.trackName.isNotBlank() }
+        val until = appContext?.getSharedPreferences("arrangement", 0)?.getLong("ignoreUntil", 0L) ?: 0L
+        if (!confirmed && invalid.isNotEmpty() && until <= System.currentTimeMillis()) {
+            _state.update { it.copy(pendingReview = invalid) }
+            return
+        }
+        if (_controller.value?.errorText?.startsWith("正在同步 ") == true) notice("")
         val scoreEnded = state.personal && _controller.value?.loaded == false && state.roomEndUs > 0L &&
             cur.positionUs >= state.roomEndUs && state.practice == null
         if (!cur.isPlaying) startFrom(if (scoreEnded) 0L else cur.positionUs, direct = false)
@@ -816,7 +962,7 @@ object Session {
         val cur = _plan.value
         if (cur.isPlaying) return
         val personal = _state.value.personal
-        val g = (if (personal) grid.forPractice() else grid).copy(
+        val g = (if (personal) grid.forPractice() else grid).withArrangement(_state.value.bookmarks.items).copy(
             anchorUs = 0L, previewBeat = 1, previewRate = 1.0,
             autoBpmCenti = grid.autoBpmCenti?.takeIf { it in 3000..32500 },
             bpm = grid.bpm.coerceIn(RoomBpmRange),
@@ -824,15 +970,19 @@ object Session {
             countInBars = grid.countInBars.coerceIn(0, 8),
             countInBeats = grid.countInBeats?.coerceIn(CountInBeatRange)
         )
-        if (cur.grid == g) return
+        if (cur.grid == g) {
+            // Reopening a different song with identical tempo still requires a plan for its new ID.
+            if (host != null) publish(cur.copy(epoch = epochCounter.incrementAndGet()))
+            return
+        }
         val ctrl = _controller.value
         val currentVideo = ctrl?.trackFile?.takeIf { ctrl.hasVideo && songs?.isDraftFor(it.name) == true }
         if (ctrl != null && currentVideo != null && cur.grid.beatsPerBar != g.beatsPerBar) {
             ctrl.preserveVideoMeter(currentVideo, g)
         }
-        val next = cur.copy(epoch = epochCounter.incrementAndGet(), grid = g, loop = null)
+        editSongs { applyPreview(g, personal) }
+        val next = _plan.value.copy(epoch = epochCounter.incrementAndGet(), grid = g.withArrangement(_state.value.bookmarks.items), loop = null)
         publish(next)
-        editSongs { applyPreview(next.grid, personal) }
         refreshPractice()
     }
 
@@ -860,8 +1010,9 @@ object Session {
         _plan.value = p
         _controller.value?.onRoomPlan(p)
         _state.update { it.copy(playingEndUs = if (p.isPlaying) it.roomEndUs else 0L) }
-        if (before.effectiveBpm != p.grid.effectiveBpm || before.beatsPerBar != p.grid.beatsPerBar) {
+        if (before.effectiveBpm != p.grid.effectiveBpm || before.beatsPerBar != p.grid.beatsPerBar || before.changes != p.grid.changes) {
             _controller.value?.updateTiming(p.grid)
+            _controller.value?.let { it.applyLanes(it.cueLanes, p.grid) }
         }
         val rehearsing = p.isPlaying
         if (isRehearsing != rehearsing) {
@@ -898,12 +1049,24 @@ object Session {
 
     @Volatile private var reportedLeadMs = -1
 
+    /** 沿用分轨状态上报。重连后的第一份上报也带上编辑状态，不改 ready 或计划。 */
+    internal fun reportCueEditing(owner: RoomController, active: Boolean) {
+        if (_controller.value !== owner || leaving || editingCues == active || _state.value.personal) return
+        editingCues = active
+        if (isHost()) {
+            val server = host ?: return
+            netScope?.launch { if (host === server) server.updateHostEditing(active) }
+        } else sendTrackInfo()
+    }
+
     private fun sendTrackInfo() {
         val link = client ?: return
         if (acceptNextBook || leaving) return
         val lead = localLeadMs()
         reportedLeadMs = lead
         val msg = Msg(type = MsgType.TRACK, from = "client", trackName = lastTrackName, endUs = lastEndUs,
+            appliedEpoch = if (acceptNextPlan) -1 else _plan.value.epoch,
+            editingCues = editingCues,
             ready = clockSync.ready, located = lastLocated, review = lastReview, songId = _state.value.bookmarks.songId, outputLeadMs = lead)
         netScope?.launch { if (client === link && !leaving) link.send(msg) }
     }
@@ -965,6 +1128,7 @@ object Session {
                 val accepted = previous.receive(next, first)
                 if (!first && accepted === previous) return
                 val switched = previous.changedSong(accepted)
+                if (switched) _controller.value?.cueSong = ""
                 if (switched) {
                     exchange?.clear()
                     val ctrl = _controller.value
@@ -976,10 +1140,16 @@ object Session {
                 _state.update { st ->
                     if (switched) st.copy(bookmarks = accepted, playingEndUs = 0,
                         shares = emptyList(), exchangeStatus = "",
-                        members = st.members.map { it.copy(endUs = 0, trackName = "", located = false, review = false) })
+                        members = st.members.map { it.copy(endUs = 0, trackName = "", located = false,
+                            review = false, editingCues = false) })
                     else st.copy(bookmarks = accepted)
                 }
+                if (switched) _controller.value?.applyLanes(emptyList(), _plan.value.grid)
                 acceptNextBook = false
+                if (switched || (first && _plan.value.isPlaying)) {
+                    acceptNextPlan = true
+                    setPlan(RoomPlan(epoch = _plan.value.epoch))
+                }
                 if (first || switched) sendTrackInfo()
             }
 
@@ -1003,11 +1173,19 @@ object Session {
 
             MsgType.PLAN -> {
                 val p = msg.plan ?: return
-                if (acceptNextBook || msg.songId != _state.value.bookmarks.songId) return
+                if (!acceptNextPlan && p.epoch < _plan.value.epoch) return
+                val book = _state.value.bookmarks
+                if (acceptNextBook || msg.songId != book.songId ||
+                    p.grid.withArrangement(book.items).changes != p.grid.changes) {
+                    val link = client
+                    netScope?.launch { link?.send(Msg(MsgType.RESYNC)) }
+                    return
+                }
                 // 只接受更新的计划，迟到的旧消息直接忽略
                 if (acceptNextPlan || p.epoch >= _plan.value.epoch) {
                     acceptNextPlan = false
-                    setPlan(p)
+                    setPlan(if (p.grid.arrangement?.errors?.isNotEmpty() == true) p.copy(state = PlanState.PAUSED) else p)
+                    sendTrackInfo()
                     if (p.isPlaying && msg.endUs > 0) _state.update { it.copy(playingEndUs = maxOf(it.roomEndUs, msg.endUs)) }
                     Log.i(TAG, "收到计划 epoch=${p.epoch} ${p.state} pos=${p.positionUs}us")
                 }

@@ -1,4 +1,5 @@
 package com.isshoniband.v2.ui
+import com.isshoniband.v2.sync.issue
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -63,7 +64,7 @@ internal fun gpPanel(
                     } else if (r.host) Session.stepBy(step, forward)?.let(r.notify)
                 }
             }, change, room, stepGrid = if (rescue) map?.grid ?: plan.grid else plan.grid,
-            trackStartUs = if (map == null) 0.0 else -map.offset * plan.grid.beatUs,
+            trackStartUs = if (map == null) 0.0 else plan.grid.durationToBeat(-map.offset),
             kind = kind, ready = ready, scoreInfo = detail)
         return ScorePanel(playback, roomMarks)
     }
@@ -80,6 +81,7 @@ internal fun gpPanel(
     }
     val projected = remember(state?.bookmarks, plan.grid, map, r.aligned) {
         if (!r.aligned) emptyList() else state?.bookmarks?.items.orEmpty().mapNotNull {
+            if (it.issue(plan.grid) != null) return@mapNotNull null
             val us = map.projected(it, plan.grid)
             if (us in 0L..end) ProjectedMark(it, us) else null
         }.sortedBy { it.fileUs }
@@ -98,7 +100,10 @@ internal fun gpPanel(
         r::move, change, room, mode = video.mode, grid = grid, diff = video.diff,
         trackStartUs = video.timing?.scoreAt(0L) ?: 0.0, kind = kind, ready = ready, scoreInfo = detail)
     local.draft?.let { request ->
-        BookmarkEditor(request, grid, end, localSave = { local.finish(request, it) }) { local.draft = null }
+        BookmarkEditor(request, grid, end, scoreOnly = true, save = {
+            local.finish(request.draft, it.mark)
+            true
+        }) { local.draft = null }
     }
     return ScorePanel(playback) { ScoreMarkList(local, grid, end, projected, video.following) { r.seekFile(it) } }
 }

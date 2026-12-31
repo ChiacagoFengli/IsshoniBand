@@ -22,7 +22,7 @@ data class ShareListing(
                 (address.contains(':') || address.count { it == '.' } == 3))
         data.checked()
         require(data.tracks.all { it.sha256 != null })
-        require(song || (data.tracks.isNotEmpty() && data.song.bookmarks.isEmpty() && data.loop.isEmpty()))
+        require(song || ((data.tracks.isNotEmpty() || data.song.lanes.isNotEmpty()) && data.song.bookmarks.isEmpty() && data.loop.isEmpty()))
         this
     }.getOrNull()
 
@@ -31,7 +31,9 @@ data class ShareListing(
     internal fun subset(indices: List<Int>): SongPackage {
         require(indices == indices.distinct().sorted() && indices.all { it in data.tracks.indices })
         val selected = data.chosen?.let { indices.indexOf(it).takeIf { i -> i >= 0 } }
-        return data.copy(tracks = indices.map { data.tracks[it] }, chosen = selected).checked()
+        val files = indices.map { data.tracks[it] }
+        val lanes = data.song.lanes.filter { lane -> lane.media.isEmpty() || files.any { it.name == lane.media } }
+        return data.copy(song = data.song.copy(lanes = lanes), tracks = files, chosen = selected).checked()
     }
 
     internal fun request(index: Int) = (if (song) SONG_REQUEST else FILE_REQUEST) + token + "/" + index

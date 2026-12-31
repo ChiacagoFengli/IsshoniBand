@@ -24,8 +24,8 @@ internal fun ScoreCoordinatePanel(
 ) {
     var editing by remember { mutableStateOf(false) }
     val open = { onEdit(); editing = true }
-    val beat = point.beatIn(grid)
-    val meter = grid.beatsPerBar.coerceAtLeast(1)
+    val beat = point.beat
+    val meter = grid.countAt(grid.firstOf(point.bar.toLong()))
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val wide = maxWidth >= 184.dp + (94 + 10 * point.bar.toString().length).dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         val barField: @Composable (Modifier) -> Unit = { modifier ->
@@ -50,9 +50,9 @@ internal fun ScoreCoordinatePanel(
             beatField(Modifier.fillMaxWidth())
         }
     }
-    if (point.beat > meter) SupportingText("当前每小节只有 $meter 拍，暂按第 $meter 拍播放。")
+    if (point.beat > meter) SupportingText("当前每小节只有 $meter 拍，请重新指定拍位。")
     if (editing) {
-        CoordinateEditor(point, meter, duration, { editing = false }) {
+        CoordinateEditor(point, grid, duration, { editing = false }) {
             editing = false
             onChange(it)
         }
@@ -68,8 +68,8 @@ private fun CoordinateStepper(
         Row(verticalAlignment = Alignment.CenterVertically) {
             @Composable fun step(delta: Int) {
                 val label = if (delta < 0) "减少" else "增加"
-                val enabled = value + delta in 1..max
-                Box(Modifier.size(42.dp).clickable(enabled = enabled, role = Role.Button) { update(value + delta) }
+                val enabled = value + delta in 1..max || (value > max && delta < 0)
+                Box(Modifier.size(42.dp).clickable(enabled = enabled, role = Role.Button) { update((value + delta).coerceIn(1,max)) }
                     .semantics { contentDescription = "${label}一$unit" }, contentAlignment = Alignment.Center) {
                     Text(if (delta < 0) "−" else "+", style = MaterialTheme.typography.titleMedium,
                         color = if (enabled) colors.legible(colors.primary, colors.surfaceVariant)
@@ -80,8 +80,11 @@ private fun CoordinateStepper(
             Box(Modifier.weight(1f).heightIn(min = 42.dp)
                 .clickable(role = Role.Button, onClickLabel = "输入时间、小节和拍数", onClick = edit),
                 contentAlignment = Alignment.Center) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("$value $unit", style = MaterialTheme.typography.labelLarge,
                     color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                EditHint()
+                }
             }
             step(1)
         }
@@ -90,15 +93,16 @@ private fun CoordinateStepper(
 
 @Composable
 private fun CoordinateEditor(
-    point: ScorePoint, meter: Int, duration: Long, cancel: () -> Unit, confirm: (ScorePoint) -> Unit
+    point: ScorePoint, grid: Grid, duration: Long, cancel: () -> Unit, confirm: (ScorePoint) -> Unit
 ) {
     val original = remember { BookmarkTimeInput.from((point.fileUs / 1000).coerceAtLeast(0L)) }
     var time by remember { mutableStateOf(original) }
     var timeEdited by remember { mutableStateOf(false) }
     var barText by remember { mutableStateOf(point.bar.toString()) }
-    var beatText by remember { mutableStateOf(point.beat.coerceIn(1, meter).toString()) }
+    var beatText by remember { mutableStateOf(point.beat.toString()) }
     val bar = barText.toIntOrNull()?.takeIf { it > 0 }
-    val beat = beatText.toIntOrNull()?.takeIf { it in 1..meter }
+    val meter = grid.countAt(grid.firstOf((bar ?: point.bar).toLong()))
+    val beat = if (meter == 1) 1 else beatText.toIntOrNull()?.takeIf { it in 1..meter }
     val fileUs = if (!timeEdited) point.fileUs else time.toMillisOrNull()?.times(1000)
     val error = when {
         fileUs == null -> "请填完整时间，秒数应小于 60"

@@ -29,7 +29,7 @@ class Discovery(context: Context, private val kind: String = SERVICE_TYPE) {
             if (owner.isNotBlank()) setAttribute("owner", RoomNames.label(owner))
             this.port = port
             setAttribute("app", APP_VERSION)
-            setAttribute("ver", PROTOCOL_VERSION.toString())
+            setAttribute("ver", (if (kind == TRANSFER_TYPE) TRANSFER_VERSION else PROTOCOL_VERSION).toString())
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) {}

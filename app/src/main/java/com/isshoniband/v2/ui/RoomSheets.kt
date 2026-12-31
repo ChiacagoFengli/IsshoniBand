@@ -104,13 +104,12 @@ internal fun SongSheet(
                     ) { Session.setGrid(Session.plan.value.grid.copy(countInBars = bars[it], countInBeats = null)) }
                     Row(Modifier.fillMaxWidth()) {
                         for (step in listOf(-1, 1)) {
-                            androidx.compose.material3.TextButton(
+                            ActionPill(
                                 onClick = {
                                     val current = Session.plan.value.grid
                                     Session.setGrid(current.withCountInBeats(current.totalCountInBeats + step))
                                 },
-                                enabled = !locked && (beats + step) in CountInBeatRange,
-                                colors = textActionColors(), modifier = Modifier.weight(1f)
+                                enabled = !locked && (beats + step) in CountInBeatRange, modifier = Modifier.weight(1f)
                             ) { Text(if (step < 0) "−1 拍" else "+1 拍") }
                         }
                     }
@@ -125,8 +124,8 @@ internal fun SongSheet(
                 enabled = !locked, modifier = Modifier.fillMaxWidth()
             ) { Text(if (currentTrack.isBlank()) "选参考音轨识别节拍" else "乐谱定位与节拍识别") }
             if (currentTrack.isNotBlank()) {
-                androidx.compose.material3.TextButton(
-                    onClick = onReference, enabled = !locked, colors = textActionColors(), modifier = Modifier.fillMaxWidth()
+                ActionPill(
+                    onClick = onReference, enabled = !locked, modifier = Modifier.fillMaxWidth()
                 ) { Text("其他参考音轨") }
             }
             SupportingText(if (currentTrack.isBlank()) "用完整混音或鼓轨确定歌曲速度。" else "参考音轨 · $currentTrack")

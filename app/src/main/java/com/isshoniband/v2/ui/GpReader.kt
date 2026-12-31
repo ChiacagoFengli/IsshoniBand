@@ -211,7 +211,7 @@ private fun GpPage(r: GpReading) {
                     CircularProgressIndicator()
                     Text("正在排版…")
                 } else Text(r.failure)
-                TextButton(onClick = { r.desk.showing = null }) { Text(if (r.failure.isEmpty()) "取消" else "返回") }
+                ActionPill(onClick = { r.desk.showing = null }) { Text(if (r.failure.isEmpty()) "取消" else "返回") }
             }
         }
     }

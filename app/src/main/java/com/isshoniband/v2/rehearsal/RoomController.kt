@@ -21,6 +21,7 @@ import com.isshoniband.v2.audio.RehearsalPlayer
 import com.isshoniband.v2.prefs.LocalPrefs
 import com.isshoniband.v2.sync.BackStep
 import com.isshoniband.v2.sync.VideoMode
+import com.isshoniband.v2.sync.PlanState
 import com.isshoniband.v2.sync.VideoAudio
 import com.isshoniband.v2.sync.IndependentVideo
 import com.isshoniband.v2.sync.Clock
@@ -56,6 +57,30 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
     // ---------- 分轨 ----------
     private val imports = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var loadId = 0
+    private val mediaDir = File(context.applicationContext.filesDir, "tracks")
+    // 草稿只驻留在本次房间，按歌曲和分轨隔离，退出工作区不随页面销毁。
+    internal val cueDrafts = CueDrafts()
+    internal fun openStudio(initial: com.isshoniband.v2.sync.CueRow?) =
+        CueStudio(this, mediaDir, imports, initial)
+    internal var cueLanes by mutableStateOf<List<com.isshoniband.v2.sync.CueLane>>(emptyList())
+        private set
+    internal var cueSong by mutableStateOf("")
+    private var cueGrid: Grid? = null
+    private var cueJob: kotlinx.coroutines.Job? = null
+    internal fun applyLanes(next: List<com.isshoniband.v2.sync.CueLane>, grid: Grid) {
+        if (next == cueLanes && grid == cueGrid) return
+        cueJob?.cancel()
+        cueGrid = grid
+        cueLanes = next
+        player.cueSheet = com.isshoniband.v2.audio.CueSheet.empty
+        if (next.isEmpty()) return
+        cueJob = imports.launch {
+            val sheet = withContext(Dispatchers.IO) {
+                runCatching { com.isshoniband.v2.audio.CueSheet.read(mediaDir, next, grid) }.getOrNull()
+            }
+            if (sheet == null) errorText = "读取提示语音失败" else player.cueSheet = sheet
+        }
+    }
     var loading by mutableStateOf(false)
         private set
     var trackFile by mutableStateOf<File?>(null)
@@ -95,6 +120,8 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         private set
     val scorePoint get() = (savedPoint ?: ScorePoint()).inGrid(plan().grid)
     var trackTiming by mutableStateOf(com.isshoniband.v2.sync.TrackTiming())
+        private set
+    var invalidPosition by mutableStateOf(false)
         private set
     var musicVolume by mutableIntStateOf(prefs.audioVolume)
         private set
@@ -138,6 +165,10 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
     private var endVideoJob: Job? = null
     fun independentPlan(): RoomPlan? = localVideo.value?.plan
     override fun videoAudio(): VideoAudio? = localVideo.value?.audio
+    internal fun cueMoment(): com.isshoniband.v2.sync.CueMoment {
+        val now = Clock.nowUs().toDouble()
+        return com.isshoniband.v2.sync.cueMoment(plan(), videoAudio(), trackTiming, now, now - offsetUs())
+    }
     internal fun currentFilePosition(video: IndependentVideo) = video.head(Clock.nowUs(), plan(), offsetUs())
     internal fun onRoomPlan(room: RoomPlan) {
         watchGpEnd(room)
@@ -196,7 +227,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
     /** 画面步进只发布一次本机状态。主机在这里也不能提交房间跳转。 */
     internal fun rescueVideo(step: BackStep, forward: Boolean): String? {
         val room = plan()
-        if (!room.isPlaying || !ready() || loading) return "等待房间起拍"
+        if (!ready() || loading) return "等待房间起拍"
         if (Session.state.value.practice != null || room.loop != null) return "请先关闭循环练习"
         val file = trackFile ?: return "视频还没准备好"
         if (!hasVideo || trackDurationUs <= 0L) return "视频还没准备好"
@@ -210,7 +241,11 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         val now = Clock.nowUs()
         val offset = offsetUs()
         val local = IndependentVideo.detach(room, now - offset, trackTiming, trackDurationUs, source, savedPoint)
-        val moved = local.rescue(step, forward, now, room, offset) ?: return "这一步超出视频范围"
+        val moved = if (room.state == PlanState.STOPPED) {
+            val waiting = local.switchTo(VideoMode.BEAT, now, room, offset, fromSync = true)!!
+            waiting.move(step, forward, now, 0, room, offset).takeIf { it !== waiting }
+        } else local.rescue(step, forward, now, room, offset)
+        if (moved == null) return "这一步超出视频范围"
         publishVideo(moved)
         return null
     }
@@ -252,7 +287,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         if (current.playing || current.grid.beatsPerBar == beats) return
         val file = trackFile ?: return
         val source = store.setVideoMeter(file, current.grid, beats)
-        val grid = videoFileGrid(source, savedPoint, plan().grid)
+        val grid = videoFileGrid(source, savedPoint, plan().grid, trackTiming)
         publishVideo(current.copy(plan = current.plan.copy(grid = grid)).roomChanged(plan()))
     }
 
@@ -275,6 +310,8 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     /** 释放要等线程退出（最多约 1 秒），放后台做，不卡界面 */
     fun release() {
+        player.monitor = null
+        cueDrafts.clear()
         linkVideo()
         imports.cancel()
         loadId++
@@ -288,7 +325,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     private fun applyAll() {
         player.audioOffsetMs = audioOffsetMs
-        player.musicGain = Gain.linear(musicVolume, musicGainDb, trackMuted)
+        player.musicGain = Gain.linear(musicVolume, musicGainDb, trackMuted || invalidPosition)
         // 节拍器静音只压音量，震动照样按拍走
         player.accentEnabled = accentEnabled
         haptics.accentEnabled = accentEnabled
@@ -336,6 +373,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
                 pending = null
                 trackFile = file
                 mediaSong = song
+                Session.refreshLanes()
                 fileName = file.name
                 loaded = true
                 trackDurationUs = source.durationUs
@@ -393,6 +431,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         loadId++
         loading = false
         trackFile = null
+        Session.refreshLanes()
         mediaSong = ""
         hasVideo = false
         videoMuted = false
@@ -428,6 +467,15 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
         val point = scorePoint
         trackTiming = point.timing(grid, followCenti)
         player.trackTiming = trackTiming
+        invalidPosition = savedPoint?.correctionError(grid) != null
+        if (invalidPosition && independentPlan() != null) linkVideo()
+        val current = localVideo.value
+        val file = trackFile
+        if (current != null && file != null) {
+            val next = videoFileGrid(store.videoSource(file, grid), savedPoint, grid, trackTiming)
+            publishVideo(current.copy(plan = current.plan.copy(grid = next), strict = trackTiming).roomChanged(plan()))
+        }
+        applyAll()
         reportTrack(grid)
     }
 
@@ -461,7 +509,7 @@ class RoomController(context: Context) : RehearsalPlayer.TimeBase {
 
     private fun reportTrack(grid: Grid = plan().grid) {
         if (gpGrid != (grid.effectiveBpm to grid.beatsPerBar)) gpEndUs = 0L
-        val endUs = if (loaded) trackTiming.endUs(trackDurationUs)
+        val endUs = if (loaded && !invalidPosition) trackTiming.endUs(trackDurationUs)
             else if (Session.state.value.personal) gpEndUs else 0L
         watchGpEnd(plan())
         val review = savedPoint?.correctionError(grid) != null

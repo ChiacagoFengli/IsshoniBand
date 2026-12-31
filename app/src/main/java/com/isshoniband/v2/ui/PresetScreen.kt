@@ -1,4 +1,5 @@
 package com.isshoniband.v2.ui
+import com.isshoniband.v2.sync.arrangementLabel
 
 import android.content.Context
 import androidx.compose.foundation.background
@@ -43,7 +44,7 @@ import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.prefs.TrackPreset
 import java.util.Locale
 
-internal fun TrackPreset.summary() = grid().let { "${it.tempoLabel} BPM · ${it.meterLabel} · ${it.countInLabel}" } +
+internal fun TrackPreset.summary() = grid().let { "${it.arrangementLabel} · ${it.countInLabel}" } +
     if (bookmarks.isEmpty()) "" else " · ${bookmarks.size} 个书签"
 
 internal fun DevicePreset.summary() = "延迟 $audioOffsetMs ms · 震动补偿 ${signedMs(hapticOffsetMs)}"

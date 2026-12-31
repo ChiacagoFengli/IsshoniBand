@@ -46,7 +46,7 @@ internal fun ScoreGroup(
     val density = remember(base, factor, small) {
         Density(base.density * factor, base.fontScale.coerceIn(.95f, 1.1f) * small.coerceAtLeast(.9f))
     }
-    Box(modifier.clip(RoundedCornerShape(18.dp * factor))
+    Box(modifier.videoArea(group).clip(RoundedCornerShape(18.dp * factor))
         .background(ScoreInk.copy(alpha = .52f + .42f * alpha)), contentAlignment = Alignment.Center) {
         CompositionLocalProvider(LocalDensity provides density) {
             Box(Modifier.fillMaxSize().alpha(.86f + .14f * alpha), contentAlignment = Alignment.Center) {
@@ -54,7 +54,11 @@ internal fun ScoreGroup(
                     ControlGroup.PULSE -> RoomPulse(player.room)
                     ControlGroup.MODE -> VideoModeSwitch(player.mode, { touched(); player.changeMode(it) },
                         Modifier.fillMaxWidth().padding(horizontal = 3.dp), darkDeck = true, shortScale = small)
-                    ControlGroup.KEYS -> TransportKeys(player, playing, touched, split, small)
+                    ControlGroup.KEYS -> if (player.isGp) TransportKeys(player, playing, touched, split, small)
+                    else BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        TransportKeys(player, playing, touched, split = false, iconScale = small,
+                            stepWidth = videoKeyWidth(maxWidth.value).dp)
+                    }
                     ControlGroup.TIME -> ScoreTime(player, playing)
                     ControlGroup.ACTIONS -> Row(verticalAlignment = Alignment.CenterVertically) {
                         ScoreKey(Key.Marks, enabled = marks != null, iconScale = small) { touched(); marks?.invoke() }
@@ -71,30 +75,36 @@ private fun RoomPulse(room: ScoreRoom) {
     val plan = room.plan
     val grid = plan.grid
     val beat by remember(plan, room.clock) {
-        derivedStateOf { readBeat(plan, room.clock.doubleValue) }
+        derivedStateOf(structuralEqualityPolicy()) { readBeat(plan, room.clock.doubleValue) }
     }
     val color = MaterialTheme.colorScheme.primary
     val accent = if (contrast(color, ScoreInk) >= 4.5f) color else lerp(color, Color.White, .62f)
     Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp).semantics {
-        contentDescription = "房间节拍器 ${grid.tempoLabel} BPM，${beat.caption}"
+        contentDescription = "房间节拍器 ${beat.tempo} BPM，${beat.caption}"
     }, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             Text("房间", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            Text("${grid.tempoLabel} BPM", color = Color.White, fontSize = 11.sp)
+            Text("${beat.tempo} BPM", color = Color.White, fontSize = 11.sp)
             Text(beat.caption, color = Color.White, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Row(Modifier.fillMaxWidth().height(12.dp), horizontalArrangement = Arrangement.spacedBy(3.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            repeat(grid.beatsPerBar.coerceIn(1, 12)) { i ->
-                val lit = beat.active == i
-                val strong = grid.isDownbeat(i.toLong()) && room.accent
-                val lamp = when {
-                    lit && strong -> Color.White
-                    lit -> accent
-                    else -> Color.White.copy(alpha = if (strong) .42f else .2f)
-                }
-                Box(Modifier.weight(1f).height(if (lit) 11.dp else 5.dp).background(lamp, CircleShape))
+        BeatLampRow(beat, room.accent, accent, Color.White, Color.White)
+    }
+}
+
+/** 灯数和亮度随编排变化，外层高度始终固定。分栏与全屏均使用房间时钟。 */
+@Composable
+internal fun BeatLampRow(beat: BeatReading, accent: Boolean, light: Color, downbeat: Color, idle: Color) {
+    Row(Modifier.fillMaxWidth().height(12.dp), horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        repeat(beat.count.coerceIn(1, 12)) { i ->
+            val lit = beat.active == i
+            val strong = beat.count > 1 && i == 0 && accent
+            val lamp = when {
+                lit && strong -> downbeat
+                lit -> light
+                else -> idle.copy(alpha = if (strong) .42f else .2f)
             }
+            Box(Modifier.weight(1f).height(if (lit) 11.dp else 5.dp).background(lamp, CircleShape))
         }
     }
 }
@@ -113,7 +123,7 @@ private fun ScoreTime(player: ScorePlayback, playing: Boolean) {
             when {
                 player.mode == VideoMode.BEAT -> alignmentLabel(player.diff, player.kind.title)
                 player.mode == VideoMode.FREE -> player.scoreInfo?.invoke() ?: "自由播放"
-                !playing && player.canControl ->
+                !playing && (!player.isGp || player.canControl) ->
                     startHint(player.grid, player.seek.preview ?: player.position.doubleValue.toLong(), player.practice)
                 else -> player.scoreInfo?.invoke() ?: scoreLabel(player.grid, player.position.doubleValue.toLong())
             }
@@ -154,7 +164,7 @@ private fun ScoreStatus(player: ScorePlayback, modifier: Modifier) {
     if (retry == null && status == null && entry == null) return
     val action = if (retry == null) Modifier else Modifier.clickable(role = Role.Button, onClick = retry)
     val font = with(LocalDensity.current) { (12.dp * fontScale.coerceIn(1f, 1.1f)).toSp() }
-    Column(modifier.clip(RoundedCornerShape(14.dp)).background(ScoreInk.copy(alpha = .93f)).then(action)
+    Column(modifier.videoArea(VideoArea.NOTICE).clip(RoundedCornerShape(14.dp)).background(ScoreInk.copy(alpha = .93f)).then(action)
         .padding(horizontal = 5.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
         val label = if (retry != null) "本机无声 · 点此重试" else status
@@ -173,7 +183,17 @@ internal fun ScoreOverlay(
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val prefs = SoftwarePrefs.layout(maxWidth >= maxHeight)
-        val geometry = remember(maxWidth, maxHeight, prefs) { safeControls(maxWidth.value, maxHeight.value, prefs) }
+        val showTeam = !player.isGp && player.room.host && player.room.team != null
+        val reserve = if (showTeam) RoomStripSpace.dp else 0.dp
+        val geometry = remember(maxWidth, maxHeight, prefs, reserve, player.isGp) {
+            safeControls(maxWidth.value, (maxHeight - reserve).value.coerceAtLeast(1f), prefs, video = !player.isGp)
+        }
+        if (buttons && showTeam) {
+            val strip = geometry.roomStrip()
+            Box(Modifier.controlBox(strip.box)) {
+                VideoRoomStrip(player.room, strip, touched)
+            }
+        }
         val visible = remember(buttons, prefs.showPulse, player.standalone) {
             ControlGroup.entries.filterTo(linkedSetOf()) { group ->
                 when (group) {
@@ -183,6 +203,7 @@ internal fun ScoreOverlay(
                 }
             }
         }
+        Box(Modifier.fillMaxSize().padding(top = reserve)) {
         if (geometry.valid) {
             for (group in visible) key(group) {
                 ScoreGroup(group, geometry.layout[group], geometry.split, player, playing, touched, open, marks,
@@ -190,7 +211,8 @@ internal fun ScoreOverlay(
             }
             val notice = remember(geometry, visible) { geometry.notice(visible) }
             ScoreStatus(player, if (notice != null) Modifier.controlBox(notice)
-                else Modifier.align(Alignment.TopEnd).widthIn(max = 230.dp).height(52.dp))
+                else Modifier.align(Alignment.TopEnd).padding(top = if (ControlGroup.PULSE in visible) 52.dp else 0.dp)
+                    .widthIn(max = 230.dp).height(52.dp))
         } else {
             // 极窄分屏保留所有操作，允许滚动，不把按键压在相邻控件之下。
             Column(Modifier.align(Alignment.BottomCenter).verticalScroll(rememberScrollState()),
@@ -204,6 +226,7 @@ internal fun ScoreOverlay(
                     }
                 }
             }
+        }
         }
     }
 }

@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.sync.BackStep
@@ -43,7 +44,8 @@ import com.isshoniband.v2.sync.VideoMode
 internal class ScoreRoom(
     val plan: RoomPlan, val clock: DoubleState, val display: DoubleState,
     val host: Boolean, val personal: Boolean, val accent: Boolean,
-    val status: String? = null, val retryAudio: (() -> Unit)? = null
+    val status: String? = null, val retryAudio: (() -> Unit)? = null,
+    val team: VideoTeamActions? = null
 ) {
     val name get() = when {
         personal -> "个人"
@@ -70,12 +72,14 @@ internal class ScorePlayback(
     val localTitle get() = "本机" + kind.title
     val independent get() = mode != VideoMode.SYNC
     val following get() = mode == VideoMode.BEAT && diff != null
-    val rescue get() = ready && !independent && room.plan.isPlaying && practice == null
-    val canStep get() = ready && (rescue && (isGp || endUs > 0) || endUs > 0 && canControl &&
+    val rescue get() = ready && !independent && (!isGp || room.plan.isPlaying) && practice == null
+    val canStep get() = if (!isGp) ready && (independent || rescue) && endUs > 0
+        else ready && (rescue || endUs > 0 && canControl &&
         (independent || !room.plan.isPlaying || practice != null))
-    val canToggle get() = ready && canControl && !following && (mode != VideoMode.BEAT || room.plan.isPlaying)
+    val showLocalPlay get() = mode == VideoMode.FREE || mode == VideoMode.BEAT && !following
+    val canToggle get() = ready && canControl && (isGp || showLocalPlay) && !following && (mode != VideoMode.BEAT || room.plan.isPlaying)
     val scope get() = when {
-        independent -> localTitle
+        !isGp || independent -> localTitle
         rescue -> room.name + " · 移拍仅本机"
         else -> room.name
     }
@@ -92,18 +96,19 @@ internal fun startHint(grid: Grid, positionUs: Long, practice: PracticeLoop?): S
     val k = grid.beatAt(target)
     val where = when {
         practice != null && target == practice.startUs -> "A 点"
-        grid.singleBeat -> "第 ${k + 1} 拍"
-        else -> "第 ${k / grid.beatsPerBar + 1} 小节"
+        grid.singleBeat && grid.changes.isEmpty() -> "第 ${k + 1} 拍"
+        else -> "第 ${grid.barOf(k)} 小节"
     }
-    return if (grid.totalCountInBeats == 0) "从${where}开始" else "预备 ${grid.totalCountInBeats} 拍 · ${where}进"
+    val beats = if (grid.arrangement == null) grid.totalCountInBeats else
+        (grid.beatIndexAtOrAfter(target.toDouble()) - grid.beatIndexAtOrAfter(grid.countInStartUs(target).toDouble())).toInt()
+    return if (beats == 0) "从${where}开始" else "预备 $beats 拍 · ${where}进"
 }
 
 internal fun scoreLabel(grid: Grid, positionUs: Long): String {
     val k = grid.beatAt(positionUs)
     if (k < 0) return "−${-k} 拍"
-    if (grid.singleBeat) return "第 ${k + 1} 拍"
-    val count = grid.beatsPerBar
-    return "${k / count + 1} 小节 · ${k % count + 1} 拍"
+    if (grid.singleBeat && grid.changes.isEmpty()) return "第 ${k + 1} 拍"
+    return "${grid.barOf(k)} 小节 · ${grid.posInBar(k) + 1} 拍"
 }
 
 private val Deck = Color(0xDF161821)
@@ -121,7 +126,7 @@ internal fun VideoModeSwitch(
         val font = with(LocalDensity.current) {
             (if (short) 12.dp * shortScale.coerceAtLeast(.9f) else 14.dp * fontScale.coerceIn(1f, 1.3f)).toSp()
         }
-        Row(Modifier.fillMaxWidth().height(48.dp).clip(CircleShape).background(base)
+        Row(Modifier.fillMaxWidth().height(48.dp).videoArea(VideoArea.MODE).clip(CircleShape).background(base)
             .selectableGroup()) {
             for (option in VideoMode.entries) {
                 val active = option == mode
@@ -141,7 +146,7 @@ internal fun VideoModeSwitch(
 
 @Composable
 internal fun ScoreTransport(player: ScorePlayback, playing: Boolean, expand: () -> Unit) {
-    ScoreDeck(player, playing, expand)
+    if (player.isGp) ScoreDeck(player, playing, expand) else VideoDock(player, playing, expand)
 }
 
 internal fun alignmentLabel(diff: Long?, title: String = "视频"): String = when {
@@ -152,7 +157,7 @@ internal fun alignmentLabel(diff: Long?, title: String = "视频"): String = whe
 }
 
 @Composable
-private fun ClockReadout(player: ScorePlayback, modifier: Modifier) {
+internal fun ClockReadout(player: ScorePlayback, modifier: Modifier, singleLine: Boolean = false) {
     val time by remember(player) {
         derivedStateOf {
             val now = player.seek.preview?.toDouble() ?: player.position.doubleValue
@@ -163,14 +168,20 @@ private fun ClockReadout(player: ScorePlayback, modifier: Modifier) {
     val detail by remember(player) {
         derivedStateOf {
             if (player.mode == VideoMode.BEAT) alignmentLabel(player.diff, player.kind.title)
-            else if (player.rescue) player.scope
+            else if (player.isGp && player.rescue) player.scope
             else if (player.independent) player.scoreInfo?.invoke() ?: (player.localTitle + " · 自由")
-            else if (player.canControl && !player.room.plan.isPlaying)
+            else if ((!player.isGp || player.canControl) && !player.room.plan.isPlaying)
                 startHint(player.grid, player.seek.preview ?: player.position.doubleValue.toLong(), player.practice)
             else player.scoreInfo?.invoke() ?: scoreLabel(player.grid, player.seek.preview ?: player.position.doubleValue.toLong())
         }
     }
     val font = with(LocalDensity.current) { 12.dp.toSp() }
+    if (singleLine) {
+        Text("$time    ·    $detail", modifier, color = Color.White,
+            fontSize = font, lineHeight = font * 1.3f, fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center, overflow = TextOverflow.Ellipsis, maxLines = 1)
+        return
+    }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Text(time, color = Color.White, fontSize = font, lineHeight = font * 1.35f,
             fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -190,7 +201,7 @@ internal fun ScoreRail(player: ScorePlayback, modifier: Modifier) {
 internal fun ScorePlayback.canSeek(playing: Boolean) = ready && endUs > 0 && when (mode) {
     VideoMode.FREE -> true
     VideoMode.BEAT -> false
-    VideoMode.SYNC -> canControl && !playing
+    VideoMode.SYNC -> isGp && canControl && !playing
 }
 
 /** 分栏时的紧凑控制。全屏使用同一套模式、时间和步进控件。 */
@@ -240,29 +251,38 @@ private fun ScoreDeck(player: ScorePlayback, playing: Boolean, open: () -> Unit)
 }
 
 internal enum class Key(val title: String) {
-    Marks("书签"), Play("播放"), Pause("暂停"), Expand("全屏"), Shrink("退出全屏")
+    Marks("书签"), Play("播放"), Pause("暂停"), Expand("全屏"), Shrink("退出全屏"), Rewind("回到开头")
 }
 
 @Composable
 internal fun TransportKeys(
-    player: ScorePlayback, playing: Boolean, touched: () -> Unit, split: Boolean, iconScale: Float = 1f
+    player: ScorePlayback, playing: Boolean, touched: () -> Unit, split: Boolean, iconScale: Float = 1f,
+    stepWidth: Dp = 48.dp, playInHeader: Boolean = false
 ) {
     val move: (BackStep, Boolean) -> Unit = { step, direction -> touched(); player.move(step, direction) }
-    val scope = if (player.rescue || player.independent) player.localTitle else player.room.name
+    val scope = if (!player.isGp || player.rescue || player.independent) player.localTitle else player.room.name
     val steps: @Composable (Boolean, Boolean?) -> Unit = { forward, large ->
-        StepGroup(player.stepGrid, forward, move, Color.White, 48.dp, player.canStep, large, scope, iconScale)
+        StepGroup(player.stepGrid, forward, move, Color.White, stepWidth, player.canStep, large, scope, iconScale)
     }
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         if (split) Row { steps(false, true); steps(true, true) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             steps(false, if (split) false else null)
-            if (player.following || (!player.independent && !player.canControl)) {
+            if (!player.isGp && playInHeader) {
+                // 窄分栏把本机播放放在信息行，六个步进键仍在同一行。
+            } else if (!player.isGp && !player.showLocalPlay) {
+                // 与上方房间播放键共轴。进场和切换模式都不改变拍键位置。
+                Box(Modifier.size(stepWidth, 48.dp), contentAlignment = Alignment.Center) {
+                    val font = with(LocalDensity.current) { 11.dp.toSp() }
+                    Text("本机", color = Color.White.copy(alpha = .78f), fontSize = font, lineHeight = font * 1.25f)
+                }
+            } else if (player.following || (!player.independent && !player.canControl)) {
                 Box(Modifier.size(48.dp).semantics { contentDescription = player.toggleLabel },
                     contentAlignment = Alignment.Center) {
                     Text("跟随", color = Color.White.copy(alpha = .82f), style = MaterialTheme.typography.labelMedium)
                 }
             } else {
-                ScoreKey(if (playing) Key.Pause else Key.Play, player.toggleLabel,
+                ScoreKey(if (playing) Key.Pause else Key.Play, player.toggleLabel, width = stepWidth,
                     enabled = player.canToggle, iconScale = iconScale) { touched(); player.toggle() }
             }
             steps(true, if (split) false else null)
@@ -278,12 +298,14 @@ internal fun StepKeys(grid: Grid, forward: Boolean, move: (BackStep, Boolean) ->
 @Composable
 internal fun StepGroup(
     grid: Grid, forward: Boolean, move: (BackStep, Boolean) -> Unit, color: Color,
-    width: Dp, enabled: Boolean, large: Boolean? = null, scope: String = "", iconScale: Float = 1f
+    width: Dp, enabled: Boolean, large: Boolean? = null, scope: String = "", iconScale: Float = 1f,
+    includeFour: Boolean = true
 ) {
     val ink = if (enabled) color else color.copy(alpha = .4f)
     val steps = if (forward) BackStep.entries else BackStep.entries.asReversed()
     Row {
         for (step in steps) {
+            if (!includeFour && step == BackStep.FOUR_BARS) continue
             if (large != null && (step != BackStep.BEAT) != large) continue
             if (step == BackStep.BAR && grid.singleBeat) continue
             val label = when (step) {
@@ -295,7 +317,7 @@ internal fun StepGroup(
             Box(Modifier.width(width).height(48.dp).clip(CircleShape).semantics { contentDescription = title }
                 .clickable(enabled = enabled, role = Role.Button) { move(step, forward) },
                 contentAlignment = Alignment.Center) {
-                Canvas(Modifier.size(32.dp * iconScale.coerceAtLeast(.86f))) {
+                Canvas(Modifier.size(minOf(32.dp * iconScale.coerceAtLeast(.86f), (width - 2.dp).coerceAtLeast(1.dp)))) {
                     scale(if (forward) -1f else 1f, 1f) {
                         val u = size.width / 34
                         val pen = 1.7f * u
@@ -306,7 +328,7 @@ internal fun StepGroup(
                         drawLine(ink, tip, Offset(11.2f*u, 5.85f*u), pen, StrokeCap.Round)
                     }
                 }
-                val font = with(LocalDensity.current) { 11.dp.toSp() }
+                val font = with(LocalDensity.current) { minOf(11.dp, width / 2.65f).toSp() }
                 Text(label, color = ink, fontSize = font, lineHeight = font, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
@@ -316,19 +338,28 @@ internal fun StepGroup(
 @Composable
 internal fun ScoreKey(
     key: Key, scope: String = "", width: Dp = 48.dp,
-    enabled: Boolean = true, iconScale: Float = 1f, action: () -> Unit
+    enabled: Boolean = true, iconScale: Float = 1f, foreground: Color = Color.White, action: () -> Unit
 ) {
     val transport = key == Key.Play || key == Key.Pause
     val fill = if (transport) MaterialTheme.colorScheme.primary else Color.Transparent
-    val ink = if (transport && enabled) inkFor(fill) else Color.White.copy(alpha = if (enabled) 1f else .4f)
+    val ink = if (transport && enabled) inkFor(fill) else foreground.copy(alpha = if (enabled) 1f else .4f)
     Box(Modifier.width(width).height(48.dp).clip(CircleShape)
         .semantics { contentDescription = scope + key.title }
         .clickable(enabled = enabled, role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
-        if (transport) Box(Modifier.size(36.dp * iconScale).background(if (enabled) fill else Color.White.copy(alpha = .1f), CircleShape))
+        if (transport) Box(Modifier.size(minOf(36.dp * iconScale, width)).background(if (enabled) fill else Color.White.copy(alpha = .1f), CircleShape))
         Canvas(Modifier.size(23.dp * iconScale)) {
             val u = size.width / 26
             val pen = 2.1f * u
             when (key) {
+                Key.Rewind -> {
+                    drawLine(ink, Offset(4f * u, 4f * u), Offset(4f * u, 22f * u), pen, StrokeCap.Round)
+                    drawPath(Path().apply {
+                        moveTo(21f * u, 4f * u)
+                        lineTo(7f * u, 13f * u)
+                        lineTo(21f * u, 22f * u)
+                        close()
+                    }, ink)
+                }
                 Key.Marks -> drawPath(Path().apply {
                     moveTo(6f * u, 3f * u); lineTo(20f * u, 3f * u); lineTo(20f * u, 23f * u)
                     lineTo(13f * u, 18f * u); lineTo(6f * u, 23f * u); close()

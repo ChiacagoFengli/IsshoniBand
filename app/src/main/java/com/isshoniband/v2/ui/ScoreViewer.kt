@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -57,6 +58,7 @@ internal fun ScoreViewer(
     mediaSong: String = "",
     marks: (@Composable () -> Unit)? = null,
     gp: GpReading? = null,
+    caption: (@Composable (Modifier) -> Unit)? = null,
     menu: @Composable (close: () -> Unit) -> Unit
 ) {
     val context = LocalContext.current
@@ -68,6 +70,7 @@ internal fun ScoreViewer(
     val owner = LocalLifecycleOwner.current
     val window = activity.window
     val realScore = file != null || gp != null
+    val menuState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     var visible by remember(file, gp) { mutableStateOf(realScore && !SoftwarePrefs.startFullscreen) }
     var marksOpen by remember(file, playback.bookmarks.songId, marks != null, playback.independent) { mutableStateOf(false) }
     val store = remember(context) { com.isshoniband.v2.prefs.PresetStore(context) }
@@ -79,6 +82,8 @@ internal fun ScoreViewer(
     var mediaAspect by remember(file) { mutableFloatStateOf(16f / 9f) }
     var mediaSize by remember(file) { mutableStateOf(IntSize.Zero) }
     var gpDeckHeight by remember(gp) { mutableIntStateOf(0) }
+    var videoDeckHeight by remember { mutableIntStateOf(0) }
+    val tempoWarning = rememberTempoWarning(playback)
     val framingNow = candidate ?: framing
     val adjust = { candidate = framing; marksOpen = false }
     var active by remember { mutableStateOf(false) }
@@ -140,14 +145,29 @@ internal fun ScoreViewer(
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val font = LocalDensity.current.fontScale
-        val layout = scoreLayout(maxWidth.value, maxHeight.value, font)
-        val panel = layout.menu.dp
         val sidebar = visible && candidate == null
+        val controlsInsets = when {
+            gp != null -> WindowInsets.systemGestures
+            sidebar -> videoControlInsets().union(WindowInsets.systemGestures.only(WindowInsetsSides.Bottom))
+            else -> videoControlInsets()
+        }
+        val rails = controlsInsets.union(WindowInsets.displayCutout).asPaddingValues()
+        val direction = LocalLayoutDirection.current
+        val layout = scoreLayout(maxWidth.value, maxHeight.value, font, video = gp == null,
+            safeStart = rails.calculateStartPadding(direction).value, safeEnd = rails.calculateEndPadding(direction).value)
+        val panel = layout.menu.dp
+        val bounds = remember(sidebar, maxWidth, maxHeight) { VideoBounds() }
         val inset = if (sidebar) panel else 0.dp
-        val stage = Modifier.fillMaxSize()
-            .padding(start = if (layout.side) inset else 0.dp, bottom = if (layout.side) 0.dp else inset)
+        // 菜单覆盖的那一侧已远离屏幕边缘，不能再为同一个摄像头、返回手势留一份空白。
+        val menuSpace = PaddingValues(start = if (layout.side) inset else 0.dp, bottom = if (layout.side) 0.dp else inset)
+        val stage = Modifier.fillMaxSize().padding(menuSpace)
+            .then(if (gp == null) Modifier.consumeWindowInsets(menuSpace) else Modifier)
             .displayCutoutPadding().clipToBounds()
-        Box(stage.onSizeChanged { extent = it }, contentAlignment = Alignment.Center) {
+        val deckSpace = if (gp == null && sidebar) with(LocalDensity.current) {
+            videoDeckHeight.toDp() + (if (layout.side) controlsInsets.getBottom(this).toDp() else 0.dp) + 6.dp
+        } else 0.dp
+        val mediaStage = if (deckSpace > 0.dp) stage.padding(bottom = deckSpace).clipToBounds() else stage
+        Box(mediaStage.onSizeChanged { extent = it }, contentAlignment = Alignment.Center) {
             // 用原始画面计算平移边界，黑边不参与缩放。
             if (gp != null) {
                 val deckDp = with(LocalDensity.current) { gpDeckHeight.toDp() }
@@ -189,7 +209,8 @@ internal fun ScoreViewer(
                 ScoreEntryNotice(playback)
             }
         }
-        Box(stage.windowInsetsPadding(WindowInsets.systemGestures)
+        CompositionLocalProvider(LocalVideoBounds provides if (gp == null) bounds else null) {
+        Box(stage.windowInsetsPadding(controlsInsets)
             .padding(horizontal = 8.dp, vertical = 4.dp), contentAlignment = Alignment.BottomEnd) {
             when {
                 candidate != null -> {
@@ -211,7 +232,9 @@ internal fun ScoreViewer(
                 }
                 gp != null && !gp.loaded -> Unit
                 gp != null && !playback.ready -> GpAwaitControls(gp, sidebar, buttons, close) { visible = true }
-                sidebar -> Box(Modifier.onSizeChanged { if (gp != null) gpDeckHeight = it.height }) {
+                sidebar -> Box(Modifier.onSizeChanged {
+                    if (gp != null) gpDeckHeight = it.height else videoDeckHeight = it.height
+                }) {
                     ScoreTransport(playback, playing, close)
                 }
                 marksOpen && marks != null -> {
@@ -219,6 +242,10 @@ internal fun ScoreViewer(
                         shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surface) {
                         Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                if (!playback.isGp) Text(
+                                    if (playback.independent) "本机视频标签" else if (playback.room.personal) "练习标签" else "全队标签",
+                                    modifier = Modifier.weight(1f).align(Alignment.CenterVertically),
+                                    style = MaterialTheme.typography.titleSmall)
                                 TextButton(onClick = { marksOpen = false; showButtons() }) { Text("收起") }
                             }
                             ScrollColumn(Modifier.fillMaxWidth().weight(1f, fill = false), outer = ScrollGutter) { marks() }
@@ -229,13 +256,30 @@ internal fun ScoreViewer(
                     if (marks == null) null else { { marksOpen = true } })
             }
         }
+        if (!marksOpen && candidate == null) {
+            val margin = when {
+                sidebar -> 8.dp
+                gp != null -> 58.dp
+                else -> {
+                    val prefs = SoftwarePrefs.layout(maxWidth >= maxHeight)
+                    val team = playback.room.host && playback.room.team != null
+                    val pulse = if (prefs.showPulse) 48.dp * prefs[ControlGroup.PULSE].scale else 0.dp
+                    (if (team) RoomStripSpace.dp else 0.dp) + pulse + 8.dp
+                }
+            }
+            caption?.invoke(mediaStage.padding(start = 8.dp, end = 8.dp, top = margin))
+        }
+        }
+        if (tempoWarning && !marksOpen && candidate == null) {
+            TempoWarning(bounds, stage.windowInsetsPadding(controlsInsets).padding(6.dp))
+        }
         if (sidebar) {
             val placement = if (layout.side) Modifier.align(Alignment.CenterStart).fillMaxHeight().width(panel)
                 else Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(panel)
             Box(placement.clipToBounds().background(MaterialTheme.colorScheme.surface)
                 .pointerInput(Unit) { detectTapGestures {} }.displayCutoutPadding()) {
                 CompositionLocalProvider(LocalAdjustVideo provides (if (file == null) null else adjust)) {
-                    menu(close)
+                    menuState.SaveableStateProvider(if (gp == null) "video" else "gp") { menu(close) }
                 }
             }
         }
@@ -266,11 +310,34 @@ internal val LocalAdjustVideo = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 internal data class ScoreLayout(val side: Boolean, val menu: Float)
 
-internal fun scoreLayout(w: Float, h: Float, scale: Float): ScoreLayout {
+/** 全屏时上下同距。只让出可见系统栏和真实缺口，不把隐藏的上下手势带叠加到边距上。 */
+@Composable
+internal fun videoControlInsets(): WindowInsets =
+    WindowInsets.systemGestures.only(WindowInsetsSides.Horizontal)
+        .union(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))
+
+internal fun scoreLayout(w: Float, h: Float, scale: Float, video: Boolean = true,
+                         safeStart: Float = 0f, safeEnd: Float = 0f): ScoreLayout {
     val target = 320f * scale.coerceIn(1f, 1.3f)
     val side = w >= target + 245f || w >= 460f && w > h * 1.3f
-    return if (side) ScoreLayout(true, minOf(target, w * .52f))
-    else ScoreLayout(false, minOf(h * .59f, maxOf(180f, h - w * 9f / 16f)))
+    if (side) {
+        val menu = minOf(target, w * .52f)
+        if (!video) return ScoreLayout(true, menu)
+        val minMenu = minOf(menu, 230f + safeStart)
+        val available = w - safeEnd - 16f
+        // 右侧优先为模式、六个进退、本机播放和全屏留一行。窄窗仍保留左栏四个触点。
+        val required = when {
+            available - minMenu >= 452f -> 452f
+            available - minMenu >= 388f -> 388f
+            else -> 340f
+        }
+        return ScoreLayout(true, (available - required).coerceIn(minMenu, menu))
+    }
+    val panel = minOf(h * .59f, maxOf(180f, h - w * 9f / 16f))
+    if (!video) return ScoreLayout(false, panel)
+    // 竖向排列时底部菜单本身能滚动，给谱面和控制区共同预留高度。
+    val desiredStage = (w * 9f / 16f + 118f).coerceIn(282f, 456f)
+    return ScoreLayout(false, minOf(panel, maxOf(minOf(h * .44f, 176f, (h - 182f).coerceAtLeast(80f)), h - desiredStage)))
 }
 
 internal data class VideoFraming(val zoom: Float = 1f, val x: Float = 0f, val y: Float = 0f) {

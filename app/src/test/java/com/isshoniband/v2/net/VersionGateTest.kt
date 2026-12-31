@@ -8,20 +8,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VersionGateTest {
-    private val compatibleApps = listOf("3.5.1", "3.5.2", "3.5.3", "3.5.4", "3.5.5", "3.5.10", "3.6.0", "3.10.0", "4.0.0")
-    private val unsupported = listOf("3.5.0", "3.4.9", "3.4.8", "3.4.7", "3.4.6", "3.4.5", "3.4.4",
+    private val compatibleApps = setOf("3.5.6", "3.5.7", "3.5.8", APP_VERSION, "3.5.10", "3.6.0", "3.10.0", "4.0.0")
+    private val unsupported = listOf("3.5.1", "3.5.2", "3.5.3", "3.5.4", "3.5.5", "3.5.0", "3.4.9", "3.4.8", "3.4.7", "3.4.6", "3.4.5", "3.4.4",
         "3.4.3", "3.4.2", "3.4.1", "3.4.0", "3.3.0", "3.2.2", "2.99.9", "", "3.3.1-other",
         "3.5.1-beta", "3.5", "3.5.1.0", "3.-5.1", "3.5.+1", "03.5.1", "3.5.2147483648", "3.5.1 ")
 
     @Test fun discoveryHandshakeAndRoomSharesUseTheSameFloorAndProtocol() {
         val room = DiscoveredRoom("Band", "127.0.0.1", 9090, PROTOCOL_VERSION, APP_VERSION)
         assertTrue(room.canJoin)
-        assertEquals(12, PROTOCOL_VERSION)
-        assertEquals("SONG/12 ", SONG_REQUEST)
-        assertEquals("GET/12 ", FILE_REQUEST)
+        assertEquals(13, PROTOCOL_VERSION)
+        assertEquals("SONG/13 ", SONG_REQUEST)
+        assertEquals("GET/13 ", FILE_REQUEST)
         for (protocol in listOf(0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)) {
             for (app in compatibleApps + unsupported) {
-                val want = protocol == 12 && app in compatibleApps
+                val want = protocol == 13 && app in compatibleApps
                 val peer = room.copy(ver = protocol, appVersion = app)
                 assertEquals("$protocol $app", want, peer.canJoin)
                 val request = handshake(MsgType.JOIN, "client").copy(ver = protocol, appVersion = app)
@@ -49,7 +49,7 @@ class VersionGateTest {
         val older = json.decodeFromString(Msg.serializer(), """{"type":"join","appVersion":"3.5.1","ver":12}""")
         assertTrue(older.features.isEmpty())
         val newer = json.decodeFromString(Msg.serializer(),
-            """{"type":"join","appVersion":"3.6.0","ver":12,"features":["x"],"optional":true}""")
+            """{"type":"join","appVersion":"3.6.0","ver":13,"features":["x"],"optional":true}""")
         assertEquals(setOf("x"), newer.features)
         assertEquals(MsgType.ACCEPTED, newer.joinResponse("鼓", "c1").type)
     }
@@ -62,9 +62,10 @@ class VersionGateTest {
         val members = listOf(MemberInfo("host", "鼓", "drum", true, 200_000_000L, true),
             MemberInfo("c1", "唱", "voice", true, 211_000_000L, false, review = true))
         ServerSocket(0, 2, host).use { listener ->
-            val joins = listOf(current, current.copy(appVersion = "3.5.2"), current.copy(appVersion = "3.6.0"),
+            val joins = listOf(current, current.copy(appVersion = "3.5.6"), current.copy(appVersion = "3.5.7"),
+                current.copy(appVersion = "3.5.2"), current.copy(appVersion = "3.6.0"),
                 current.copy(appVersion = "3.5.0", ver = 11), current.copy(appVersion = "3.5.0"),
-                current.copy(ver = 13), current.copy(ver = 0, appVersion = ""), current.copy(appVersion = "3.5.2"))
+                current.copy(ver = 12), current.copy(ver = 0, appVersion = ""), current.copy(appVersion = "3.5.2"))
             for (join in joins) {
                 Socket(host, listener.localPort).use { socket ->
                     listener.accept().use { peer ->
@@ -76,7 +77,7 @@ class VersionGateTest {
                         val response = request.joinResponse("room", "c1").copy(roomId = "new-room")
                         assertTrue(server.write(response))
                         val answer = client.read()!!
-                        if (join.ver != 12 || join.appVersion !in compatibleApps) {
+                        if (join.ver != 13 || join.appVersion !in compatibleApps) {
                             assertEquals(MsgType.REJECTED, answer.type)
                             assertNotNull(answer.handshakeError())
                         } else {

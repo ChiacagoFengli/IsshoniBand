@@ -93,7 +93,7 @@ internal fun UpdateDialog(
                     else -> null
                 }
                 if (browserUrl != null) {
-                    TextButton(onClick = { open(browserUrl) }, colors = textActionColors()) {
+                    ActionPill(onClick = { open(browserUrl) }) {
                         Text(if (browserUrl == LATEST_URL) "打开发布页" else "浏览器下载")
                     }
                 }

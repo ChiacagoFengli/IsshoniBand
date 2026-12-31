@@ -1,8 +1,7 @@
 package com.isshoniband.v2.ui
+import com.isshoniband.v2.sync.issue
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -50,7 +49,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.rehearsal.RoomController
-import com.isshoniband.v2.sync.BookmarkDraft
 import com.isshoniband.v2.sync.RoomBookmarks
 import com.isshoniband.v2.sync.Role
 import com.isshoniband.v2.sync.RoomPlan
@@ -65,8 +63,9 @@ internal fun TrackPanel(
     position: DoubleState,
     seek: RoomScrub,
     picker: PracticePicker,
-    onEditMark: (BookmarkDraft) -> Unit,
+    onEditMark: (LabelRequest) -> Unit,
     onScore: (() -> Unit)? = null,
+    onWorkspace: ((com.isshoniband.v2.sync.CueRow?, Boolean) -> Unit)? = null,
     gp: GpDesk? = null, onPickGp: (() -> Unit)? = null,
     onPick: () -> Unit
 ) {
@@ -161,7 +160,7 @@ internal fun TrackPanel(
             if (ctrl.loaded) TrackSoundSwitch(ctrl)
             if (onScore != null && (ctrl.hasVideo || gp?.selected != null)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (ctrl.hasVideo) FilledTonalButton(elevation = null, onClick = onScore,
+                    if (ctrl.hasVideo) FilledTonalButton(elevation = null, enabled = !ctrl.invalidPosition, onClick = onScore,
                         border = buttonEdge(secondary = true), modifier = Modifier.weight(1f),
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(6.dp)) { Text("进入视频模式") }
                     if (gp?.selected != null) FilledTonalButton(elevation = null, onClick = { gp.openSelected(context) },
@@ -169,13 +168,23 @@ internal fun TrackPanel(
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(6.dp)) { Text("进入 GP 模式") }
                 }
             }
-            RoomTimeline(position, state.roomEndUs, host, ctrl, state.bookmarks, state.practice, seek, plan)
+            if (onScore == null || state.roomEndUs <= 0L) RoomTimeline(position, state.roomEndUs, host, ctrl, state.bookmarks, state.practice, seek, plan)
+            if (onWorkspace != null) {
+                FilledTonalButton(elevation = null, enabled = !ctrl.loading, onClick = { onWorkspace(null, false) },
+                    border = buttonEdge(secondary = true), modifier = Modifier.fillMaxWidth(),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(6.dp)) {
+                    BandIcon(Symbol.Microphone, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("进入音频提示工作区")
+                }
+            }
         }
+        if (ctrl.invalidPosition) Text("本机分轨定位失效，已停用。请重新定位。", color = colors.error)
         if (state.personal && state.bookmarks.items.isEmpty()) {
-            SupportingText("加两个书签，就能选一段循环练习。")
+            SupportingText("加两个曲目标签，就能选一段循环练习。")
         }
         BookmarkSection(state.bookmarks, host, ctrl.fileName, plan.grid, host && state.members.size == 1,
-            picker, state.roomEndUs, onEditMark)
+            picker, state.roomEndUs, onEditMark, cueController = ctrl, onWorkspace = onWorkspace)
     }
 }
 
@@ -209,7 +218,7 @@ internal class RoomScrub(
 }
 
 @Composable
-private fun RoomTimeline(
+internal fun RoomTimeline(
     position: DoubleState, endUs: Long, host: Boolean, ctrl: RoomController, bookmarks: RoomBookmarks,
     range: PracticeLoop?, seek: RoomScrub, plan: RoomPlan
 ) {
@@ -241,10 +250,21 @@ private fun RoomTimeline(
             if (!plan.isPlaying) Text(startHint(plan.grid, shown.toLong(), range),
                 style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
         }
-        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                StepKeys(plan.grid, false, step, colors.onSurface, 48.dp)
-                StepKeys(plan.grid, true, step, colors.onSurface, 48.dp)
+        BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            val perSide = if (plan.grid.singleBeat) 2 else 3
+            val fit = (maxWidth - 6.dp) / (perSide * 2)
+            if (fit >= 38.dp) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StepKeys(plan.grid, false, step, colors.onSurface, minOf(fit, 52.dp))
+                    StepKeys(plan.grid, true, step, colors.onSurface, minOf(fit, 52.dp))
+                }
+            } else {
+                // 极窄分栏按方向各占一行，保留全部按键，不要求左右滑动。
+                val width = minOf(maxWidth / perSide, 48.dp)
+                Column {
+                    for (forward in listOf(false, true))
+                        StepKeys(plan.grid, forward, step, colors.onSurface, width)
+                }
             }
         }
     }
@@ -270,7 +290,7 @@ internal fun TimelineSlider(
     val scale = remember(grid, endUs) { SongScale(grid.countInStartUs(0L), endUs) }
     val progress = scale.fraction(shown)
     val markers = remember(bookmarks, grid, scale) {
-        bookmarks.items.map { it.exactUs(grid) }.filter { it in 0L..endUs }
+        bookmarks.items.filter { it.issue(grid) == null }.map { it.exactUs(grid) }.filter { it in 0L..endUs }
             .sorted().map { scale.fraction(it.toDouble()) }
     }
     val rail = remember(colors.primary, colors.secondary) { TimelineColors(colors.primary, colors.secondary) }

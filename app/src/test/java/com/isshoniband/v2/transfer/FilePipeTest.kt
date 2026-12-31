@@ -1,7 +1,7 @@
 package com.isshoniband.v2.transfer
 
 import com.isshoniband.v2.net.APP_VERSION
-import com.isshoniband.v2.net.PROTOCOL_VERSION
+import com.isshoniband.v2.net.TRANSFER_VERSION
 import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Rule
@@ -18,7 +18,7 @@ class FilePipeTest {
     private val local = InetAddress.getLoopbackAddress()
     private val silent = Progress { _, _ -> }
     private val target = "isshoni-receiver"
-    private fun offer(items: List<FileInfo>) = Offer("小鼓手", items, target, APP_VERSION, PROTOCOL_VERSION)
+    private fun offer(items: List<FileInfo>) = Offer("小鼓手", items, target, APP_VERSION, TRANSFER_VERSION)
 
     private fun <T> connected(receiver: (Socket) -> Receipt?, sender: (Socket) -> T): Pair<T,Receipt?> {
         val pool = Executors.newSingleThreadExecutor()

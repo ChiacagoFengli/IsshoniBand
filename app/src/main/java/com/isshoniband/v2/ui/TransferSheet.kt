@@ -101,8 +101,7 @@ internal fun TransferSheet(desk: TransferDesk, store: PresetStore, inboxOnly: Bo
                         Text(desk.device, style = MaterialTheme.typography.titleMedium,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    TextButton(onClick = { desk.stop(); desk.start() }, enabled = !view.running,
-                        colors = textActionColors()) { Text("刷新") }
+                    ActionPill(onClick = { desk.stop(); desk.start() }, enabled = !view.running) { Text("刷新") }
                 }
             }
             SectionLabel("选择接收设备")
@@ -113,8 +112,8 @@ internal fun TransferSheet(desk: TransferDesk, store: PresetStore, inboxOnly: Bo
                 view.peers.forEachIndexed { index, peer ->
                     if (index > 0) PanelDivider()
                     SettingRow(peer.name, Symbol.Radio, detail = "${peer.shortId()} · ${peer.host}",
-                        value = if (peer.canJoin) "发送" else "版本不兼容",
-                        enabled = !view.running && peer.canJoin,
+                        value = if (peer.canSend) "发送" else "版本不兼容",
+                        enabled = !view.running && peer.canSend,
                         onClick = { receiver = peer; choosing = 0 })
                 }
             }
@@ -176,8 +175,7 @@ internal fun TransferSheet(desk: TransferDesk, store: PresetStore, inboxOnly: Bo
                 }
             }
         }, confirmButton = {
-            TextButton(onClick = { if (choosing == 0) receiver = null else choosing = 0 },
-                colors = textActionColors()) { Text(if (choosing == 0) "取消" else "返回") }
+            ActionPill(onClick = { if (choosing == 0) receiver = null else choosing = 0 }) { Text(if (choosing == 0) "取消" else "返回") }
         })
     }
 

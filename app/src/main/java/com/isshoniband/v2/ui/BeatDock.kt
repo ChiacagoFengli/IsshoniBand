@@ -33,8 +33,9 @@ internal fun PreviewTimeline(
     val flagColor = colors.legible(colors.secondary)
     val index = grid.previewIndex(position)
     val currentBeat = grid.posInBar(index)
+    val currentMeter = grid.countAt(index + grid.previewOrigin)
     val currentBar = grid.previewBarAt(bar, position)
-    val before = index + grid.previewBeat - 1 + (bar - 1L) * grid.beatsPerBar < 0
+    val before = index + grid.previewBeat - 1 + grid.firstOf(bar.toLong()) < 0
     val label = when {
         before -> "乐谱开始前"
         grid.singleBeat -> "第 $currentBar 拍"
@@ -75,7 +76,7 @@ internal fun PreviewTimeline(
             // 只在拍线有可见间隔时绘制。长曲不叠出大片灰色底纹。
             if (step >= 9.dp.toPx()) {
                 val n = grid.beatIndexAtOrAfter(0.0)
-                for (i in 0..ceil(size.width / step).toInt()) {
+                for (i in 0..(grid.beatIndexAtOrBefore(duration.toDouble()) - n).coerceAtMost(4096).toInt()) {
                     val t = grid.beatTimeUs(n + i)
                     if (t > duration) break
                     val x = (size.width * t / duration).toFloat()
@@ -113,8 +114,8 @@ internal fun PreviewTimeline(
             }
         })
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        if (!before && !grid.singleBeat && grid.beatsPerBar <= 6) {
-            repeat(grid.beatsPerBar) { i ->
+        if (!before && !grid.singleBeat && currentMeter <= 6) {
+            repeat(currentMeter) { i ->
                 Box(Modifier.padding(end = 3.dp).size(if (i == currentBeat) 7.dp else 5.dp)
                     .background(if (i == currentBeat) flagColor else colors.onSurface.copy(alpha = .22f), CircleShape))
             }

@@ -51,6 +51,7 @@ internal fun TempoInput(
                 style = if (large) MaterialTheme.typography.displaySmall else MaterialTheme.typography.titleMedium)
             Text("BPM", Modifier.alignByBaseline(), style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (enabled) EditHint()
         }
     }
     if (!editing) return

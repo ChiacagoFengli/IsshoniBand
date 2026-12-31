@@ -69,7 +69,7 @@ internal fun GpMenus(r: GpReading, state: SessionState?, plan: RoomPlan) {
                     Slider(value = scale.toFloat(), onValueChange = { scale = it.roundToInt() },
                         valueRange = 55f..180f, modifier = Modifier.weight(1f),
                         onValueChangeFinished = { r.zoom(scale) })
-                    TextButton(onClick = { r.zoom(100); scale = 100 }) { Text("$scale%") }
+                    ActionPill(onClick = { r.zoom(100); scale = 100 }) { Text("$scale%") }
                 }
                 if (track.canTab) Choices(listOf("原谱", "指板谱", "双谱"), r.view.profile) {
                     r.options(r.view.copy(profile = it))
@@ -142,9 +142,9 @@ private fun GpLocation(r: GpReading, doc: GpDocument, state: SessionState?, plan
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     val index = visits.indexOf(r.pickedVisit)
-                    TextButton(enabled = index > 0, onClick = { r.pickedVisit = visits[index - 1] }) { Text("上一遍") }
+                    ActionPill(enabled = index > 0, onClick = { r.pickedVisit = visits[index - 1] }) { Text("上一遍") }
                     Text("第 ${index + 1} 遍 / ${visits.size}")
-                    TextButton(enabled = index < visits.lastIndex, onClick = { r.pickedVisit = visits[index + 1] }) { Text("下一遍") }
+                    ActionPill(enabled = index < visits.lastIndex, onClick = { r.pickedVisit = visits[index + 1] }) { Text("下一遍") }
                 }
             }
             SupportingText(orderText(doc.course))
@@ -176,7 +176,7 @@ private fun GpLocation(r: GpReading, doc: GpDocument, state: SessionState?, plan
             modifier = Modifier.fillMaxWidth()) { Text("应用并跟拍") }
         OutlinedButton(onClick = { r.align(1, 1, adopt) }, enabled = enabled,
             modifier = Modifier.fillMaxWidth()) { Text("将选中拍设为首拍") }
-        if (doc.alignment != null) TextButton(enabled = !plan.isPlaying, onClick = {
+        if (doc.alignment != null) ActionPill(enabled = !plan.isPlaying, onClick = {
             r.desk.align(null)
             r.resetSync()
             close()

@@ -107,7 +107,7 @@ internal class GpDesk(context: Context, val controller: RoomController?, private
             anchor == null || item == null || grid.effectiveBpm != anchor.tempo || grid.beatsPerBar != anchor.meter -> 0L
             doc != null && anchor.fits(grid, doc.course) -> doc.course.endUs(grid, anchor.offset)
             doc == null && item.matches(anchor) ->
-                kotlin.math.ceil((item.beats - anchor.offset) * grid.beatUs).toLong()
+                kotlin.math.ceil(grid.durationToBeat(item.beats - anchor.offset)).toLong()
             else -> 0L
         }
         controller.setPracticeScoreLength(length)
@@ -207,11 +207,11 @@ internal fun GpLibraryList(
                     PanelDivider()
                     LibraryStartButtons(score = entry, enabled = enabled && !busy)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                        TextButton(enabled = enabled && !busy, onClick = {
+                        ActionPill(enabled = enabled && !busy, onClick = {
                             try { desk.open(desk.files.open(entry)) }
                             catch (_: Exception) { error = "本机副本缺失，请重新导入" }
                         }) { Text("看谱") }
-                        TextButton(enabled = enabled && !busy, onClick = { deleting = entry }) {
+                        ActionPill(enabled = enabled && !busy, onClick = { deleting = entry }, danger = true) {
                             Text("移除", color = MaterialTheme.colorScheme.error)
                         }
                     }

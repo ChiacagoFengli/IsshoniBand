@@ -1,9 +1,11 @@
 package com.isshoniband.v2.prefs
+import com.isshoniband.v2.sync.*
 
 import com.isshoniband.v2.sync.BookmarkDraft
 import com.isshoniband.v2.sync.BookmarkCountLimit
 import com.isshoniband.v2.sync.BookmarkNameLimit
 import com.isshoniband.v2.sync.BookmarkArchiveLimitMs
+import com.isshoniband.v2.sync.withArrangement
 import com.isshoniband.v2.sync.Grid
 import com.isshoniband.v2.sync.RoomBookmarks
 import com.isshoniband.v2.sync.PracticeLoop
@@ -21,7 +23,8 @@ internal data class SongFiles(
     val chosen: Map<String, String> = emptyMap(),
     val personalChosen: Map<String, String> = emptyMap(),
     // 3.4.2 的 presets 保留首个关联，其他曲目只增加引用，不再复制媒体。
-    val extraSongs: Map<String, Set<String>> = emptyMap()
+    val extraSongs: Map<String, Set<String>> = emptyMap(),
+    val cueDrafts: Map<String, List<CueLane>> = emptyMap()
 ) {
     fun owners(key: String): Set<String> = setOfNotNull(presets[key]) + extraSongs[key].orEmpty()
     fun containsPart(name: String, key: String) =
@@ -53,6 +56,7 @@ internal data class SongFiles(
             presets = presets.move(old, new), extraSongs = extraSongs.move(old, new),
             chosen = chosen.mapValues { if (it.value == old) new else it.value },
             personalChosen = personalChosen.mapValues { if (it.value == old) new else it.value },
+            cueDrafts = cueDrafts.move(old, new).mapValues { it.value.moveMedia(old, new) },
             drafts = drafts.move(old, new), grids = grids.move(old, new),
             loopMarks = loopMarks.move("file:$old", "file:$new")
         )
@@ -74,6 +78,10 @@ internal data class SongFiles(
     fun maySaveReference(song: String, key: String): Boolean = key !in presets || containsPart(song, key)
 }
 
+internal fun TrackPreset.singleFunctionLabels() = copy(
+    bookmarks = bookmarks.singleFunctionMarks(), lanes = lanes.singleFunctionLanes()
+)
+
 internal data class SongLibrary(
     val tracks: List<TrackPreset> = emptyList(),
     val files: SongFiles = SongFiles()
@@ -88,6 +96,8 @@ internal data class SongLibrary(
         return anchor?.takeIf { it != 0L }?.let { ScorePoint(it) }
     }
 
+    fun audioKeys() = (tracks.flatMap { it.lanes } + files.cueDrafts.values.flatten()).voices().keys
+
     fun unusedName(base: String): String {
         val stem = base.trim().take(150).ifBlank { "新曲目" }
         var candidate = stem
@@ -98,7 +108,8 @@ internal data class SongLibrary(
 
     fun restore(data: SongPackage, names: List<String>): Pair<SongLibrary, String> {
         val name = unusedName(data.song.name)
-        val song = data.song.copy(name = name)
+        val song = data.song.copy(name = name, lanes = data.song.lanes.remapMedia(data.tracks.map { it.name }.zip(names).toMap()))
+            .singleFunctionLabels()
         val chosen = data.chosen?.let { names[it] }.orEmpty()
         val updated = files.copy(
             grids = files.grids + names.mapIndexedNotNull { i, key ->
@@ -118,7 +129,11 @@ internal data class SongLibrary(
         if (key.isBlank() || tracks.none { it.name == name }) return this
         if (files.containsPart(name, key) == add) return this
         val next = if (add) files.attach(name, key) else files.detach(name, key)
-        return copy(files = if (add && name !in next.chosen) next.copy(chosen = next.chosen + (name to key)) else next)
+        return copy(tracks = if (add) tracks else tracks.map { track ->
+            if (track.name != name) track else track.copy(lanes = track.lanes.map {
+                if (it.media == key) it.copy(media = "") else it
+            })
+        }, files = if (add && name !in next.chosen) next.copy(chosen = next.chosen + (name to key)) else next)
     }
 
     /** 书签和网格不可变。复制曲目后，任何编辑都只替换目标曲目的记录。 */
@@ -164,7 +179,43 @@ internal class HostSongBook(
 
     // “/” 不会出现在分轨文件名中，个人节拍器草稿也不会吃掉合排的临时书签。
     private val draftKey get() = scoreDraft ?: if (personal && file.isEmpty()) "/personal" else file
-    val savedGrid: Grid? get() = (active?.grid() ?: library.files.grids[draftKey])?.copy(anchorUs = 0L)
+    val lanes get() = active?.lanes ?: library.files.cueDrafts[draftKey].orEmpty()
+    fun setLanes(next: List<CueLane>) {
+        stageLanes(next)
+        persist(library, selected)
+    }
+
+    private fun stageLanes(next: List<CueLane>) {
+        val links = library.files
+        library = if (active == null) library.copy(files = links.copy(cueDrafts =
+            if (next.isEmpty()) links.cueDrafts - draftKey else links.cueDrafts + (draftKey to next)))
+        else library.copy(tracks = library.tracks.map { if (it.name == selected) it.copy(lanes = next) else it })
+    }
+
+    // 跨归属转换必须一次提交。先校验源和目标，复用 update 的循环清理、网格解析与唯一一次 persist。
+    internal fun moveLabel(expected: RoomBookmarks, expectedLanes: List<CueLane>,
+                           marks: List<SongBookmark>, next: List<CueLane>, grid: Grid): Boolean {
+        if (snapshot != expected || lanes != expectedLanes || marks == snapshot.items ||
+            marks.size > BookmarkCountLimit || marks.distinctBy { it.id }.size != marks.size ||
+            runCatching { next.validateLanes(next.map { it.media }.toSet()) }.isFailure) return false
+        val before = library
+        try {
+            if (active != null) for (lane in next) {
+                if (lane.media.isNotEmpty()) library = library.assignPart(selected, lane.media, true)
+            }
+            stageLanes(next)
+            replaceLabels(marks, grid)
+        } catch (e: Exception) {
+            library = before
+            throw e
+        }
+        return true
+    }
+    val savedGrid: Grid? get() {
+        val marks = library.files.drafts[draftKey].orEmpty()
+        val base = library.files.grids[draftKey] ?: Grid().takeIf { marks.any { it.structural } }
+        return (active?.grid() ?: base?.withArrangement(marks))?.copy(anchorUs = 0L)
+    }
 
     var snapshot = snapshotOfCurrentSong()
         private set
@@ -280,12 +331,12 @@ internal class HostSongBook(
         persist(library, selected)
     }
 
-    fun includeParts(keys: List<String>) {
+    fun includeParts(keys: List<String>, localOnly: Boolean = false) {
         val name = active?.name ?: return
         val changed = keys.fold(library) { db, part -> db.assignPart(name, part, true) }
         if (changed != library) {
             library = changed
-            commit()
+            if (localOnly) persist(library, selected) else commit()
         }
     }
 
@@ -326,6 +377,7 @@ internal class HostSongBook(
             bpm = grid.bpm, autoBpmCenti = grid.autoBpmCenti, beatsPerBar = grid.beatsPerBar,
             anchorUs = 0L, countInBars = grid.countInBars, countInBeats = grid.countInBeats,
             clickEnabled = grid.active, countOnly = grid.countOnly,
+            lanes = if (adoptDraft) lanes else existing?.lanes.orEmpty(),
             bookmarks = (if (adoptDraft) snapshot.items else existing?.bookmarks.orEmpty())
                 .map { it.resolve(grid, previous) }.sortedBy { it.positionMs }
         )
@@ -335,8 +387,12 @@ internal class HostSongBook(
             (files.loopMarks - loopKey) + ("preset:$name" to saved) else files.loopMarks
         library = library.copy(
             tracks = library.tracks.filterNot { it.name == name } + preset,
-            files = if (adoptDraft) files.copy(drafts = files.drafts - draftKey, grids = if (file.isEmpty() && scoreDraft == null) files.grids - draftKey else files.grids, loopMarks = moved) else files
+            files = if (adoptDraft) files.copy(cueDrafts = files.cueDrafts - draftKey, drafts = files.drafts - draftKey, grids = if (file.isEmpty() && scoreDraft == null) files.grids - draftKey else files.grids, loopMarks = moved) else files
         )
+        if (adoptDraft) {
+            val linked = preset.lanes.map { it.media }.filter { it.isNotEmpty() }
+            library = library.copy(files = linked.fold(library.files) { db, key -> db.attach(name, key) })
+        }
         // 曲库试听和编排只改节拍，不抢走排练或个人的分轨选择。
         if (existing == null || selected != name) {
             file = part
@@ -390,6 +446,15 @@ internal class HostSongBook(
     fun remove(draft: BookmarkDraft) {
         if (draft.revision != snapshot.revision) return
         update(snapshot.items.filterNot { it.id == draft.mark.id })
+    }
+
+    internal fun replaceLabels(marks: List<SongBookmark>, base: Grid) {
+        val grid = base.withArrangement(marks)
+        if (active == null && grid.changes != library.files.grids[draftKey]?.changes.orEmpty()) {
+            val links = library.files
+            library = library.copy(files = links.copy(grids = links.grids + (draftKey to grid)))
+        }
+        update(marks.map { it.resolve(grid) })
     }
 
     private fun update(marks: List<SongBookmark>) {

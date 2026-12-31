@@ -11,13 +11,20 @@ internal fun Grid.previewIndex(cursorUs: Long): Long {
 }
 
 internal fun Grid.previewBarAt(anchorBar: Int, cursorUs: Long): Int {
+    if (arrangement != null) {
+        val preview = previewAt(anchorBar)
+        return barOf(preview.previewIndex(cursorUs) + preview.previewOrigin).coerceIn(1L,999999L).toInt()
+    }
     val beat = previewIndex(cursorUs)
     val bars = Math.floorDiv(beat + previewBeat - 1, beatsPerBar.coerceAtLeast(1).toLong())
     return (anchorBar + bars).coerceIn(1L, 999999L).toInt()
 }
 
 internal data class PreviewMark(val grid: Grid, val bar: Int, val beat: Int) {
-    fun tap(heardUs: Long) = ScorePoint(heardUs, grid.previewBarAt(bar, heardUs), beat.coerceIn(1, grid.beatsPerBar))
+    fun tap(heardUs: Long): ScorePoint {
+        val b = grid.previewBarAt(bar, heardUs)
+        return ScorePoint(heardUs, b, beat.coerceIn(1, grid.countAt(grid.firstOf(b.toLong()))))
+    }
 }
 
 // 只保存微调起点，避免累计舍入误差。撤销始终能回到原始微秒。

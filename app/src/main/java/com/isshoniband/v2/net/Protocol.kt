@@ -19,12 +19,16 @@ import kotlinx.serialization.Serializable
 // 10 = 3.4.6：设备上报音频排队余量，共享分轨保留独立的每小节拍数。
 // 11 = 3.4.9：成员快照带当前房名，独立文件传输使用单独的发现与连接。
 // 12 = 3.5.1 起，同协议的正式版可互联。房内的下载请求只带协议号。
-const val PROTOCOL_VERSION = 12
+// 13 = 3.5.6。整份计划携带编排，开始前核对已应用的计划和曲目。
+const val PROTOCOL_VERSION = 13
+internal const val TRANSFER_VERSION = 12
+internal fun canTransfer(ver: Int, app: String) = ver == TRANSFER_VERSION &&
+    ReleaseVersion.parse(app)?.let { it >= ReleaseVersion(3, 5, 1) } == true
 internal const val APP_VERSION = BuildConfig.VERSION_NAME
 internal const val SONG_REQUEST = "SONG/$PROTOCOL_VERSION "
 internal const val FILE_REQUEST = "GET/$PROTOCOL_VERSION "
 
-private val firstCompatible = ReleaseVersion(3, 5, 1)
+private val firstCompatible = ReleaseVersion(3, 5, 6)
 internal fun compatible(ver: Int, version: String): Boolean =
     ver == PROTOCOL_VERSION && ReleaseVersion.parse(version)?.let { it >= firstCompatible } == true
 
@@ -32,7 +36,7 @@ internal fun versionNotice(version: String): String {
     val peer = ReleaseVersion.parse(version)
     return when {
         peer == null -> "无法确认对方版本，请更新后重试。"
-        peer < firstCompatible -> "对方使用 $version，请对方升级至 3.5.1 或更高版本。"
+        peer < firstCompatible -> "对方使用 $version，请对方升级至 3.5.6 或更高版本。"
         else -> "联机版本不兼容。本机 $APP_VERSION，对方 $version，请检查更新。"
     }
 }
@@ -66,7 +70,10 @@ data class MemberInfo(
     val endUs: Long = 0L,
     val located: Boolean = false,
     val review: Boolean = false,
-    val features: Set<String> = emptySet()
+    val features: Set<String> = emptySet(),
+    val appliedEpoch: Long = -1L,
+    // 可选的在场状态。旧版本忽略，不参与对时和开排检查。
+    val editingCues: Boolean = false
 )
 
 /** 全队操作只允许使用每个在场设备都已声明的功能，成员退出、重连后重新计算。 */
@@ -83,6 +90,7 @@ data class DiscoveredRoom(
     val serviceId: String = name,
     val owner: String = ""
 ) {
+    val canSend: Boolean get() = canTransfer(ver, appVersion)
     val canJoin: Boolean get() = compatible(ver, appVersion)
 }
 
@@ -115,10 +123,13 @@ data class Msg(
     // 仅主动分享时提供，普通成员状态不携带文件定位。
     val share: ShareListing? = null,
     // JOIN / ACCEPTED 为本机支持项，MEMBERS 为全队交集。
-    val features: Set<String> = emptySet()
+    val features: Set<String> = emptySet(),
+    val appliedEpoch: Long = -1L,
+    val editingCues: Boolean = false
 )
 
 object MsgType {
+    const val RESYNC = "plan.resync"
     const val ROOM_ENDED = "room.ended"
     const val SONG_OFFER = "song.offer"
     /** C→H 第一条：name, ver, appVersion, features */

@@ -161,7 +161,7 @@ internal class GpReading(
         val turn = if (follows) room.turnAt(now - latency) else 0L
         val beatUs = when {
             preview != null -> 0.0
-            follows && room.isPlaying && clock.doubleValue >= room.musicEntry(turn) -> room.grid.beatUs
+            follows && room.isPlaying && clock.doubleValue >= room.musicEntry(turn) -> 60e6 / room.grid.speedAt(room.grid.beatIndexAtOrBefore(clock.doubleValue))
             !follows && video?.playing == true -> map.source.beatUs
             else -> 0.0
         }
@@ -265,7 +265,10 @@ internal class GpReading(
         if (!desk.current || syncRunning || !canNavigate || !desk.isRoom) return
         val useOriginal = adopt && state.personal && desk.controller?.loaded == false && state.practice == null
         val roomMeter = if (useOriginal && !d.course.continuous) d.course.meter else grid.beatsPerBar
-        val offset = d.course.anchor(pickedVisit, pickedBeat, roomBar, roomBeat, roomMeter)
+        val offset = (if (grid.arrangement != null && !useOriginal) {
+            if (roomBeat !in 1..grid.countAt(grid.firstOf(roomBar.toLong()))) return notify("请核对该小节的拍数")
+            d.course.point(pickedVisit, pickedBeat)?.minus(grid.firstOf(roomBar.toLong()) + roomBeat - 1)
+        } else d.course.anchor(pickedVisit, pickedBeat, roomBar, roomBeat, roomMeter))
             ?: return notify("请检查小节与拍号")
         if (useOriginal) {
             val g = gridForScore()

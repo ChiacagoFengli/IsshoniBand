@@ -10,9 +10,28 @@ data class SecondPoint(val fileUs: Long, val bar: Int, val beat: Int) {
 }
 
 /** 文件时钟 / 乐谱时钟。只给本机媒体变换坐标，节拍、书签和成员状态均用乐谱时钟。 */
-data class TrackTiming(val fileUs: Long = 0, val scoreUs: Long = 0, val rate: Double = 1.0) {
-    fun at(score: Double) = fileUs + (score - scoreUs) * rate
-    fun scoreAt(file: Long) = scoreUs + (file - fileUs).toDouble() / rate
+@ConsistentCopyVisibility
+data class BeatMapping internal constructor(val source: Grid, val room: Grid, val shift: Long,
+                                             val strict: TrackTiming? = null) {
+    // 预制变速视频以严格同步为基准。先在同一张谱上移整数拍，再换算到原文件时间。
+    fun fileTime(us: Double): Double {
+        val k = room.fractionalBeat(us) + shift
+        return strict?.at(room.anchorUs + room.durationToBeat(k)) ?: (source.anchorUs + source.durationToBeat(k))
+    }
+    fun roomTime(us: Double): Double {
+        val k = if (strict != null) room.fractionalBeat(strict.scoreAt(us)) else source.fractionalBeat(us)
+        return room.anchorUs + room.durationToBeat(k - shift)
+    }
+}
+
+data class TrackTiming(val fileUs: Long = 0, val scoreUs: Long = 0, val rate: Double = 1.0,
+                       internal val warp: BeatMapping? = null) {
+    internal fun following(mapping: BeatMapping) = copy(warp = mapping)
+    fun at(score: Double) = warp?.fileTime(score) ?: (fileUs + (score - scoreUs) * rate)
+    fun scoreAt(file: Long) = scoreAt(file.toDouble())
+    fun scoreAt(file: Double): Double = warp?.roomTime(file) ?: (scoreUs + (file - fileUs) / rate)
+    fun rateAt(score: Double, span: Double) = if (warp == null) rate else
+        ((at(score + span) - at(score)) / span).coerceIn(0.05,11.9)
     fun endUs(duration: Long) = if (duration > 0L) scoreAt(duration).roundToLong().coerceAtLeast(0L) else 0L
 
 }
@@ -31,18 +50,18 @@ data class ScorePoint(
         if (from !in BeatsPerBarRange || from == to || (from != 1 && to != 1)) return this
         fun mapped(time: Long, b: Int, n: Int): SecondPoint {
             val k = (b - 1L).coerceAtLeast(0) * from + n.coerceIn(1, from) - 1
-            return SecondPoint(time, (k / to + 1).toInt(), (k % to + 1).toInt())
+            return SecondPoint(time, grid.barOf(k).toInt(), grid.posInBar(k) + 1)
         }
         val first = mapped(fileUs, bar, beat)
         return first.point().copy(second = second?.let { mapped(it.fileUs, it.bar, it.beat) })
     }
 
-    fun beatIn(grid: Grid): Int = inGrid(grid).beat.coerceIn(1, grid.beatsPerBar.coerceAtLeast(1))
+    fun beatIn(grid: Grid): Int = inGrid(grid).let { it.beat.coerceIn(1, grid.countAt(grid.firstOf(it.bar.toLong()))) }
 
     fun scoreUs(grid: Grid): Long {
         val resolved = inGrid(grid)
         if (resolved !== this) return resolved.scoreUs(grid)
-        val k = (bar.coerceAtLeast(1) - 1L) * grid.beatsPerBar.coerceAtLeast(1) + beatIn(grid) - 1
+        val k = grid.firstOf(bar.coerceAtLeast(1).toLong()) + beatIn(grid) - 1
         return grid.scoreTimeUs(k)
     }
 
@@ -51,10 +70,10 @@ data class ScorePoint(
     fun correctionError(grid: Grid): String? {
         val resolved = inGrid(grid)
         if (resolved !== this) return resolved.correctionError(grid)
+        grid.coordinateIssue(bar, beat)?.let { return it }
         val b = second ?: return null
-        val meter = grid.beatsPerBar.coerceAtLeast(1)
-        val beats = (b.bar.toLong() - bar) * meter + b.beat - beat
-        if (beat !in 1..meter || b.beat !in 1..meter) return "每小节拍数变了，请核对两处定位。"
+        grid.coordinateIssue(b.bar, b.beat)?.let { return it }
+        val beats = grid.firstOf(b.bar.toLong()) - grid.firstOf(bar.toLong()) + b.beat - beat
         if (b.fileUs <= fileUs || beats <= 0) return "第二点要在第一点之后，请核对时间和小节。"
         if (beats < grid.minCorrectionBeats) return "两点请至少隔开 ${grid.minCorrectionBeats} 拍，尽量选靠后的段落。"
         val factor = (b.fileUs - fileUs).toDouble() / (b.point().scoreUs(grid) - scoreUs(grid))
@@ -80,13 +99,14 @@ data class ScorePoint(
         val resolved = inGrid(grid)
         if (resolved !== this) return resolved.suggestLater(grid, durationUs)
         val meter = grid.beatsPerBar.coerceAtLeast(1)
-        val last = floor((durationUs - 1 - fileUs) / grid.beatUs).toLong()
+        val start = grid.firstOf(bar.toLong()) + beatIn(grid) - 1
+        val last = grid.beatAt(durationUs - 1 - fileUs + grid.scoreTimeUs(start) + grid.anchorUs) - start
         if (last < grid.minCorrectionBeats) return null
         val steps = ((last * 3 / 4 / meter) * meter).coerceIn(grid.minCorrectionBeats.toLong(), last)
-        val k = (bar - 1L) * meter + beatIn(grid) - 1 + steps
+        val k = start + steps
         val next = grid.scoreTimeUs(k) - scoreUs(grid) + fileUs
-        if (next !in 0L until durationUs || k / meter >= 999999) return null
-        return ScorePoint(next, (k / meter + 1).toInt(), (k % meter + 1).toInt())
+        if (next !in 0L until durationUs || grid.barOf(k) > 999999) return null
+        return ScorePoint(next, grid.barOf(k).toInt(), grid.posInBar(k) + 1)
     }
 }
 
@@ -100,11 +120,12 @@ internal val Grid.minCorrectionBeats: Int get() = if (singleBeat) 4 else beatsPe
 
 internal fun Grid.tempoCenti() = autoBpmCenti ?: bpm * 100
 
-internal fun Grid.scoreTimeUs(k: Long): Long = floor(k * beatUs).toLong()
+internal fun Grid.scoreTimeUs(k: Long): Long = floor(arrangement?.time(k)?.times(previewRate) ?: (k * beatUs)).toLong()
 
 /** 小节起点向下取整到微秒。按相同规则比较，避免 119.73 BPM 的书签恰好落入上一小节。 */
 internal fun Grid.barStartUs(positionUs: Long): Long {
     val t = positionUs.coerceAtLeast(0L)
+    if (arrangement != null) return scoreTimeUs(firstOf(barOf(beatAt(t + anchorUs))))
     val bar = floor(t / barUs).toLong()
     // bar*barUs 与 (bar*meter)*beatUs 的舍入次序可能差一微秒，最终按拍序号判定。
     val meter = beatsPerBar.coerceAtLeast(1)

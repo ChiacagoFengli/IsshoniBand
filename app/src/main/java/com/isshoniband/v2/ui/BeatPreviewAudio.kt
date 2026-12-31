@@ -89,12 +89,18 @@ internal suspend fun scanReference(
 
 // 只在本机试听的副本里关闭预备拍，应用到歌曲的仍是原网格。
 // 首拍前最多听一秒原曲。若首拍设在文件之前，仍从那个正式拍点开始。
+internal fun Grid.previewAt(bar: Int): Grid {
+    if (arrangement == null) return this
+    val start = firstOf(bar.toLong())
+    return copy(previewOrigin = start + previewBeat.coerceIn(1, countAt(start)) - 1)
+}
+
 internal fun previewPlan(grid: Grid, bar: Int = 1): RoomPlan {
-    val audition = grid.copy(active = true, countOnly = false, countInBars = 0, countInBeats = null)
+    val audition = grid.previewAt(bar).copy(active = true, countOnly = false, countInBars = 0, countInBeats = null)
     val intro = (audition.anchorUs - 1_000_000L).coerceAtLeast(0L)
     // 从副歌标记后再拖回主歌也能听拍。第 1 小节仍遵循所选首个拍点，避免引入预备拍。
-    val earlier = if (bar <= 1) 0L else (bar - 1L) * grid.beatsPerBar + grid.previewBeat - 1
-    val from = kotlin.math.floor(grid.beatTimeUs(-earlier)).toLong()
+    val earlier = if (bar <= 1) 0L else grid.firstOf(bar.toLong()) + grid.previewBeat - 1
+    val from = kotlin.math.floor(audition.beatTimeUs(-earlier)).toLong()
     return RoomPlan(state = PlanState.PLAYING, grid = audition,
         positionUs = minOf(intro, audition.anchorUs), musicFromUs = intro, clicksFromUs = from)
 }

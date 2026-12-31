@@ -3,16 +3,17 @@ package com.isshoniband.v2.sync
 import kotlin.math.roundToLong
 
 /** 同一帧的播放计划和整拍映射一次取得。无映射时按本机文件时钟播放。 */
-data class VideoAudio(val plan: RoomPlan, val timing: TrackTiming?)
+data class VideoAudio(val plan: RoomPlan, val timing: TrackTiming?, val cueEntryUs: Long = plan.positionUs)
 
 /** 只保存本机状态。对拍的偏移是整数，声画都直接从房间时钟换算，不累加每帧的时间。 */
 internal data class IndependentVideo(
     val plan: RoomPlan, val durationUs: Long, val mode: VideoMode = VideoMode.FREE,
-    val diff: Long? = null, val timing: TrackTiming? = null
+    val diff: Long? = null, val timing: TrackTiming? = null,
+    val strict: TrackTiming? = null, val cueEntryUs: Long = plan.positionUs
 ) {
     val grid get() = plan.grid
     val playing get() = plan.isPlaying
-    val audio = VideoAudio(plan, timing)
+    val audio = VideoAudio(plan, timing, cueEntryUs)
     // 零拍差同样表示已经进场。暂停只冻结房间时钟，不解除这份映射。
     val following get() = mode == VideoMode.BEAT && diff != null
     fun position(nowUs: Long) = plan.videoTimeUs(nowUs.toDouble()).toLong().coerceIn(0L, durationUs)
@@ -28,12 +29,16 @@ internal data class IndependentVideo(
         val state = if (play && target < durationUs) PlanState.PLAYING else PlanState.PAUSED
         return copy(plan = RoomPlan(epoch = plan.epoch + 1, state = state, grid = grid,
             positionUs = target, musicFromUs = target, targetUs = target, startAtHostUs = startUs),
-            diff = null, timing = null)
+            diff = null, timing = null, cueEntryUs = target)
     }
 
     private fun aligned(room: RoomPlan, beats: Long): IndependentVideo {
-        val map = TrackTiming(grid.anchorUs + (beats * grid.beatUs).roundToLong(),
+        var map = TrackTiming(grid.anchorUs + (beats * grid.beatUs).roundToLong(),
             room.grid.anchorUs, grid.beatUs / room.grid.beatUs)
+        val reference = strict?.takeIf { room.grid.variableTempo }
+        if (reference != null && beats == 0L) map = reference
+        else if (room.grid.arrangement != null || grid.arrangement != null)
+            map = map.following(BeatMapping(grid, room.grid, beats, reference))
         return copy(mode = VideoMode.BEAT, diff = beats, timing = map,
             plan = plan.copy(state = if (room.isPlaying) PlanState.PLAYING else PlanState.PAUSED,
                 positionUs = map.at(room.positionUs.toDouble()).roundToLong().coerceIn(0L, durationUs)))
@@ -42,8 +47,9 @@ internal data class IndependentVideo(
     /** 保留最近的整拍差。若最近一拍超出文件，再试相邻一拍。 */
     private fun snap(fileUs: Long, room: RoomPlan, hostUs: Double): IndependentVideo {
         val scoreUs = room.videoTimeUs(hostUs)
-        val beats = ((fileUs - grid.anchorUs) / grid.beatUs -
-            (scoreUs - room.grid.anchorUs) / room.grid.beatUs).roundToLong()
+        val localBeat = if (strict != null && room.grid.variableTempo)
+            room.grid.fractionalBeat(strict.scoreAt(fileUs)) else grid.fractionalBeat(fileUs.toDouble())
+        val beats = (localBeat - room.grid.fractionalBeat(scoreUs)).roundToLong()
         val nearest = aligned(room, beats)
         val target = nearest.timing!!.at(scoreUs)
         if (target >= -0.5 && target < durationUs) return nearest
@@ -78,9 +84,10 @@ internal data class IndependentVideo(
     fun toggle(nowUs: Long, leadUs: Long, room: RoomPlan = RoomPlan(), offsetUs: Double = 0.0): IndependentVideo {
         val pos = head(nowUs, room, offsetUs)
         if (following) return this
-        if (playing && pos < durationUs) return seek(pos)
+        if (playing && pos < durationUs) return seek(pos).copy(cueEntryUs = cueEntryUs)
         val from = if (pos == durationUs) 0L else pos
         if (mode == VideoMode.FREE) return seek(from, true, nowUs + leadUs)
+            .copy(cueEntryUs = if (from == 0L) 0L else cueEntryUs)
         return if (room.isPlaying) snap(from, room, nowUs + leadUs - offsetUs) else this
     }
 
@@ -88,14 +95,17 @@ internal data class IndependentVideo(
              room: RoomPlan = RoomPlan(), offsetUs: Double = 0.0): IndependentVideo {
         val pos = head(nowUs, room, offsetUs)
         if (mode == VideoMode.BEAT) {
-            val delta = step.beats(grid) * if (forward) 1L else -1L
+            val direction = if (forward) 1L else -1L
+            val here = grid.barOf(grid.beatAt(pos))
+            val delta = if (step == BackStep.BEAT) direction else
+                grid.firstOf(here + direction * (if (step == BackStep.BAR) 1 else 4)) - grid.firstOf(here)
             if (diff != null) {
                 val next = aligned(room, diff + delta)
                 val target = next.fileNow(nowUs, room, offsetUs)
                 if (target >= durationUs || target < -0.5 && (!forward || fileNow(nowUs, room, offsetUs) >= 0)) return this
                 return next
             }
-            val next = pos + (delta * grid.beatUs).roundToLong()
+            val next = grid.anchorUs + grid.durationToBeat(grid.fractionalBeat(pos.toDouble()) + delta).roundToLong()
             return if (next in 0L..durationUs) seek(next) else this
         }
         val target = grid.stepTarget(pos, step, forward, playing, maximumUs = durationUs)
@@ -110,7 +120,7 @@ internal data class IndependentVideo(
 
     /** 严格同步时用同一个时钟样本完成对拍和步进。边界失败时连模式都不改。 */
     fun rescue(step: BackStep, forward: Boolean, nowUs: Long, room: RoomPlan, offsetUs: Double): IndependentVideo? {
-        if (!room.isPlaying || room.loop != null) return null
+        if (room.state == PlanState.STOPPED || room.loop != null) return null
         val locked = switchTo(VideoMode.BEAT, nowUs, room, offsetUs, fromSync = true) ?: return null
         if (!locked.following) return null
         val moved = locked.move(step, forward, nowUs, 0, room, offsetUs)
@@ -122,10 +132,10 @@ internal data class IndependentVideo(
     companion object {
         fun detach(room: RoomPlan, nowHostUs: Double, mapping: TrackTiming, durationUs: Long,
                    source: Grid?, point: ScorePoint?): IndependentVideo {
-            val grid = videoFileGrid(source, point, room.grid)
+            val grid = videoFileGrid(source, point, room.grid, mapping)
             val fileUs = if (room.state == PlanState.STOPPED) 0L
                 else mapping.at(room.videoTimeUs(nowHostUs)).roundToLong()
-            return IndependentVideo(RoomPlan(grid = grid), durationUs.coerceAtLeast(0L)).seek(fileUs)
+            return IndependentVideo(RoomPlan(grid = grid), durationUs.coerceAtLeast(0L), strict = mapping).seek(fileUs)
         }
     }
 }

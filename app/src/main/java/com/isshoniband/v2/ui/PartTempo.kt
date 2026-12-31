@@ -18,6 +18,7 @@ internal data class TempoMismatch(val file: File, val source: Grid, val target: 
 }
 
 internal fun PresetStore.mismatch(file: File, target: Grid, song: String = ""): TempoMismatch? {
+    if (target.variableTempo) return null
     val source = sourceGrid(file) ?: return null
     if (source.tempoCenti() == target.tempoCenti()) return null
     val point = point(file, song)

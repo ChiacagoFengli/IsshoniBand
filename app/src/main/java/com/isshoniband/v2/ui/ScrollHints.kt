@@ -116,9 +116,9 @@ internal fun ScrollColumn(
     verticalArrangement: Arrangement.Vertical = Arrangement.Top,
     background: Color = MaterialTheme.colorScheme.background,
     outer: Dp = 0.dp,
+    scroll: ScrollState = rememberScrollState(),
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val scroll = rememberScrollState()
     ScrollFrame(modifier, scroll, background, outer) {
         Column(Modifier.fillMaxWidth().verticalScroll(scroll).then(inside), verticalArrangement, content = content)
     }

@@ -167,11 +167,11 @@ fun LatencyTestDialog(onDismiss: () -> Unit) {
                     Button(elevation = null, onClick = { measure() }, border = buttonEdge(), modifier = Modifier.fillMaxWidth()) {
                         Text("跟拍校准")
                     }
-                    TextButton(onClick = {
+                    ActionPill(onClick = {
                         estimator = LatencyEstimator()
                         draft = original
                         preview()
-                    }, colors = textActionColors(), modifier = Modifier.fillMaxWidth()) {
+                    }, modifier = Modifier.fillMaxWidth()) {
                         Text("从当前值试听微调")
                     }
                 }
@@ -215,7 +215,7 @@ fun LatencyTestDialog(onDismiss: () -> Unit) {
                                 style = MaterialTheme.typography.titleLarge)
                         }
                     }
-                    TextButton(onClick = { stop(); stage = Stage.INTRO }, colors = textActionColors(),
+                    ActionPill(onClick = { stop(); stage = Stage.INTRO },
                         modifier = Modifier.fillMaxWidth()) { Text("取消跟拍") }
                 }
                 Stage.RESULT, Stage.PREVIEW -> {
@@ -251,10 +251,10 @@ fun LatencyTestDialog(onDismiss: () -> Unit) {
                                             before = false
                                             player.audioOffsetMs = draft
                                         })
-                                    TextButton(onClick = {
+                                    ActionPill(onClick = {
                                         before = !before
                                         player.audioOffsetMs = if (before) original else draft
-                                    }, enabled = original != draft, colors = textActionColors(),
+                                    }, enabled = original != draft,
                                         modifier = Modifier.fillMaxWidth()) {
                                         Text(if (before) "听调整值  $draft ms" else "听原值  $original ms")
                                     }
@@ -269,9 +269,9 @@ fun LatencyTestDialog(onDismiss: () -> Unit) {
                                 Button(elevation = null, onClick = { apply() }, border = buttonEdge(), modifier = Modifier.fillMaxWidth()) {
                                     Text("应用到本机")
                                 }
-                                TextButton(onClick = { saving = true }, colors = textActionColors(),
+                                ActionPill(onClick = { saving = true },
                                     modifier = Modifier.fillMaxWidth()) { Text("应用并保存为耳机预设") }
-                                TextButton(onClick = { measure() }, colors = textActionColors(),
+                                ActionPill(onClick = { measure() },
                                     modifier = Modifier.fillMaxWidth()) { Text("重新跟拍") }
                             }
                         }

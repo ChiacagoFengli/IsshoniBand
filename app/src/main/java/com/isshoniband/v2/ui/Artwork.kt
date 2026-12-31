@@ -21,7 +21,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.unit.dp
 
 internal enum class Symbol {
-    Tools, Transfer, Tuner, Radio, Library, Sliders, Headphones, Pulse, Align, Metronome, Person, People
+    Tools, Transfer, Tuner, Microphone, Radio, Library, Sliders, Headphones, Pulse, Align, Metronome, Person, People
 }
 
 /** 24 × 24 的线性图标。相邻文字负责提供无障碍标签。 */
@@ -49,6 +49,16 @@ internal fun BandIcon(
                         } else drawRoundRect(tint, Offset(x, y), Size(7.5f, 7.5f),
                             androidx.compose.ui.geometry.CornerRadius(2f), style = pen)
                     }
+                }
+                Symbol.Microphone -> {
+                    drawRoundRect(tint, Offset(8.75f, 2f), Size(6.5f, 12f),
+                        androidx.compose.ui.geometry.CornerRadius(3.25f), style = pen)
+                    path {
+                        moveTo(5.5f, 10.5f)
+                        cubicTo(5.5f, 20f, 18.5f, 20f, 18.5f, 10.5f)
+                    }
+                    line(12f, 17.8f, 12f, 22f)
+                    line(9f, 22f, 15f, 22f)
                 }
                 Symbol.Tuner -> {
                     path {

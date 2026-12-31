@@ -22,16 +22,16 @@ internal fun TrackActions(
     link: () -> Unit, rename: () -> Unit, delete: () -> Unit
 ) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp)) {
-        TextButton(onClick = listen, enabled = enabled, colors = textActionColors(),
+        ActionPill(onClick = listen, enabled = enabled,
             modifier = Modifier.weight(1f)) { Text(if (playing) "停止试听" else "试听") }
-        TextButton(onClick = locate, enabled = enabled, colors = textActionColors(),
+        ActionPill(onClick = locate, enabled = enabled,
             modifier = Modifier.weight(1f)) { Text("乐谱定位") }
     }
     PanelDivider()
     Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp)) {
-        TextButton(onClick = link, enabled = enabled, colors = textActionColors(), modifier = Modifier.weight(1.3f)) { Text("关联曲目") }
-        TextButton(onClick = rename, enabled = enabled, colors = textActionColors(), modifier = Modifier.weight(1f)) { Text("重命名") }
-        TextButton(onClick = delete, enabled = enabled, modifier = Modifier.weight(.9f)) {
+        ActionPill(onClick = link, enabled = enabled, modifier = Modifier.weight(1.3f)) { Text("关联曲目") }
+        ActionPill(onClick = rename, enabled = enabled, modifier = Modifier.weight(1f)) { Text("重命名") }
+        ActionPill(onClick = delete, enabled = enabled, modifier = Modifier.weight(.9f), danger = true) {
             Text("删除", color = MaterialTheme.colorScheme.error)
         }
     }

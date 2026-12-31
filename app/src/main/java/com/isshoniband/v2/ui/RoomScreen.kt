@@ -1,5 +1,8 @@
 package com.isshoniband.v2.ui
+import com.isshoniband.v2.sync.arrangementLabel
 
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -49,10 +52,13 @@ import androidx.compose.ui.unit.dp
 import com.isshoniband.v2.prefs.DevicePreset
 import com.isshoniband.v2.prefs.PresetStore
 import com.isshoniband.v2.rehearsal.RoomController
+import com.isshoniband.v2.rehearsal.CueStudio
+import com.isshoniband.v2.sync.CueRow
 import com.isshoniband.v2.sync.Clock
+import com.isshoniband.v2.sync.Cue
+import androidx.compose.runtime.key
 import com.isshoniband.v2.sync.VideoMode
 import com.isshoniband.v2.sync.videoFileGrid
-import com.isshoniband.v2.sync.BookmarkDraft
 import com.isshoniband.v2.sync.Role
 import com.isshoniband.v2.sync.RoomPlan
 import com.isshoniband.v2.sync.Session
@@ -112,6 +118,7 @@ fun RoomScreen(state: SessionState, context: Context) {
     val ctrl = controller ?: return
     val plan by Session.plan.collectAsState()
     val isHost = state.role == Role.HOST
+    if (state.pendingReview.isNotEmpty()) TrackWarning(state.pendingReview)
     val store = remember { PresetStore(context) }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val issue by ctrl.player.outputIssue.collectAsState()
@@ -131,7 +138,7 @@ fun RoomScreen(state: SessionState, context: Context) {
     fun canPick() = Session.controller.value === ctrl && Session.canPickTrack(songId) && !ctrl.loading
     var panel by remember(ctrl, roomKey) { mutableStateOf<RoomPanel?>(null) }
     val close = { panel = null; pickGp = false }
-    var bookmarkEditor by remember(ctrl) { mutableStateOf<BookmarkDraft?>(null) }
+    var bookmarkEditor by remember(ctrl, songId) { mutableStateOf<LabelRequest?>(null) }
 
     var match by remember(ctrl, songId, plan.grid, plan.isPlaying) { mutableStateOf<Pair<TempoMismatch, Boolean>?>(null) }
     var sourcePreview by remember(ctrl, songId, plan.isPlaying) { mutableStateOf<File?>(null) }
@@ -159,7 +166,7 @@ fun RoomScreen(state: SessionState, context: Context) {
             if (auto && !Session.plan.value.isPlaying) preview = PreviewRequest(file, true, false)
         }
     }
-    val video = ctrl.trackFile?.takeIf { ctrl.hasVideo }
+    val video = ctrl.trackFile?.takeIf { ctrl.hasVideo && !ctrl.invalidPosition }
     var showingScore by remember(ctrl, video) { mutableStateOf(ctrl.independentPlan() != null) }
     LaunchedEffect(plan.isPlaying, state.connected) {
         if ((plan.isPlaying && (panel == RoomPanel.TRACK || panel == RoomPanel.REFERENCE)) ||
@@ -219,9 +226,25 @@ fun RoomScreen(state: SessionState, context: Context) {
             ShareEntry(state, !plan.isPlaying && state.connected && !ctrl.loading) { panel = RoomPanel.SHARE }
         }
     }
+    var studio by remember(ctrl) { mutableStateOf<CueStudio?>(null) }
+    val openStudio: (CueRow?, Boolean) -> Unit = { row, editNow ->
+        if (studio == null && !ctrl.loading && Session.controller.value === ctrl &&
+            Session.state.value.bookmarks.songId == songId) {
+            if (state.personal && Session.plan.value.isPlaying) Session.pause()
+            studio = ctrl.openStudio(row).also { opened ->
+                if (editNow && row != null && opened.edit?.original?.key == row.key) opened.changing = opened.edit
+            }
+        }
+    }
+    if (studio == null && (!showingScore || video == null || gpDesk.showing != null)) CueCaption(ctrl, plan, position)
+    val inVideoMenu = showingScore && video != null && gpDesk.showing == null
+    val videoSound: @Composable () -> Unit = {
+        RoomSoundControls(ctrl, plan, selectedDevice, { panel = RoomPanel.MIX },
+            { panel = RoomPanel.DEVICE }, showAccent = true)
+    }
     val settings: @Composable () -> Unit = {
         RoomSettings(
-            ctrl, plan, isHost, selectedDevice, gp = gpDesk.takeIf { !showingScore },
+            ctrl, plan, isHost, selectedDevice, gp = gpDesk.takeIf { !showingScore }, showSound = !inVideoMenu,
             onLocate = {
                 if (canPick()) {
                     val file = ctrl.trackFile
@@ -234,12 +257,20 @@ fun RoomScreen(state: SessionState, context: Context) {
         )
     }
     val gpSource = gpDesk.showing
-    val marks: (@Composable () -> Unit)? = if (isHost || state.bookmarks.items.isNotEmpty()) ({
+    val marks: @Composable () -> Unit = {
         BookmarkSection(state.bookmarks, isHost, ctrl.fileName, plan.grid, isHost && state.members.size == 1,
-            picker, state.roomEndUs, edit = { bookmarkEditor = it })
-    }) else null
+            picker, state.roomEndUs, edit = { bookmarkEditor = it }, cueController = ctrl)
+    }
+    val toggleRoom: () -> Unit = {
+        if (Session.plan.value.isPlaying) Session.pause() else Session.play()
+    }
+    val team = if (isHost && showingScore && video != null && gpSource == null) VideoTeamActions(
+        state.roomEndUs, state.bookmarks, state.practice, seek, Session::rewind, toggleRoom
+    ) { step, forward ->
+        Session.stepBy(step, forward)?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+    } else null
     val room = ScoreRoom(plan, position, displayPosition, isHost, state.personal, ctrl.accentEnabled,
-        statusText(state, plan.isPlaying), if (issue != null) ctrl.player::retryOutput else null)
+        statusText(state, plan.isPlaying), if (issue != null) ctrl.player::retryOutput else null, team)
     if (gpSource != null) {
         androidx.compose.runtime.key(gpDesk, gpSource) {
             val reader = remember(gpDesk, gpSource) { GpReading(gpDesk, gpSource) {
@@ -260,7 +291,7 @@ fun RoomScreen(state: SessionState, context: Context) {
                 } else {
                     if (isHost) Panel {
                         SettingRow("节拍器编排", Symbol.Metronome,
-                            detail = plan.grid.tempoLabel + " BPM · " + plan.grid.meterLabel,
+                            detail = plan.grid.arrangementLabel,
                             enabled = !plan.isPlaying, onClick = { panel = RoomPanel.SONG })
                     }
                     RoomSoundControls(ctrl, plan, selectedDevice, { panel = RoomPanel.MIX },
@@ -294,24 +325,15 @@ fun RoomScreen(state: SessionState, context: Context) {
             if (error == null) picker.cancel()
             else Toast.makeText(context, error, Toast.LENGTH_SHORT).show()
         }
-        val toggleRoom: () -> Unit = {
-            if (Session.plan.value.isPlaying) Session.pause() else Session.play()
-        }
         val viewer = if (local != null) {
             independentControls(local, ctrl, room, state.bookmarks, store, video, changeMode)
         } else {
-            val rescue = plan.isPlaying && state.practice == null
-            val stepGrid = if (rescue) remember(video, plan.grid, ctrl.savedPoint) {
-                videoFileGrid(store.videoSource(video, plan.grid), ctrl.savedPoint, plan.grid)
-            } else plan.grid
+            val stepGrid = remember(video, plan.grid, ctrl.savedPoint, ctrl.trackTiming) {
+                videoFileGrid(store.videoSource(video, plan.grid), ctrl.savedPoint, plan.grid, ctrl.trackTiming)
+            }
             val playback = ScorePlayback(isHost, displayPosition, state.roomEndUs, state.bookmarks, state.practice,
-                seek, toggleRoom, { step, forward ->
-                    // 不按第二次读取的播放状态切换作用对象，避免恰逢起拍时误跳全队。
-                    val error = if (rescue) {
-                        ctrl.rescueVideo(step, forward).also { if (it == null) picker.cancel() }
-                    } else if (Session.plan.value === plan && ctrl.independentPlan() == null) {
-                        Session.stepBy(step, forward)
-                    } else null
+                seek, {}, { step, forward ->
+                    val error = ctrl.rescueVideo(step, forward).also { if (it == null) picker.cancel() }
                     error?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
                 }, changeMode, room, grid = plan.grid, trackStartUs = ctrl.trackTiming.scoreAt(0L), stepGrid = stepGrid)
             ScorePanel(playback, marks)
@@ -330,15 +352,15 @@ fun RoomScreen(state: SessionState, context: Context) {
                 }
             },
             playing = local?.playing ?: (plan.isPlaying && state.clockReady), offsetUs = 0L,
-            gestures = SoftwarePrefs.gestures, onExit = exit, playback = viewer.playback, marks = viewer.marks
+            gestures = SoftwarePrefs.gestures, onExit = exit, playback = viewer.playback, marks = viewer.marks,
+            caption = { modifier -> CueCaption(ctrl, plan, position, inVideo = true, modifier = modifier) }
         ) { closeMenu ->
             ScoreMenu(closeMenu, exit, isHost, plan.isPlaying, ctrl.trackMuted, ctrl::setTrackMuted,
                 Session::rewind, toggleRoom, viewer.playback) {
                 soundNotice()
+                videoSound()
                 if (local == null && !state.personal) songHeader()
                 StatusBanner(state, plan.isPlaying)
-                if (!state.personal || local != null) BeatDeck(plan, position, ctrl.accentEnabled, ctrl::toggleAccent,
-                    landscape = false, isHost = isHost, metronomeOnly = pureClick || local != null)
                 if (local == null) {
                     TrackPanel(ctrl, state, plan, displayPosition, seek, picker, onEditMark = { bookmarkEditor = it }) {
                         panel = RoomPanel.TRACK
@@ -347,8 +369,8 @@ fun RoomScreen(state: SessionState, context: Context) {
                     settings()
                 } else {
                     Panel(inset = 12.dp) {
-                        val tempo = if (local.mode == VideoMode.BEAT) plan.grid.tempoLabel else local.grid.tempoLabel
-                        Text("${local.mode.label} · $tempo BPM", style = MaterialTheme.typography.titleSmall)
+                        val tempo = (if (local.mode == VideoMode.BEAT) plan.grid else local.grid).arrangementLabel
+                        Text("${local.mode.label} · $tempo", style = MaterialTheme.typography.titleSmall)
                         SupportingText(ctrl.fileName)
                         Spacer(Modifier.height(8.dp))
                         BeatsPerBarPicker(local.grid, !local.playing, ctrl::videoMeter)
@@ -357,11 +379,9 @@ fun RoomScreen(state: SessionState, context: Context) {
                     }
                     if (isHost) Panel {
                         SettingRow("节拍器编排", Symbol.Metronome,
-                            detail = "${plan.grid.tempoLabel} BPM · ${plan.grid.meterLabel}",
+                            detail = plan.grid.arrangementLabel,
                             enabled = !plan.isPlaying, onClick = { panel = RoomPanel.SONG })
                     }
-                    RoomSoundControls(ctrl, plan, selectedDevice, { panel = RoomPanel.MIX },
-                        { panel = RoomPanel.DEVICE }, showAccent = false)
                 }
                 if (!state.personal) MembersPanel(state)
             }
@@ -392,11 +412,14 @@ fun RoomScreen(state: SessionState, context: Context) {
             val details: @Composable () -> Unit = {
                 Column(Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (landscape) RoomTitle(state, Modifier.padding(horizontal = 6.dp, vertical = 4.dp))
+                    if (state.roomEndUs > 0L) Panel(inset = 10.dp) {
+                        RoomTimeline(displayPosition, state.roomEndUs, isHost, ctrl, state.bookmarks, state.practice, seek, plan)
+                    }
                     songHeader()
                     soundNotice()
                     StatusBanner(state, plan.isPlaying)
                     TrackPanel(ctrl, state, plan, displayPosition, seek, picker, onEditMark = { bookmarkEditor = it },
-                        onScore = { showingScore = true }, gp = gpDesk,
+                        onScore = { showingScore = true }, onWorkspace = openStudio, gp = gpDesk,
                         onPickGp = { pickGp = true; panel = RoomPanel.TRACK }) {
                         pickGp = false
                         panel = RoomPanel.TRACK
@@ -432,6 +455,12 @@ fun RoomScreen(state: SessionState, context: Context) {
         }
     }
 
+    studio?.let { workspace ->
+        key(workspace) {
+            if (workspace.compatible()) CueStudioScreen(workspace, state, plan.isPlaying) { studio = null }
+            else androidx.compose.runtime.LaunchedEffect(workspace) { studio = null }
+        }
+    }
     sourcePreview?.let { file ->
         val book = remember(file) { store.previewBook(file.name) }
         BeatPreview(file, book.savedGrid ?: plan.grid, store.point(file), book.snapshot.items, autoStart = true,
@@ -444,11 +473,10 @@ fun RoomScreen(state: SessionState, context: Context) {
             }, onDismiss = { sourcePreview = null; panel = RoomPanel.TRACK })
     }
 
-    bookmarkEditor?.let { draft ->
-        if (isHost && draft.revision == state.bookmarks.revision &&
-            state.bookmarks.items.any { it.id == draft.mark.id }
-        ) {
-            BookmarkEditor(draft, plan.grid, state.roomEndUs) { bookmarkEditor = null }
+    bookmarkEditor?.let { request ->
+        key(ctrl, songId, request) {
+            RoomLabelEditor(ctrl, state, plan.grid, request,
+                close = { bookmarkEditor = null }, record = { openStudio(it, false) })
         }
     }
 
@@ -585,10 +613,16 @@ private fun RoomTitle(state: SessionState, modifier: Modifier = Modifier) {
         return
     }
     val host = state.role == Role.HOST
-    val status = if (host) "主机" else "成员 · ${syncLabel(state)}"
+    val busy = state.members.count { it.editingCues }
+    val status = when {
+        host && busy > 0 -> "${busy} 人正在编辑 · 主机"
+        host -> "主机"
+        else -> "成员 · ${syncLabel(state)}"
+    }
     val colors = MaterialTheme.colorScheme
     val statusColor = when {
         state.reconnecting || state.error.isNotEmpty() -> colors.error
+        host && busy > 0 -> colors.secondary
         state.clockReady -> colors.primary
         else -> colors.secondary
     }
@@ -637,6 +671,7 @@ private fun RoomSettings(
     isHost: Boolean,
     selectedDevice: DevicePreset?,
     gp: GpDesk?,
+    showSound: Boolean,
     onLocate: () -> Unit,
     onSong: () -> Unit,
     onMix: () -> Unit,
@@ -644,7 +679,7 @@ private fun RoomSettings(
 ) {
     val grid = plan.grid
     val song = run {
-        "${grid.tempoLabel} BPM · ${grid.meterLabel} · ${grid.countInLabel}" +
+        "${grid.arrangementLabel} · ${grid.countInLabel}" +
             if (!grid.active) " · 已关拍声" else if (grid.countOnly) " · 仅预备拍" else ""
     }
     val point = ctrl.scorePoint
@@ -686,7 +721,7 @@ private fun RoomSettings(
             Symbol.Metronome, detail = song, onClick = if (isHost) onSong else null
         )
     }
-    RoomSoundControls(ctrl, plan, selectedDevice, onMix, onDevice, showAccent = ctrl.personal && ctrl.hasVideo)
+    if (showSound) RoomSoundControls(ctrl, plan, selectedDevice, onMix, onDevice, showAccent = ctrl.personal && ctrl.hasVideo)
 }
 
 @Composable
@@ -713,6 +748,7 @@ private fun MembersPanel(state: SessionState) {
             val label = listOfNotNull(
                 if (host) "主机" else null,
                 if (self) "我" else null,
+                if (member.editingCues) "正在编辑提示" else null,
                 if (!member.ready) "对时中" else null
             ).joinToString(" · ")
             Row(
@@ -763,9 +799,7 @@ private fun MembersPanel(state: SessionState) {
         if (state.role == Role.HOST) for (ip in state.hostIps) {
             val context = LocalContext.current
             val address = "$ip:${state.hostPort}"
-            SupportingText(
-                "房间地址  $address",
-                Modifier.clickable(onClickLabel = "复制房间地址") {
+            ActionPill(onClick = {
                     val copied = runCatching {
                         val clipboard = checkNotNull(context.getSystemService(ClipboardManager::class.java))
                         clipboard.setPrimaryClip(ClipData.newPlainText("房间地址", address))
@@ -773,8 +807,21 @@ private fun MembersPanel(state: SessionState) {
                     Toast.makeText(
                         context, if (copied) "已复制到剪贴板" else "复制失败，请重试", Toast.LENGTH_SHORT
                     ).show()
-                }.padding(top = 14.dp, bottom = 10.dp)
-            )
+            }) {
+                Text("房间地址  $address")
+                val ink = androidx.compose.material3.LocalContentColor.current
+                androidx.compose.foundation.Canvas(Modifier.padding(start = 8.dp).size(16.dp)
+                    .semantics { contentDescription = "复制房间地址" }) {
+                    val stroke = androidx.compose.ui.graphics.drawscope.Stroke(1.4.dp.toPx())
+                    drawRect(ink, androidx.compose.ui.geometry.Offset(size.width * .27f, size.height * .27f),
+                        androidx.compose.ui.geometry.Size(size.width * .65f,size.height * .65f), style = stroke)
+                    drawPath(androidx.compose.ui.graphics.Path().apply {
+                        moveTo(size.width*.7f,size.height*.08f)
+                        lineTo(size.width*.08f,size.height*.08f)
+                        lineTo(size.width*.08f,size.height*.7f)
+                    },ink,style=stroke)
+                }
+            }
         }
     }
 }

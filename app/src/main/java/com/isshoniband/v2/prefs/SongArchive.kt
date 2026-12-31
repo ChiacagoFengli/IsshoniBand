@@ -1,4 +1,5 @@
 package com.isshoniband.v2.prefs
+import com.isshoniband.v2.sync.*
 
 import com.isshoniband.v2.audio.WaveCache
 import com.isshoniband.v2.audio.writeHashed
@@ -41,7 +42,8 @@ data class SongPackage(
     val loop: List<String> = emptyList()
 ) {
     fun checked(): SongPackage {
-        require(format == 1) { "这个曲目包需要使用更新的版本打开。" }
+        song.lanes.validateLanes(tracks.map { it.name }.toSet())
+        require(format in song.formatVersion()..3) { "这个曲目包需要使用更新的版本打开。" }
         require(song.name.isNotBlank() && song.name.length <= 180 && song.name.none { it.isISOControl() })
         require(song.bpm in RoomBpmRange && song.beatsPerBar in 1..12 && song.countInBars in 0..8)
         require(song.countInBeats == null || song.countInBeats in CountInBeatRange)
@@ -51,7 +53,7 @@ data class SongPackage(
         require(marks.none { it.name.length > BookmarkNameLimit }) { "有书签名称过长，请缩短至 ${BookmarkNameLimit} 字以内。" }
         require(marks.size <= BookmarkCountLimit && marks.map { it.id }.distinct().size == marks.size)
         require(marks.all { mark ->
-            mark.id.isNotBlank() && mark.id.length <= 120 &&
+            mark.validOffset && mark.id.isNotBlank() && mark.id.length <= 120 &&
                 mark.positionMs in 0L..BookmarkArchiveLimitMs &&
                 ((mark.bar == null && mark.beat == null) ||
                     (mark.bar != null && mark.bar in 1..1_000_000 && mark.beat != null && mark.beat in 1..12))
@@ -79,12 +81,18 @@ data class SongPackage(
     companion object { private const val MAX_TIME_US = 86_400_000_000L }
 }
 
+internal fun TrackPreset.formatVersion() = when {
+    bookmarks.any { it.offsetMs != 0 } -> 3
+    lanes.isNotEmpty() || bookmarks.any { it.structural } -> 2
+    else -> 1
+}
+
 internal object SongArchive {
     private const val INDEX = "isshoni.json"
     private const val MANIFEST_LIMIT = 1024 * 1024
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    fun write(output: OutputStream, manifest: SongPackage, files: List<File>, valid: () -> Boolean = { true }) {
+    fun write(output: OutputStream, manifest: SongPackage, files: List<File>, valid: () -> Boolean = { true }, directory: File? = null) {
         manifest.checked()
         require(files.size == manifest.tracks.size)
         val bytes = json.encodeToString(SongPackage.serializer(), manifest).toByteArray()
@@ -104,6 +112,13 @@ internal object SongArchive {
                 check(written == track.bytes)
                 zip.closeEntry()
             }
+            manifest.song.lanes.voices().forEach { (hash, size) ->
+                val src = requireNotNull(directory).voice(hash)
+                require(src.isFile && src.length() == size) { "提示语音缺失，请重新录制。" }
+                zip.putNextEntry(ZipEntry("cue/$hash"))
+                src.inputStream().use { check(copyBounded(it, zip, size, buffer, valid) == size) }
+                zip.closeEntry()
+            }
         }
     }
 
@@ -114,6 +129,8 @@ internal object SongArchive {
     ): T {
         check(directory.isDirectory || directory.mkdirs()) { "无法打开本机曲库。" }
         val staging = mutableListOf<File>()
+        val voices = linkedMapOf<File,File>()
+        val newVoices = mutableListOf<File>()
         val hashes = mutableListOf<String>()
         val additions = mutableListOf<File>()
         var saved = false
@@ -136,6 +153,14 @@ internal object SongArchive {
                     require(track.sha256 == null || track.sha256 == hashes.last()) { "分轨内容和清单不符。" }
                     validate(temp)
                 }
+                data.song.lanes.voices().forEach { (hash,size) ->
+                    require(zip.nextEntry?.name == "cue/$hash") { "曲目缺少提示语音。" }
+                    val temp = File.createTempFile("cue-", ".part", directory)
+                    voices[temp] = directory.voice(hash)
+                    require(writeHashed(temp) { output ->
+                        require(copyBounded(zip, output, size, buffer, valid) == size)
+                    } == hash) { "提示语音校验失败。" }
+                }
                 require(zip.nextEntry == null) { "曲目包包含未登记的文件。" }
                 data
             }
@@ -152,11 +177,20 @@ internal object SongArchive {
                 additions.add(target)
             }
             check(valid()) { "操作已取消。" }
+            voices.forEach { (temp, file) ->
+                file.parentFile!!.mkdirs()
+                if (!file.exists()) {
+                    Files.move(temp.toPath(), file.toPath())
+                    newVoices += file
+                } else require(file.readBytes().contentEquals(temp.readBytes()))
+            }
             val result = commit(manifest, additions.toList())
             saved = true
             additions.forEachIndexed { i, file -> waves?.register(file, hashes[i]) }
             return result
         } finally {
+            voices.keys.forEach { it.delete() }
+            if (!saved) newVoices.forEach { it.delete() }
             staging.forEach { it.delete() }
             if (!saved) additions.forEach { it.delete() }
         }

@@ -172,15 +172,15 @@ internal class GpCourse(
 
     fun endUs(grid: Grid, offset: Double): Long =
         if (warning == null && accepts(grid.beatsPerBar) && offset.isFinite() && offset < length)
-            ceil((length - offset) * grid.beatUs).toLong() else 0L
+            ceil(grid.durationToBeat(length - offset)).toLong() else 0L
 }
 
 // The room and score both round down to whole microseconds. Snap to the exact
 // tick at that boundary so a tap on a fractional pickup never lands one bar early.
 internal fun gpBeat(us: Double, grid: Grid): Double {
-    val raw = (us - grid.anchorUs) / grid.beatUs
+    val raw = grid.fractionalBeat(us)
     val next = ceil(raw * QUARTER) / QUARTER
-    return if (floor(grid.anchorUs + next * grid.beatUs) <= us) next else raw
+    return if (floor(grid.anchorUs + grid.durationToBeat(next)) <= us) next else raw
 }
 
 @Serializable

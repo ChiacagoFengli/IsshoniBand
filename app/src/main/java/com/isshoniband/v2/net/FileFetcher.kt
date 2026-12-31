@@ -1,4 +1,5 @@
 package com.isshoniband.v2.net
+import com.isshoniband.v2.sync.*
 
 import android.content.Context
 import com.isshoniband.v2.audio.*
@@ -15,6 +16,7 @@ internal class IncomingParts(private val target: File, private val waves: WaveCa
     constructor(app: Context) : this(File(app.filesDir, "tracks"), waveformCache(app))
     @Volatile private var active: Socket? = null
     @Volatile private var cancelled = false
+    private val voices = linkedMapOf<File,File>()
     private val temps = mutableListOf<File>()
     private val prepared = mutableListOf<File>()
     private val hashes = mutableListOf<String>()
@@ -31,7 +33,7 @@ internal class IncomingParts(private val target: File, private val waves: WaveCa
 
     fun fetch(
         listing: ShareListing, address: String, indices: List<Int>, reuse: (File, PackedTrack) -> Boolean,
-        current: () -> Boolean, validate: (File) -> Unit = { AudioDecoder.validate(it) },
+        current: () -> Boolean, validate: (File) -> Unit = { AudioDecoder.validate(it) }, withVoices: Boolean = true,
         progress: (Int, Int) -> Unit
     ) {
         fun valid() = !cancelled && current()
@@ -85,13 +87,40 @@ internal class IncomingParts(private val target: File, private val waves: WaveCa
             check(valid())
             prepared += temp
         }
+        if (!withVoices) return
+        val keys = listing.data.song.lanes.voices().keys.toList()
+        data.song.lanes.voices().forEach { (hash,size) ->
+            check(valid())
+            val file = target.voice(hash)
+            val temp = File.createTempFile("cue-", ".part", target)
+            temps += temp
+            val actual = writeHashed(temp) { output ->
+                Socket().use { socket ->
+                    active = socket
+                    socket.soTimeout = 15000
+                    socket.connect(InetSocketAddress(address, listing.port), 4000)
+                    transferOffer(socket, listing.request(listing.data.tracks.size + keys.indexOf(hash)), size, output, ::valid) {}
+                    active = null
+                }
+            }
+            require(actual == hash && temp.length() == size) { "提示语音校验失败" }
+            if (file.exists()) require(file.readBytes().contentEquals(temp.readBytes()))
+            else voices[temp] = file
+        }
     }
 
     /** 只在本机房间状态仍有效的情况下调用，不跨线程修改正在使用的曲目。 */
     fun commit(data: SongPackage, current: () -> Boolean, save: (List<File>, Set<File>) -> Unit): List<File> {
         require(prepared.size == data.tracks.size)
         val added = mutableSetOf<File>()
+        val installed = mutableListOf<File>()
         val files = try {
+            voices.forEach { (temp,file) ->
+                check(!cancelled && current())
+                file.parentFile!!.mkdirs()
+                Files.move(temp.toPath(), file.toPath())
+                installed += file
+            }
             val files = prepared.mapIndexed { i, source ->
                 check(!cancelled && current() && source.isFile && source.length() == data.tracks[i].bytes)
                 if (source !in temps) source else {
@@ -105,6 +134,7 @@ internal class IncomingParts(private val target: File, private val waves: WaveCa
             save(files, added)
             files
         } catch (failure: Throwable) {
+            installed.forEach { it.delete() }
             added.forEach { it.delete() }
             throw failure
         }

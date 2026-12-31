@@ -1,4 +1,5 @@
 package com.isshoniband.v2.ui
+import com.isshoniband.v2.sync.issue
 
 import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
@@ -25,13 +26,15 @@ internal class LocalScoreBookmarks(
 ) {
     var book by mutableStateOf(RoomBookmarks(items = initial.sortedBy { target(it) }))
         private set
-    var draft by mutableStateOf<BookmarkDraft?>(null)
+    var draft by mutableStateOf<LabelRequest?>(null)
     val picker = PracticePicker(null)
     fun target(mark: SongBookmark) = mark.fileUs(grid)
     private fun save(next: List<SongBookmark>) {
         val ordered = next.sortedBy { target(it) }
         if (persist(ordered)) book = book.copy(revision = book.revision + 1, items = ordered)
     }
+    fun newLabel() = BookmarkDraft(book.revision, SongBookmark(UUID.randomUUID().toString(),
+        ((position() ?: 0L) / 1000L).coerceIn(0L, BookmarkArchiveLimitMs)), creating = true)
     fun add(): String? {
         val ms = (position() ?: return null) / 1000L
         if (book.items.size >= BookmarkCountLimit) return title + "书签已满"
@@ -46,7 +49,12 @@ internal class LocalScoreBookmarks(
         return null
     }
     fun finish(request: BookmarkDraft, result: SongBookmark?) {
-        if (request.revision == book.revision) save(book.items.mapNotNull {
+        if (request.revision != book.revision) return
+        if (request.creating) {
+            if (result != null && book.items.size < BookmarkCountLimit) save(book.items + result)
+            return
+        }
+        save(book.items.mapNotNull {
             if (it.id == request.mark.id) result else it
         })
     }
@@ -58,10 +66,10 @@ internal data class ProjectedMark(val original: SongBookmark, val fileUs: Long)
 @Composable
 internal fun ScoreMarkList(
     local: LocalScoreBookmarks, grid: Grid, durationUs: Long, shared: List<ProjectedMark>,
-    following: Boolean, onJump: (Long) -> Unit
+    following: Boolean, cueController: RoomController? = null, onJump: (Long) -> Unit
 ) {
     BookmarkSection(local.book, true, "", grid, false, local.picker, durationUs,
-        edit = { local.draft = it }, local = local)
+        edit = { local.draft = it }, local = local, cueController = cueController)
     SupportingText(if (following) "点书签只调整本机到最近的整拍，保持跟随。"
         else local.title + "书签保存在本机。点书签仅暂停并定位本机" + local.title + "。")
     if (shared.isNotEmpty()) {
@@ -103,6 +111,7 @@ internal fun independentControls(
     val linkedTiming = ctrl.trackTiming
     val projected = remember(shared, plan.grid, linkedTiming, grid, end) {
         shared.items.mapNotNull {
+            if (it.issue(plan.grid) != null) return@mapNotNull null
             val us = it.videoUs(plan.grid, grid, linkedTiming)
             if (us in 0L..end) ProjectedMark(it, us) else null
         }.sortedBy { it.fileUs }
@@ -128,7 +137,10 @@ internal fun independentControls(
     }, ctrl::moveVideo, changeMode, room, mode = video.mode, grid = grid, diff = video.diff,
         trackStartUs = video.timing?.scoreAt(0L) ?: 0.0)
     local.draft?.let { request ->
-        BookmarkEditor(request, grid, end, localSave = { local.finish(request, it) }) { local.draft = null }
+        BookmarkEditor(request, grid, end, scoreOnly = true, save = {
+            local.finish(request.draft, it.mark)
+            true
+        }) { local.draft = null }
     }
-    return ScorePanel(controls) { ScoreMarkList(local, grid, end, projected, video.following, ctrl::seekVideo) }
+    return ScorePanel(controls) { ScoreMarkList(local, grid, end, projected, video.following, ctrl, ctrl::seekVideo) }
 }

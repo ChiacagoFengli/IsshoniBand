@@ -1,4 +1,5 @@
 package com.isshoniband.v2.ui
+import com.isshoniband.v2.sync.arrangementLabel
 
 import android.net.Uri
 import android.content.Context
@@ -125,7 +126,7 @@ internal fun SongShelf(
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(elevation = null, onClick = { create?.invoke() }, modifier = Modifier.weight(1f), border = buttonEdge(),
                     contentPadding = PaddingValues(8.dp)) { Text("新建曲目") }
-                TextButton(onClick = { quick?.invoke() }, colors = textActionColors(),
+                FilledTonalButton(elevation = null, onClick = { quick?.invoke() }, border = buttonEdge(secondary = true),
                     modifier = Modifier.weight(1f), contentPadding = PaddingValues(8.dp)) { Text("先用节拍器") }
             }
         }
@@ -148,7 +149,7 @@ internal fun SongShelf(
                     ).joinToString(" · ")
                     Panel {
                         SettingRow(song.name, if (count == 0) Symbol.Metronome else Symbol.Library,
-                            detail = "${song.grid().tempoLabel} BPM · ${song.grid().meterLabel} · $parts · ${song.bookmarks.size} 个书签",
+                            detail = "${song.grid().arrangementLabel} · $parts · ${song.bookmarks.size} 个书签",
                             value = if (choose != null) "" else if (open) "收起" else "展开",
                             enabled = !busy,
                             onClick = when {
@@ -162,9 +163,9 @@ internal fun SongShelf(
                         if (choose == null && open) {
                             PanelDivider()
                             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-                                TextButton(enabled = !busy, colors = textActionColors(), modifier = Modifier.weight(1f),
+                                ActionPill(enabled = !busy, modifier = Modifier.weight(1f),
                                     onClick = { naming = song.name to true }) { Text("重命名") }
-                                TextButton(enabled = !busy, colors = textActionColors(), modifier = Modifier.weight(1f),
+                                ActionPill(enabled = !busy, modifier = Modifier.weight(1f),
                                     onClick = { naming = song.name to false }) { Text("另存为") }
                             }
                             PanelDivider()
@@ -172,34 +173,34 @@ internal fun SongShelf(
                                 Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
                                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                                     Text(track, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                                    TextButton(enabled = !busy, colors = textActionColors(), onClick = {
+                                    ActionPill(enabled = !busy, onClick = {
                                         catalog = store.assignPart(song.name, track, false)
-                                    }) { Text("移出") }
+                                    }, danger = true) { Text("移出") }
                                 }
                             }
                             for (score in scores) {
                                 Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
                                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                                     Text(score.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                                    TextButton(enabled = !busy, colors = textActionColors(), onClick = {
+                                    ActionPill(enabled = !busy, onClick = {
                                         store.gp.detach(score.id, song.name)
                                         gpRevision++
-                                    }) { Text("移出") }
+                                    }, danger = true) { Text("移出") }
                                 }
                             }
                             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-                                TextButton(enabled = !busy, colors = textActionColors(), modifier = Modifier.weight(1f),
+                                ActionPill(enabled = !busy, modifier = Modifier.weight(1f),
                                     onClick = { addingGp = false; addingTo = song.name }) { Text("添加分轨") }
-                                TextButton(enabled = !busy, colors = textActionColors(), modifier = Modifier.weight(1f),
+                                ActionPill(enabled = !busy, modifier = Modifier.weight(1f),
                                     onClick = { addingGp = true; addingTo = song.name }) { Text("添加 GP 谱") }
                             }
                             if (scores.isNotEmpty()) SupportingText("GP 谱仅在本机，不随曲目包导出。", Modifier.padding(horizontal = 16.dp))
                             PanelDivider()
                             Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), horizontalArrangement = Arrangement.End) {
-                                TextButton(enabled = !busy, onClick = { pending = song.name }) {
+                                ActionPill(enabled = !busy, onClick = { pending = song.name }, danger = true) {
                                     Text("移除", color = MaterialTheme.colorScheme.error)
                                 }
-                                TextButton(enabled = !busy, colors = textActionColors(), onClick = {
+                                ActionPill(enabled = !busy, onClick = {
                                     exporting = song.name
                                     exporter.launch(song.name.replace('/', '_').replace('\\', '_') + ".isshoni.zip")
                                 }) { Text("导出曲目包") }

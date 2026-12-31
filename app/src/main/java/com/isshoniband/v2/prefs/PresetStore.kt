@@ -1,6 +1,8 @@
 package com.isshoniband.v2.prefs
+import com.isshoniband.v2.sync.*
 
 import android.content.Context
+import com.isshoniband.v2.sync.withArrangement
 import com.isshoniband.v2.sync.Grid
 import com.isshoniband.v2.sync.tempoCenti
 import com.isshoniband.v2.sync.inVideoGrid
@@ -51,9 +53,10 @@ data class TrackPreset(
     val autoBpmCenti: Int? = null,
     val clickEnabled: Boolean = true,
     val countOnly: Boolean = false,
-    val countInBeats: Int? = null
+    val countInBeats: Int? = null,
+    val lanes: List<CueLane> = emptyList()
 ) {
-    fun grid(active: Boolean = clickEnabled) = Grid(bpm, beatsPerBar, anchorUs, active, countInBars, autoBpmCenti, countOnly = countOnly, countInBeats = countInBeats)
+    fun grid(active: Boolean = clickEnabled) = Grid(bpm, beatsPerBar, anchorUs, active, countInBars, autoBpmCenti, countOnly = countOnly, countInBeats = countInBeats).withArrangement(bookmarks)
 }
 
 /** 音轨对齐：记录「本机分轨文件相对歌曲起点的偏移」，只有自己用得上 */
@@ -174,15 +177,16 @@ class PresetStore(context: Context) {
         if (!gp.remove(score)) return false
         val old = readLibrary().files
         val key = gpDraftKey(score.id)
-        val next = old.copy(drafts = old.drafts - key, grids = old.grids - key,
+        val next = old.copy(cueDrafts = old.cueDrafts - key, drafts = old.drafts - key, grids = old.grids - key,
             loopMarks = old.loopMarks - "file:$key")
-        if (old != next) sp.edit().putString(KEY_SONG_FILES, json.encodeToString(SongFiles.serializer(), next)).apply()
+        if (old != next) saveLibrary(readLibrary().copy(files = next), selectedTrack())
         return true
     }
 
     fun removeFile(file: File): Boolean = synchronized(IMPORT_LOCK) {
         if (file.parentFile != directory || !file.isFile) return@synchronized false
-        val old = readLibrary().files
+        val original = readLibrary()
+        val old = original.files
         val keys = fileSettings(file, old)
         if (!file.delete()) return@synchronized false
         waves.removed(file)
@@ -191,11 +195,15 @@ class PresetStore(context: Context) {
             presets = old.presets - file.name, extraSongs = old.extraSongs - file.name,
             chosen = old.chosen.filterValues { it != file.name },
             personalChosen = old.personalChosen.filterValues { it != file.name },
+            cueDrafts = (old.cueDrafts - file.name).mapValues { it.value.moveMedia(file.name, "") },
             grids = old.grids - file.name,
             loopMarks = old.loopMarks - "file:${file.name}"
         )
+        val tracks = readLibrary().tracks.map { it.copy(lanes = it.lanes.moveMedia(file.name, "")) }
         sp.edit().also { edit -> keys.forEach { edit.remove(it) } }
+            .putString(KEY_TRACKS, json.encodeToString(trackSerializer, tracks))
             .putString(KEY_SONG_FILES, json.encodeToString(SongFiles.serializer(), files)).apply()
+        releaseVoices(original, SongLibrary(tracks,files))
         true
     }
 
@@ -213,9 +221,11 @@ class PresetStore(context: Context) {
         old.keys.zip(newKeys).forEach { (before, after) ->
             edit.putString(after, old[before]).remove(before)
         }
+        val originals = readLibrary().tracks
+        edit.putString(KEY_TRACKS, json.encodeToString(trackSerializer, originals.map { it.copy(lanes = it.lanes.moveMedia(file.name, name)) }))
         if (!edit.putString(KEY_SONG_FILES, json.encodeToString(SongFiles.serializer(), next)).commit()) {
             if (target.renameTo(file)) {
-                val restore = sp.edit()
+                val restore = sp.edit().putString(KEY_TRACKS, json.encodeToString(trackSerializer, originals))
                 old.forEach { (key, value) -> restore.putString(key, value) }
                 newKeys.forEach { restore.remove(it) }
                 restore.putString(KEY_SONG_FILES, json.encodeToString(SongFiles.serializer(), previous)).apply()
@@ -321,7 +331,7 @@ class PresetStore(context: Context) {
 
     internal fun librarySnapshot() = readLibrary()
 
-    internal fun sharing(songName: String, files: List<File>, valid: () -> Boolean): SongPackage {
+    internal fun sharing(songName: String, files: List<File>, personal: List<CueLane> = emptyList(), valid: () -> Boolean): SongPackage {
         val library = readLibrary()
         val arrangement = if (songName.isEmpty()) TrackPreset("独立分轨")
             else library.tracks.first { it.name == songName }.copy(anchorUs = 0, audioVolume = 100)
@@ -330,7 +340,8 @@ class PresetStore(context: Context) {
             if (songName.isNotEmpty()) check(library.files.containsPart(songName, file.name))
             packed(file, songName, checkNotNull(waves.identify(file, valid)) { "读取分轨失败。" })
         }
-        return SongPackage(1, arrangement, tracks,
+        val share = arrangement.copy(lanes = personal)
+        return SongPackage(share.formatVersion(), share, tracks,
             files.indexOfFirst { it.name == library.files.chosen[songName] }.takeIf { it >= 0 },
             if (songName.isEmpty()) emptyList() else library.files.loopMarks["preset:$songName"].orEmpty()).checked()
     }
@@ -381,11 +392,11 @@ class PresetStore(context: Context) {
             File(directory, key).also { require(it.isFile) { "分轨 $key 已移除" } }
         }
         val chosen = book.files.chosen[name]
-        val manifest = SongPackage(1, song.copy(anchorUs = 0, audioVolume = 100),
+        val manifest = SongPackage(song.formatVersion(), song.copy(anchorUs = 0, audioVolume = 100),
             files.map { packed(it, name) },
             if (chosen == null) files.indices.firstOrNull() else files.indexOfFirst { it.name == chosen }.takeIf { it >= 0 },
             book.files.loopMarks["preset:$name"].orEmpty())
-        SongArchive.write(output, manifest, files, valid)
+        SongArchive.write(output, manifest, files, valid, directory)
     }
 
     internal fun importSong(input: java.io.InputStream, directory: File, valid: () -> Boolean = { true }): String =
@@ -414,11 +425,26 @@ class PresetStore(context: Context) {
         val files = if (raw.isNullOrEmpty()) SongFiles() else {
             runCatching { json.decodeFromString(SongFiles.serializer(), raw) }.getOrDefault(SongFiles())
         }
-        return SongLibrary(readTracks(), files)
+        return SongLibrary(readTracks(), files.copy(
+            drafts = files.drafts.mapValues { it.value.singleFunctionMarks() },
+            cueDrafts = files.cueDrafts.mapValues { it.value.singleFunctionLanes() }
+        ))
+    }
+
+    private fun releaseVoices(old: SongLibrary, next: SongLibrary) {
+        val obsolete = old.audioKeys() - next.audioKeys()
+        if (obsolete.isEmpty()) return
+        // Never remove a shared clip until the replacement library has reached disk.
+        if (!sp.edit().commit()) return
+        for (hash in obsolete - readLibrary().audioKeys()) {
+            if (hash.matches(Regex("[a-f0-9]{64}"))) directory.voice(hash).delete()
+        }
     }
 
     private fun saveLibrary(library: SongLibrary, selected: String) {
-        saveLinks(readLibrary().files, library, selected)
+        val before = readLibrary()
+        saveLinks(before.files, library, selected)
+        releaseVoices(before, library)
     }
 
     private fun saveLinks(old: SongFiles, library: SongLibrary, selected: String, copyFrom: String = "") {
@@ -512,7 +538,7 @@ class PresetStore(context: Context) {
     private fun readTracks(): List<TrackPreset> {
         val raw = sp.getString(KEY_TRACKS, null) ?: return emptyList()
         return try {
-            json.decodeFromString(trackSerializer, raw)
+            json.decodeFromString(trackSerializer, raw).map { it.singleFunctionLabels() }
         } catch (_: Exception) {
             emptyList()
         }

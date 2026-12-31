@@ -96,10 +96,10 @@ internal class RoomExchange(
     private fun errorText(e: Exception) = e.message?.takeIf { s -> s.any { it in '一'..'龥' } }
         ?: "共享中断，请检查两台设备的 Wi-Fi 和剩余空间。"
 
-    fun publish(song: Boolean, files: List<File>) {
+    fun publish(song: Boolean, files: List<File>, lanes: List<CueLane> = emptyList()) {
         val st = state.value
         val title = if (song) st.bookmarks.presetName else ""
-        if (!available(st) || (song && (title.isBlank() || st.role != Role.HOST)) || (!song && files.isEmpty())) return
+        if (!available(st) || (song && (title.isBlank() || st.role != Role.HOST)) || (!song && files.isEmpty() && lanes.isEmpty())) return
         val ticket = sequence.incrementAndGet()
         preparing = song
         report(ticket, "正在核对分轨…")
@@ -108,8 +108,11 @@ internal class RoomExchange(
             var sent = false
             try {
                 val ready = withContext(Dispatchers.IO) {
-                    val data = store.sharing(title, files) { active(ticket, st) }
-                    val port = server.publish(FileServer.Offer(token, files, song)) { active(ticket, st) }
+                    val data = store.sharing(title, files, lanes) { active(ticket, st) }
+                    val voices = data.song.lanes.voices().map { (key,size) ->
+                        File(app.filesDir, "tracks").voice(key).also { require(it.isFile && it.length() == size) { "缺少提示语音" } }
+                    }
+                    val port = server.publish(FileServer.Offer(token, files + voices, song)) { active(ticket, st) }
                     ShareListing(st.selfId, st.selfName.take(60), "", port, token, song, data)
                 }
                 if (!active(ticket, st)) return@launch
@@ -130,7 +133,7 @@ internal class RoomExchange(
         val st = state.value
         val ctrl = Session.controller.value ?: return
         if (!available(st) || listing.owner == st.selfId || listing !in st.shares || ctrl.loading) return
-        if (mode == ReceiveAs.SONG && !listing.song || mode != ReceiveAs.SONG && indices.isEmpty()) return
+        if (mode == ReceiveAs.SONG && !listing.song && listing.data.song.lanes.isEmpty() || mode != ReceiveAs.SONG && indices.isEmpty()) return
         if ((mode == ReceiveAs.COLLECT || mode == ReceiveAs.USE) && indices.size != 1) return
         val collect = if (mode == ReceiveAs.COLLECT) st.bookmarks.presetName else ""
         if (mode == ReceiveAs.COLLECT && (st.role != Role.HOST || collect.isBlank())) return
@@ -143,9 +146,10 @@ internal class RoomExchange(
         report(ticket, "正在核对本机分轨…")
         scope.launch(Dispatchers.Main.immediate) {
             try {
-                val data = listing.subset(indices)
+                val selected = listing.subset(indices)
+                val data = if (mode == ReceiveAs.SONG) selected else selected.copy(song = selected.song.copy(lanes = emptyList()))
                 withContext(Dispatchers.IO) {
-                    client.fetch(listing, address, indices, store::canReuse, ::current) { i, percent ->
+                    client.fetch(listing, address, indices, store::canReuse, ::current, withVoices = mode == ReceiveAs.SONG) { i, percent ->
                         report(ticket, "正在接收 ${i + 1}/${indices.size} · $percent%")
                     }
                 }

@@ -50,4 +50,16 @@ class HelpTopicsTest {
         assertEquals(topics, topics.searchHelp(" "))
         assertTrue(topics.searchHelp("zzzzzzz").isEmpty())
     }
+
+    @Test fun labelAndStudioHelp() {
+        val guide = topics.associateBy { it.id }
+        assertTrue(guide.getValue("join").steps.any { "3.5.5" in it })
+        assertTrue(guide.getValue("package").tip.contains("语音"))
+        assertTrue(guide.getValue("mark").steps.any { "仅移除语音" in it })
+        assertTrue(guide.getValue("studio").steps.any { "本机" in it })
+        mapOf("书签" to "mark", "在此处添加" to "mark", "录音" to "studio", "文字提示" to "cue",
+            "变拍标签" to "arrange", "变速标签" to "arrange").forEach { (query, id) ->
+            assertEquals(query, id, topics.searchHelp(query).firstOrNull()?.id)
+        }
+    }
 }

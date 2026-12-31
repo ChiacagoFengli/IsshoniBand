@@ -1,4 +1,5 @@
 package com.isshoniband.v2.ui
+import com.isshoniband.v2.sync.arrangementLabel
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
@@ -66,19 +67,23 @@ private fun PublishPanel(st: SessionState, song: Boolean, title: String, files: 
     ) }
     val ready = !st.transferring
     val send = files.filter { it.name in chosen }
+    val lanes = Session.controller.value?.cueLanes.orEmpty()
+    var selectedCues by remember(lanes) { mutableStateOf(emptySet<String>()) }
+    val shared = lanes.filter { it.id in selectedCues && (it.media.isEmpty() || it.media in chosen) }
     Panel(inset = 14.dp) {
         Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
         if (own != null) {
             SupportingText("共享中 · ${own.data.tracks.size} 条分轨")
             own.data.tracks.forEach { SupportingText(it.name) }
-            TextButton(onClick = { Session.exchange?.withdraw(song) }, enabled = ready,
-                modifier = Modifier.fillMaxWidth(), colors = textActionColors()) { Text("撤回共享") }
-        } else if (files.isEmpty() && !song) SupportingText("先从本地曲库导入分轨。")
+            own.data.song.lanes.forEach { SupportingText("提示轨 · " + it.name) }
+            ActionPill(onClick = { Session.exchange?.withdraw(song) }, enabled = ready,
+                modifier = Modifier.fillMaxWidth(), danger = true) { Text("撤回共享") }
+        } else if (files.isEmpty() && !song && lanes.isEmpty()) SupportingText("先从本地曲库导入分轨。")
         else {
             SupportingText(if (song) "包含编排、书签和循环点。取消勾选所有分轨可只发编排。"
                 else "房间成员可保存所选文件及其定位，无需更换主机。")
             if (files.isNotEmpty()) {
-                TextButton(onClick = { expanded = !expanded }, colors = textActionColors(),
+                ActionPill(onClick = { expanded = !expanded },
                     modifier = Modifier.fillMaxWidth()) {
                     Text(if (expanded) "收起分轨" else "选择分轨 · 已选 ${send.size}/${files.size}")
                 }
@@ -88,9 +93,16 @@ private fun PublishPanel(st: SessionState, song: Boolean, title: String, files: 
                     }
                 }
             }
-            Button(onClick = { Session.exchange?.publish(song, send) }, enabled = ready && (song || send.isNotEmpty()),
+            lanes.forEach { lane ->
+                val available = lane.media.isEmpty() || lane.media in chosen
+                CheckTrack(lane.name, if (available) "个人提示 · " + lane.cues.size + " 条" else "先选择 " + lane.media,
+                    available && lane.id in selectedCues, ready && available) {
+                    selectedCues = if (it) selectedCues + lane.id else selectedCues - lane.id
+                }
+            }
+            Button(onClick = { Session.exchange?.publish(song, send, shared) }, enabled = ready && (song || send.isNotEmpty() || shared.isNotEmpty()),
                 border = buttonEdge(), elevation = null, modifier = Modifier.fillMaxWidth()) {
-                Text(if (song && send.isEmpty()) "只共享编排" else "共享给房间 · ${sizeText(send.sumOf { it.length() })}")
+                Text(if (song && send.isEmpty() && shared.isEmpty()) "只共享编排" else "共享给房间 · ${sizeText(send.sumOf { it.length() })}")
             }
         }
     }
@@ -119,10 +131,10 @@ private fun ReceivePanel(st: SessionState, listing: ShareListing, grid: Grid) {
     }
     Panel(inset = 14.dp) {
         Text(if (song) data.song.name else "${listing.author} 的分轨", style = MaterialTheme.typography.titleMedium)
-        SupportingText(if (song) "主机 · ${data.song.grid().tempoLabel} BPM · ${data.song.grid().meterLabel} · ${data.song.bookmarks.size} 个书签" else
+        SupportingText(if (song) "主机 · ${data.song.grid().arrangementLabel} · ${data.song.bookmarks.size} 个书签" else
             (if (listing.owner == "host") "主机" else "成员") + " · ${data.tracks.size} 条分轨")
-        if (data.tracks.isNotEmpty() && (song || data.tracks.size > 1)) TextButton(
-            onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth(), colors = textActionColors()
+        if (data.tracks.isNotEmpty() && (song || data.tracks.size > 1)) ActionPill(
+            onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()
         ) { Text(if (expanded) "收起分轨" else "选择分轨 · 已选 ${selected.size}/${data.tracks.size}") }
         if (expanded) data.tracks.forEachIndexed { i, track ->
             val source = track.sourceGrid(data.song.beatsPerBar)
@@ -131,22 +143,23 @@ private fun ReceivePanel(st: SessionState, listing: ShareListing, grid: Grid) {
                 i in chosen, ready) { chosen = if (it) chosen + i else chosen - i }
         }
         val total = sizeText(selected.sumOf { data.tracks[it].bytes })
-        if (song) {
+        val cues = listing.subset(selected).song.lanes
+        cues.forEach { SupportingText("随附提示轨 · " + it.name + " · " + it.cues.size + " 条") }
+        if (song || cues.isNotEmpty()) {
             Button(onClick = { receive(ReceiveAs.SONG) }, enabled = ready, elevation = null, border = buttonEdge(),
-                modifier = Modifier.fillMaxWidth()) { Text(if (selected.isEmpty()) "只保存编排" else "保存曲目 · $total") }
+                modifier = Modifier.fillMaxWidth()) { Text(if (!song) "连同提示另存为曲目" else if (selected.isEmpty() && cues.isEmpty()) "只保存编排" else "保存曲目 · $total") }
             SupportingText("存入本地曲库，保留当前正在使用的分轨。")
         }
         if (data.tracks.isNotEmpty()) {
             FilledTonalButton(onClick = { receive(ReceiveAs.SAVE) }, enabled = ready && selected.isNotEmpty(),
                 elevation = null, border = buttonEdge(secondary = true), modifier = Modifier.fillMaxWidth()) {
-                Text(if (song) "只保存所选分轨" else "保存到本机 · $total")
+                Text(if (song || cues.isNotEmpty()) "只保存所选媒体" else "保存到本机 · $total")
             }
             if (selected.size == 1) {
-                TextButton(onClick = { receive(ReceiveAs.USE) }, enabled = ready, colors = textActionColors(),
-                    modifier = Modifier.fillMaxWidth()) { Text("接收并选用") }
+                ActionPill(onClick = { receive(ReceiveAs.USE) }, enabled = ready,
+                    modifier = Modifier.fillMaxWidth()) { Text(if (cues.isEmpty()) "接收并选用" else "仅接收并选用媒体") }
                 if (st.role == Role.HOST && st.bookmarks.presetName.isNotBlank()) {
-                    TextButton(onClick = { receive(ReceiveAs.COLLECT) }, enabled = ready,
-                        colors = textActionColors(), modifier = Modifier.fillMaxWidth()) { Text("收录到当前曲目") }
+                    ActionPill(onClick = { receive(ReceiveAs.COLLECT) }, enabled = ready, modifier = Modifier.fillMaxWidth()) { Text(if (cues.isEmpty()) "收录到当前曲目" else "仅将媒体收录到当前曲目") }
                 }
             } else if (selected.size > 1) SupportingText("只勾选一条分轨即可接收并选用。")
         }

@@ -117,9 +117,9 @@ internal fun GuitarTuner(close: () -> Unit) {
         if (!permitted) {
             Button(onClick = { permission.launch(Manifest.permission.RECORD_AUDIO) },
                 modifier = Modifier.fillMaxWidth(), border = buttonEdge(), elevation = null) { Text("允许使用麦克风") }
-            if (denied) TextButton(onClick = {
+            if (denied) ActionPill(onClick = {
                 context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
-            }, colors = textActionColors()) { Text("前往系统设置开启权限") }
+            }) { Text("前往系统设置开启权限") }
         } else {
             problem?.let { Notice(it, true) }
             FilledTonalButton(onClick = {

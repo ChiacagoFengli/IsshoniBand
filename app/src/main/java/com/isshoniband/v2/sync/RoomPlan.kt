@@ -41,8 +41,19 @@ data class Grid(
     // 仅用于本机试听。区分主动打首拍和微调，不改变房间协议。
     @Transient val previewStrike: Boolean? = null,
     // 快捷键和旧曲目按小节跟随拍号。逐拍调整后固定总拍数。
-    val countInBeats: Int? = null
+    val countInBeats: Int? = null,
+    val changes: List<SongBookmark> = emptyList(),
+    @Transient val previewOrigin: Long = 0L
 ) {
+    @Transient internal val arrangement: ScoreArrangement? = if (changes.isEmpty()) null else ScoreArrangement(this)
+    fun firstOf(bar: Long) = arrangement?.start(bar) ?: (bar - 1) * beatsPerBar.coerceAtLeast(1)
+    fun barOf(k: Long) = arrangement?.bar(k) ?: (Math.floorDiv(k, beatsPerBar.coerceAtLeast(1).toLong()) + 1)
+    fun countAt(k: Long) = arrangement?.meter(k) ?: beatsPerBar.coerceAtLeast(1)
+    fun speedAt(k: Long) = arrangement?.speed(k) ?: effectiveBpm
+    fun fractionalBeat(tUs: Double) = arrangement?.let {
+        it.index((tUs - anchorUs) / previewRate + it.time(previewOrigin)) - previewOrigin
+    } ?: ((tUs - anchorUs) / beatUs)
+    internal fun durationToBeat(k: Double): Double = (arrangement?.timeFraction(k) ?: (k * (60e6 / effectiveBpm))) * previewRate
     val effectiveBpm: Double get() = autoBpmCenti?.takeIf { it in 3000..32500 }?.let { it / 100.0 }
         ?: bpm.coerceAtLeast(1).toDouble()
     val tempoLabel: String get() = if (autoBpmCenti == null) bpm.toString()
@@ -54,7 +65,7 @@ data class Grid(
     }
     fun forPractice() = copy(active = true, countOnly = false)
     val beatUs: Double get() = 60_000_000.0 / effectiveBpm * previewRate
-    val singleBeat: Boolean get() = beatsPerBar == 1
+    val singleBeat: Boolean get() = beatsPerBar == 1 && changes.none { it.meterChange != null && it.meterChange != 1 }
     val meterLabel: String get() = if (singleBeat) "单拍" else "每小节 $beatsPerBar 拍"
     val totalCountInBeats: Int get() =
         (countInBeats ?: (countInBars * beatsPerBar)).coerceIn(CountInBeatRange)
@@ -66,7 +77,7 @@ data class Grid(
         singleBeat || countInBeats != null -> "预备 $totalCountInBeats 拍"
         else -> "预备 $countInBars 小节"
     }
-    fun isDownbeat(k: Long) = !singleBeat && posInBar(k) == 0
+    fun isDownbeat(k: Long) = countAt(k + previewOrigin) > 1 && posInBar(k) == 0
     fun withBeats(count: Int): Grid {
         val n = count.coerceIn(BeatsPerBarRange)
         return copy(beatsPerBar = n, previewBeat = previewBeat.coerceIn(1, n))
@@ -78,22 +89,25 @@ data class Grid(
     /** 开始阈值向过去取整，确保首个应响的网格点不会被整数微秒门槛排除。 */
     fun countInStartUs(entryUs: Long): Long {
         if (totalCountInBeats == 0) return entryUs
-        val first = beatIndexAtOrAfter(entryUs.toDouble()) - totalCountInBeats
+        val entry = beatIndexAtOrAfter(entryUs.toDouble())
+        val first = if (arrangement != null && countInBeats == null && posInBar(entry) == 0)
+            firstOf(barOf(entry) - countInBars) else entry - totalCountInBeats
+        if (arrangement != null) return floor(beatTimeUs(first)).toLong()
         val preceding = floor(beatTimeUs(first - 1)).toLong()
         return minOf(entryUs - countInUs, floor(beatTimeUs(first)).toLong()).coerceAtLeast(preceding + 1)
     }
 
     /** 第 k 拍（以首拍为第 0 拍，可为负）在时间轴上的位置 */
-    fun beatTimeUs(k: Long): Double = anchorUs + k * beatUs
+    fun beatTimeUs(k: Long): Double = anchorUs + (arrangement?.let { (it.time(k + previewOrigin) - it.time(previewOrigin)) * previewRate } ?: (k * beatUs))
 
     /** 时间轴位置 t 处或之后的第一拍序号 */
-    fun beatIndexAtOrAfter(tUs: Double): Long = ceil((tUs - anchorUs) / beatUs - 1e-9).toLong()
+    fun beatIndexAtOrAfter(tUs: Double): Long = ceil(fractionalBeat(tUs) - 1e-9).toLong()
 
     /** 时间轴位置 t 处或之前的最后一拍序号 */
-    fun beatIndexAtOrBefore(tUs: Double): Long = floor((tUs - anchorUs) / beatUs + 1e-9).toLong()
+    fun beatIndexAtOrBefore(tUs: Double): Long = floor(fractionalBeat(tUs) + 1e-9).toLong()
 
     /** 第 k 拍在小节里的位置（0 = 小节第一拍，重音） */
-    fun posInBar(k: Long): Int = Math.floorMod(k + previewBeat - 1L, beatsPerBar.coerceAtLeast(1).toLong()).toInt()
+    fun posInBar(k: Long): Int = if (arrangement != null) (k + previewOrigin - firstOf(barOf(k + previewOrigin))).toInt() else Math.floorMod(k + previewBeat - 1L, beatsPerBar.coerceAtLeast(1).toLong()).toInt()
 }
 
 internal fun Grid.stepTempo(delta: Int): Grid {

@@ -21,9 +21,9 @@ internal fun BeatsPerBarPicker(grid: Grid, enabled: Boolean, onSelect: (Int) -> 
     Surface(shape = CircleShape, color = colors.surfaceVariant) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             @Composable fun step(delta: Int) {
-                TextButton(
+                ActionPill(
                     onClick = { onSelect(count + delta) },
-                    enabled = enabled && count + delta in BeatsPerBarRange, colors = textActionColors(),
+                    enabled = enabled && count + delta in BeatsPerBarRange,
                     contentPadding = PaddingValues(0.dp),
                     modifier = Modifier.size(48.dp).semantics {
                         contentDescription = if (delta < 0) "每小节减少一拍" else "每小节增加一拍"
@@ -31,8 +31,8 @@ internal fun BeatsPerBarPicker(grid: Grid, enabled: Boolean, onSelect: (Int) -> 
                 ) { Text(if (delta < 0) "−" else "+", style = MaterialTheme.typography.titleMedium) }
             }
             step(-1)
-            TextButton(onClick = { open = true }, enabled = enabled, modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(horizontal = 2.dp), colors = textActionColors()) {
+            ActionPill(onClick = { open = true }, enabled = enabled, modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 2.dp)) {
                 Text(grid.meterLabel, color = colors.onSurface.copy(alpha = if (enabled) 1f else .6f),
                     style = MaterialTheme.typography.titleSmall)
             }

@@ -49,7 +49,12 @@ class Timeline320Test {
         assertEquals(31L, musical.gridIndex(g))
         assertEquals(fixed, fixed.resolve(grid))
         assertNotEquals(musical.positionMs, musical.resolve(grid).positionMs)
-        assertEquals(23L, musical.gridIndex(g.copy(beatsPerBar = 3)))
+        val three = g.copy(beatsPerBar = 3)
+        val retained = musical.resolve(three)
+        assertNull(retained.gridIndex(three))
+        assertNotNull(retained.issue(three))
+        assertEquals(4, retained.beat)
+        assertEquals(musical, retained.resolve(g))
         val loop = PracticeLoop.between(fixed, musical, g, 90_000_000)!!
         assertNull(PracticeLoop.between(musical, fixed, g, 0))
         val p = PlanMath.loopPlay(g, loop, 100_000, 7)

@@ -81,12 +81,12 @@ internal fun LayoutEditor(close: () -> Unit) {
         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .22f))
             .clickable(interactionSource = null, indication = null) { menu = !menu })
         BoxWithConstraints(Modifier.fillMaxSize().displayCutoutPadding()
-            .windowInsetsPadding(WindowInsets.systemGestures).padding(horizontal = 8.dp, vertical = 4.dp)) {
+            .windowInsetsPadding(videoControlInsets()).padding(horizontal = 8.dp, vertical = 4.dp)) {
             val width = maxWidth.value
             val height = maxHeight.value
             val landscape = width >= height
             val draft = state.get(landscape)
-            val geo = remember(width, height, draft) { safeControls(width, height, draft) }
+            val geo = remember(width, height, draft) { safeControls(width, height, draft, video = true) }
             val density = LocalDensity.current.density
             var drag by remember(width, height) { mutableStateOf<DragGroup?>(null) }
             val conflict = drag?.let { geo.conflict(it.group, it.box) } == true
@@ -209,7 +209,7 @@ private fun GroupSettings(
     var placement by remember { mutableStateOf(layout[group]) }
     var show by remember { mutableStateOf(layout.showPulse) }
     val next = layout.change(group, placement).copy(showPulse = show)
-    val fits = arrangeControls(geo.width, geo.height, next).valid
+    val fits = arrangeControls(geo.width, geo.height, next, video = true).valid
     AlertDialog(onDismissRequest = cancel, title = { Text(group.title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {

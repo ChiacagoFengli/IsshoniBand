@@ -1,9 +1,9 @@
 package com.isshoniband.v2.transfer
 
 import com.isshoniband.v2.net.APP_VERSION
-import com.isshoniband.v2.net.PROTOCOL_VERSION
+import com.isshoniband.v2.net.TRANSFER_VERSION
 import com.isshoniband.v2.net.RoomNames
-import com.isshoniband.v2.net.compatible
+import com.isshoniband.v2.net.canTransfer
 import com.isshoniband.v2.net.versionNotice
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -22,7 +22,7 @@ internal data class Offer(
     val bytes: Long get() = files.sumOf { it.size }
 
     fun checked(receiver: String): Offer {
-        require(compatible(protocol, version)) { versionNotice(version) }
+        require(canTransfer(protocol, version)) { versionNotice(version) }
         require(target == receiver) { "对方已重新打开文件传输，请重新选择。" }
         require(sender.isNotBlank() && RoomNames.label(sender) == sender)
         require(files.size in 1..MAX_BATCH && files.all { it.valid() } && bytes <= MAX_FILE_BYTES)
@@ -56,7 +56,7 @@ internal object FilePipe {
     fun send(socket: Socket, target: String, sender: String, sources: List<SourceFile>,
              progress: Progress): Receipt {
         val offer = Offer(RoomNames.label(sender).ifBlank { "队友" }, sources.map { it.info },
-            target, APP_VERSION, PROTOCOL_VERSION).checked(target)
+            target, APP_VERSION, TRANSFER_VERSION).checked(target)
         val meta = json.encodeToString(Offer.serializer(), offer).toByteArray()
         require(meta.size <= HEADER_LIMIT)
         val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 65536))
@@ -108,7 +108,7 @@ internal object FilePipe {
         val header = ByteArray(length).also { input.readFully(it) }
         val offer = json.decodeFromString(Offer.serializer(), header.toString(Charsets.UTF_8))
         val result = when {
-            !compatible(offer.protocol, offer.version) -> BAD_VERSION
+            !canTransfer(offer.protocol, offer.version) -> BAD_VERSION
             offer.target != receiver -> STALE
             runCatching { offer.checked(receiver) }.isFailure -> INVALID
             offer.bytes > inbox.space() -> NO_SPACE

@@ -6,7 +6,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ControlLayoutTest {
-    @Test fun gpAndVideoUseTheSameScopeForEveryControl() {
+    @Test fun gpKeepsItsOriginalControlsAndVideoSeparatesRoomActions() {
         val pos = mutableDoubleStateOf(1_500_000.0)
         for (host in listOf(true, false)) for (status in PlanState.entries) {
             val plan = RoomPlan(state = status)
@@ -18,7 +18,13 @@ class ControlLayoutTest {
                     mode, diff = diff, kind = kind).let {
                     listOf(it.canSeek(plan.isPlaying), it.canToggle, it.canStep, it.following, it.rescue, it.independent)
                 }
-                assertEquals("$host $status $mode $diff", actions(ScoreKind.VIDEO), actions(ScoreKind.GP))
+                if (mode != VideoMode.SYNC) {
+                    assertEquals("$host $status $mode $diff", actions(ScoreKind.VIDEO), actions(ScoreKind.GP))
+                } else {
+                    assertEquals(listOf(false, false, true, false, true, false), actions(ScoreKind.VIDEO))
+                    assertEquals(listOf(host && !plan.isPlaying, host, host || plan.isPlaying, false,
+                        plan.isPlaying, false), actions(ScoreKind.GP))
+                }
             }
         }
     }
@@ -94,7 +100,7 @@ class ControlLayoutTest {
         assertTrue(geo.conflict(pulse, box.copy(x = keys.x, y = keys.y)))
     }
 
-    @Test fun memberCanOnlyMoveLocalVideoDuringPlaybackAndCannotPauseAJoinedTrack() {
+    @Test fun eitherRoleCanMoveLocalVideoEvenWhenPausedButCannotPauseAJoinedTrack() {
         val pos = mutableDoubleStateOf(500_000.0)
         val time = mutableDoubleStateOf(0.0)
         fun controls(state: PlanState, mode: VideoMode, diff: Long? = null, host: Boolean = false): ScorePlayback {
@@ -107,9 +113,9 @@ class ControlLayoutTest {
         assertTrue(member.canStep)
         assertFalse(member.canToggle)
         assertFalse(member.canSeek(true))
-        assertFalse(controls(PlanState.PAUSED, VideoMode.SYNC).canStep)
+        assertTrue(controls(PlanState.PAUSED, VideoMode.SYNC).canStep)
         val host = controls(PlanState.PAUSED, VideoMode.SYNC, host = true)
-        assertTrue(host.canSeek(false) && host.canStep && host.canToggle)
+        assertTrue(!host.canSeek(false) && host.canStep && !host.canToggle)
         val waiting = controls(PlanState.PLAYING, VideoMode.BEAT)
         assertTrue(waiting.canToggle)
         assertNull(waiting.entryLabel())

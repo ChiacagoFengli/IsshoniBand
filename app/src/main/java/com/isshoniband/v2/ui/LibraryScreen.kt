@@ -186,7 +186,7 @@ internal fun TrackPicker(
     var gp by rememberSaveable(startGp) { mutableStateOf(startGp && onPickGp != null) }
     SheetFrame(if (onMetronome != null) "新建曲目" else if (practice) "个人练习 · 选择分轨" else if (reference) "选择参考音轨" else if (onlyBound) "选用分轨 · $partOf" else "我的分轨",
         onDismiss, closeLabel = "返回") {
-        if (onMetronome != null) TextButton(onClick = onMetronome, colors = textActionColors(),
+        if (onMetronome != null) ActionPill(onClick = onMetronome,
             modifier = Modifier.fillMaxWidth()) { Text("只用节拍器创建") }
         if (onPickGp != null) {
             Choices(listOf("音视频", "GP 乐谱"), if (gp) 1 else 0) { gp = it == 1 }

@@ -43,6 +43,7 @@ class HostServer(
     @Volatile private var hostEndUs = 0L
     @Volatile private var hostLocated = false
     @Volatile private var hostReview = false
+    @Volatile private var hostEditingCues = false
     private val roomId = java.util.UUID.randomUUID().toString()
 
     /** 新成员加入（或重连）时补发的当前状态，由 Session 提供 */
@@ -63,6 +64,8 @@ class HostServer(
         @Volatile var located: Boolean = false,
         @Volatile var review: Boolean = false,
         @Volatile var songId: String = "",
+        @Volatile var appliedEpoch: Long = -1,
+        @Volatile var editingCues: Boolean = false,
         @Volatile var leadMs: Int = 0,
         @Volatile var features: Set<String> = emptySet()
     ) {
@@ -157,12 +160,14 @@ class HostServer(
                 name = hostName,
                 trackName = hostTrackName,
                 ready = true,
-                endUs = hostEndUs, located = hostLocated, review = hostReview, features = localFeatures
+                endUs = hostEndUs, located = hostLocated, review = hostReview, features = localFeatures,
+                editingCues = hostEditingCues
             )
         )
         val song = currentSongId()
         clients.values.forEach { c ->
-            if (c.songId == song) add(MemberInfo(c.id, c.name, c.trackName, c.ready, c.endUs, c.located, c.review, c.features))
+            if (c.songId == song) add(MemberInfo(c.id, c.name, c.trackName, c.ready, c.endUs, c.located,
+                c.review, c.features, c.appliedEpoch, c.editingCues))
             else add(MemberInfo(c.id, c.name, ready = c.ready, features = c.features))
         }
     }
@@ -177,12 +182,22 @@ class HostServer(
 
     fun maxOutputLeadMs(): Int = clients.values.maxOfOrNull { it.leadMs } ?: 0
 
+    fun updateHostEditing(active: Boolean) {
+        if (hostEditingCues == active) return
+        hostEditingCues = active
+        broadcastMembers()
+    }
+
     fun updateTrack(id: String, report: Msg) {
         val c = clients[id] ?: return
         c.leadMs = report.outputLeadMs.coerceIn(0, MAX_OUTPUT_LEAD_MS)
         if (report.songId != currentSongId()) return
-        if (c.songId == report.songId && c.trackName == report.trackName && c.endUs == report.endUs &&
-            c.ready == report.ready && c.located == report.located && c.review == report.review) return
+        if (c.songId == report.songId && report.appliedEpoch < c.appliedEpoch) return
+        if (c.appliedEpoch == report.appliedEpoch && c.songId == report.songId && c.trackName == report.trackName && c.endUs == report.endUs &&
+            c.ready == report.ready && c.located == report.located && c.review == report.review &&
+            c.editingCues == report.editingCues) return
+        c.editingCues = report.editingCues
+        c.appliedEpoch = report.appliedEpoch
         c.trackName = report.trackName
         c.endUs = report.endUs.coerceAtLeast(0)
         c.ready = report.ready

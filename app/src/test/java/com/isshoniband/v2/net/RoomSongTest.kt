@@ -48,10 +48,10 @@ class RoomSongTest {
         assertEquals(a.port, b.port)
         assertArrayEquals(sender[0].readBytes(), request(a, a.request(0)))
         assertArrayEquals(sender[1].readBytes(), request(b, b.request(1), 1))
-        assertEquals("GET/12 ${b.token}/1", b.request(1))
-        assertEquals("SONG/12 ${a.token}/0", a.request(0))
+        assertEquals("GET/13 ${b.token}/1", b.request(1))
+        assertEquals("SONG/13 ${a.token}/0", a.request(0))
         for (bad in listOf("GET/11/3.5.0 ${b.token}/0", "GET/12/3.5.1 ${b.token}/0",
-            "GET/10 ${b.token}/0", "GET/13 ${b.token}/0",
+            "GET/10 ${b.token}/0", "GET/12 ${b.token}/0",
             b.request(0) + "/0", b.request(7), b.request(-1), FILE_REQUEST + sender[0].name,
             b.request(0).replace("GET/", "SONG/"))) {
             assertTrue(bad, runCatching { request(b, bad) }.isFailure)
@@ -135,5 +135,31 @@ class RoomSongTest {
         } finally { batch.discard() }
         assertTrue(target.listFiles()!!.isEmpty())
         assertTrue(sender.all { it.isFile })
+    }
+
+    @Test fun voiceOnlyShareAndTrackSelectionAreIsolated() {
+        val src = File(root,"outgoing/tracks").apply { mkdirs() }
+        val pcm = byteArrayOf(4,5,6,7)
+        val cue = com.isshoniband.v2.audio.storeVoice(src,Cue(SongBookmark("q",1)),pcm)
+        val lane = CueLane("a","A",cues=listOf(cue))
+        val token = UUID.randomUUID().toString()
+        val port = server.publish(FileServer.Offer(token, listOf(src.voice(cue.audio))))
+        val pkg = SongPackage(2,TrackPreset("personal",lanes=listOf(lane)),emptyList())
+        val offer = ShareListing("c3","member","127.0.0.1",port,token,false,pkg)
+        val fetcher = IncomingParts(target,waves)
+        fetcher.fetch(offer,offer.address,emptyList(),{_,_->false},{true}) { _,_-> }
+        fetcher.commit(pkg,{true}) { files,_ -> assertTrue(files.isEmpty()) }
+        fetcher.discard()
+        assertArrayEquals(pcm,target.voice(cue.audio).readBytes())
+        val a = publish(true)
+        val linked = a.copy(data = a.data.copy(format=2, song=a.data.song.copy(lanes=listOf(
+            lane.copy(media=sender[0].name),lane.copy(id="b",media=sender[1].name)))))
+        val selection = linked.subset(listOf(1))
+        assertEquals(listOf("b"),selection.song.lanes.map { it.id })
+        val db = SongLibrary().restore(selection,listOf("copy.flac")).first
+        assertEquals("copy.flac",db.tracks.single().lanes.single().media)
+        val duplicate = db.duplicateOrRename("测试","B",false)
+        assertEquals(setOf(cue.audio),duplicate.without("测试").audioKeys())
+        assertTrue(duplicate.without("测试").without("B").audioKeys().isEmpty())
     }
 }
