@@ -67,8 +67,9 @@ private fun PublishPanel(st: SessionState, song: Boolean, title: String, files: 
     ) }
     val ready = !st.transferring
     val send = files.filter { it.name in chosen }
-    val lanes = Session.controller.value?.cueLanes.orEmpty()
-    var selectedCues by remember(lanes) { mutableStateOf(emptySet<String>()) }
+    val controller by Session.controller.collectAsState()
+    val lanes = controller?.cueLanes.orEmpty()
+    var selectedCues by remember(controller, st.bookmarks.songId, lanes) { mutableStateOf(emptySet<String>()) }
     val shared = lanes.filter { it.id in selectedCues && (it.media.isEmpty() || it.media in chosen) }
     Panel(inset = 14.dp) {
         Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
