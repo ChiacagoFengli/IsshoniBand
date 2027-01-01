@@ -84,7 +84,7 @@ fun HomeScreen(state: SessionState) {
     val transfer = remember { LibraryExchange(context, store, scope) }
     // 预览与房内看谱同层，旋转时首页单双栏切换不能销毁读谱器。
     val library = if (panel == HomePanel.LIBRARY || panel == HomePanel.FILES)
-        rememberLibraryView(startWithFiles = panel == HomePanel.FILES) else null
+        rememberLibraryView(startWithFiles = panel == HomePanel.FILES, enabled = !transfer.busy) else null
     val preview = library?.desk?.showing
     if (library != null && preview != null) {
         androidx.compose.runtime.key(preview) {

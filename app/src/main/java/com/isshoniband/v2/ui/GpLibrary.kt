@@ -136,27 +136,19 @@ internal class GpDesk(context: Context, val controller: RoomController?, private
     }
 }
 
+internal class GpImportUi(val busy: Boolean, val message: MutableState<String>, val launch: () -> Unit)
+
 @Composable
-internal fun GpLibraryList(
-    desk: GpDesk, enabled: Boolean, modifier: Modifier, partOf: String? = null,
-    hideBound: Boolean = false,
-    listState: androidx.compose.foundation.lazy.LazyListState = androidx.compose.foundation.lazy.rememberLazyListState(),
-    onPick: ((GpFile) -> Unit)? = null
-) {
-    val context = LocalContext.current
+internal fun rememberGpImport(
+    desk: GpDesk, enabled: Boolean, onPick: ((GpFile) -> Unit)? = null
+): GpImportUi {
     val scope = rememberCoroutineScope()
-    val linked = remember(desk, desk.revision, partOf) { desk.files.parts(partOf.orEmpty()).map { it.id }.toSet() }
-    val entries = remember(desk, desk.revision, linked, hideBound) {
-        val preferred = desk.files.last(partOf.orEmpty())
-        desk.files.entries().filterNot { hideBound && it.id in linked }
-            .sortedBy { if (it.id == preferred) 0 else if (it.id in linked) 1 else 2 }
-    }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf("") }
-    var deleting by remember { mutableStateOf<GpFile?>(null) }
+    val message = remember { mutableStateOf("") }
+    var error by message
     var validating by remember { mutableStateOf<GpSource?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && enabled && !busy) scope.launch {
+        if (uri != null && enabled && !busy && validating == null) scope.launch {
             busy = true
             error = ""
             try {
@@ -176,11 +168,34 @@ internal fun GpLibraryList(
             }
         }
     }
+    return GpImportUi(busy || validating != null, message) {
+        runCatching { picker.launch(arrayOf("*/*")) }.onFailure { error = "未能打开文件选择器" }
+    }
+}
+
+@Composable
+internal fun GpLibraryList(
+    desk: GpDesk, enabled: Boolean, modifier: Modifier, partOf: String? = null,
+    hideBound: Boolean = false,
+    listState: androidx.compose.foundation.lazy.LazyListState = androidx.compose.foundation.lazy.rememberLazyListState(),
+    importer: GpImportUi? = null, onPick: ((GpFile) -> Unit)? = null
+) {
+    val context = LocalContext.current
+    val action = importer ?: rememberGpImport(desk, enabled, onPick)
+    val busy = action.busy
+    var error by action.message
+    var deleting by remember { mutableStateOf<GpFile?>(null) }
+    val linked = remember(desk, desk.revision, partOf) { desk.files.parts(partOf.orEmpty()).map { it.id }.toSet() }
+    val entries = remember(desk, desk.revision, linked, hideBound) {
+        val preferred = desk.files.last(partOf.orEmpty())
+        desk.files.entries().filterNot { hideBound && it.id in linked }
+            .sortedBy { if (it.id == preferred) 0 else if (it.id in linked) 1 else 2 }
+    }
     LazyColumn(modifier, state = listState, contentPadding = PaddingValues(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         item {
-            Button(enabled = enabled && !busy, modifier = Modifier.fillMaxWidth(), onClick = {
-                runCatching { picker.launch(arrayOf("*/*")) }.onFailure { error = "未能打开文件选择器" }
-            }) { Text(if (busy) "正在读取…" else "导入 GP 乐谱") }
+            Button(enabled = enabled && !busy, modifier = Modifier.fillMaxWidth(), onClick = action.launch) {
+                Text(if (busy) "正在读取…" else "导入 GP 乐谱")
+            }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (error.isNotEmpty()) Notice(error, true)
         }

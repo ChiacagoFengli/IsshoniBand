@@ -129,11 +129,12 @@ private suspend fun importFile(
 internal class LibraryView(
     val desk: GpDesk,
     val list: androidx.compose.foundation.lazy.LazyListState,
-    val currentTab: androidx.compose.runtime.MutableIntState
+    val currentTab: androidx.compose.runtime.MutableIntState,
+    val gpImport: GpImportUi?
 )
 
 @Composable
-internal fun rememberLibraryView(startWithFiles: Boolean): LibraryView {
+internal fun rememberLibraryView(startWithFiles: Boolean, enabled: Boolean): LibraryView {
     val context = LocalContext.current.applicationContext
     val desk = remember { GpDesk(context, null, "") }
     val list = androidx.compose.foundation.lazy.rememberLazyListState()
@@ -141,7 +142,9 @@ internal fun rememberLibraryView(startWithFiles: Boolean): LibraryView {
         mutableIntStateOf(if (startWithFiles || (PresetStore(context).tracks().isEmpty() &&
             localTracks(context).isNotEmpty())) 1 else 0)
     }
-    return remember(desk, list, tab) { LibraryView(desk, list, tab) }
+    // 选文件时屏幕可能旋转。回调、读取和首屏校验跟随曲库页，独立于右栏和底部面板的切换。
+    val importer = if (tab.intValue == 2) rememberGpImport(desk, enabled) else null
+    return LibraryView(desk, list, tab, importer)
 }
 
 @Composable
@@ -169,7 +172,8 @@ internal fun LibraryScreen(transfer: LibraryExchange, view: LibraryView, onDismi
             if (transfer.notice.isNotEmpty()) Notice(transfer.notice, error = transfer.failed)
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 if (tab == 0) SongShelf(store, transfer = transfer)
-                else if (tab == 2) GpLibraryList(view.desk, !transfer.busy, Modifier.fillMaxSize(), listState = view.list)
+                else if (tab == 2) GpLibraryList(view.desk, !transfer.busy, Modifier.fillMaxSize(),
+                    listState = view.list, importer = view.gpImport)
                 else androidx.compose.runtime.key(transfer.revision) { TrackBrowser(readOnly = transfer.busy) }
             }
         }
