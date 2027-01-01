@@ -235,10 +235,49 @@ async function checkRibbon(page, score, failed) {
     assert(!await page.evaluate(()=>events.some(e=>['noBounds','error'].includes(e.type))));
 }
 
+// A bend in a later bar is measured before the first tile is painted.
+// Exercise this on a fresh reader, including a file that hides TAB initially.
+async function checkBend(browser, showTab) {
+    const file = exercise(s => {
+        const staff = s.tracks[0].staves[0];
+        staff.showStandardNotation = !showTab;
+        staff.showTablature = showTab;
+        const note = staff.bars[18].voices[0].beats[0].notes[0];
+        note.addBendPoint(new tab.model.BendPoint(0, 0));
+        note.addBendPoint(new tab.model.BendPoint(tab.model.BendPoint.MaxPosition, 4));
+    });
+    const parsed = tab.importer.ScoreLoader.loadScoreFromBytes(file, new tab.Settings());
+    const staff = parsed.tracks[0].staves[0];
+    assert.equal(staff.showTablature, showTab);
+    assert(staff.bars[18].voices[0].beats[0].notes[0].hasBend);
+    await open(browser, file, async (page, score, failed) => {
+        assert(!failed, failed?.message);
+        assert(score.tracks[0].canTab);
+        await frame(page, 18);
+        for (const [profile, layout] of [[1,'PAGE'], [2,'HORIZONTAL'], [0,'PAGE']]) {
+            const start = await page.evaluate(msg => {
+                const n = events.length;
+                send(msg);
+                return n;
+            }, {type:'render', track:0, zoom:85, profile, layout});
+            await page.waitForFunction(n => events.slice(n).some(e =>
+                e.type === 'ready' || e.type === 'error'), start, {timeout:5000});
+            const result = await page.evaluate(n => events.slice(n).find(e =>
+                e.type === 'ready' || e.type === 'error'), start);
+            assert.equal(result.type, 'ready', result.message);
+            assert.equal(result.layout, layout);
+            await frame(page, 18);
+        }
+        assert(!await page.evaluate(() => events.some(e => e.type === 'error' || e.type === 'noBounds')));
+    });
+}
+
 async function main() {
     checkSlices();
     const browser = await chromium.launch({channel:process.env.GP_BROWSER_CHANNEL, headless:true});
     try {
+        await checkBend(browser, true);
+        await checkBend(browser, false);
         await open(browser, exercise(), checkReader);
         await open(browser, exercise(), checkRibbon);
         await open(browser, exercise(s => {
@@ -289,7 +328,7 @@ async function main() {
         await open(browser, Buffer.from('PK\u0003\u0004invalid file'), (_, score, failed) => {
             assert(!score && failed?.message);
         });
-        console.log('GP reader passed: bars, mixed meter, pickup, sparse tails, 6/8 taps, repeat, first/second endings, rests, cursor, zoom, rotation, horizontal scroll, loop cuts, repeat taps, waiting, tracks, silent mode, invalid file');
+        console.log('GP reader passed: bends, hidden TAB, bars, mixed meter, pickup, sparse tails, 6/8 taps, repeat, first/second endings, rests, cursor, zoom, rotation, horizontal scroll, loop cuts, repeat taps, waiting, tracks, silent mode, invalid file');
     } finally {
         await browser.close();
     }

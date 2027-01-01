@@ -6,7 +6,8 @@ import android.provider.OpenableColumns
 import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
-import java.util.zip.ZipInputStream
+import java.util.zip.CRC32
+import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -37,25 +38,34 @@ internal fun validateGp(file: File) {
     if (magic == "PK\u0003\u0004") {
         var found = false
         var total = 0
-        var entries = 0
-        ZipInputStream(file.inputStream().buffered()).use { zip ->
+        // Some Guitar Pro writers reverse the two sizes in the streaming
+        // data descriptors. Use the ZIP directory, then verify the actual
+        // inflated length and CRC for every entry, including embedded audio.
+        ZipFile(file).use { zip ->
+            require(zip.size() in 1..512) { "文件目录异常" }
             val buf = ByteArray(16384)
-            while (true) {
-                val item = zip.nextEntry ?: break
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val item = entries.nextElement()
                 val path = item.name.replace('\\', '/')
-                require(++entries <= 512 && !path.startsWith('/') && ':' !in path && ".." !in path.split('/')) {
+                require(!path.startsWith('/') && ':' !in path && ".." !in path.split('/')) {
                     "文件目录异常"
                 }
                 val score = path == "Content/score.gpif"
                 require(!(found && score)) { "乐谱内容重复" }
+                val crc = CRC32()
                 var count = 0
-                while (true) {
-                    val n = zip.read(buf)
-                    if (n < 0) break
-                    total += n
-                    count += n
-                    require(total <= GP_MAX_UNPACKED) { "解压后超过 24 MB，请分段导出" }
+                zip.getInputStream(item).use { input ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        require(total <= GP_MAX_UNPACKED) { "解压后超过 24 MB，请分段导出" }
+                        count += n
+                        crc.update(buf, 0, n)
+                    }
                 }
+                require(count.toLong() == item.size && crc.value == item.crc) { "GP 文件校验失败，请重新获取原谱" }
                 if (score && count > 0) found = true
             }
         }

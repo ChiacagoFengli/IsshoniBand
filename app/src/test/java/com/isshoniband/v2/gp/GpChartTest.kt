@@ -383,4 +383,30 @@ class GpChartTest {
         write("Content/score.gpif")
         validateGp(f)
     }
+
+    @Test fun gpReadsReversedStreamingSizesButChecksActualContent() {
+        val f = File.createTempFile("gp-descriptor", ".gp").apply { deleteOnExit() }
+        val payload = "<GPIF>                                                                                                                                                                                                                                                                </GPIF>".toByteArray()
+        ZipOutputStream(f.outputStream()).use { out ->
+            out.putNextEntry(ZipEntry("Content/score.gpif"))
+            out.write(payload)
+        }
+        val bytes = f.readBytes()
+        val directory = bytes.size - 22 - 46 - "Content/score.gpif".length
+        assertArrayEquals(byteArrayOf(80, 75, 1, 2), bytes.copyOfRange(directory, directory + 4))
+        val sizes = bytes.copyOfRange(directory - 8, directory)
+        assertFalse(sizes.take(4) == sizes.takeLast(4))
+        sizes.copyInto(bytes, directory - 8, 4, 8)
+        sizes.copyInto(bytes, directory - 4, 0, 4)
+        f.writeBytes(bytes)
+        validateGp(f)
+
+        // Reject both a wrong CRC and a wrong uncompressed length in the directory.
+        for (offset in listOf(16, 24)) {
+            val changed = bytes.copyOf()
+            changed[directory + offset] = (changed[directory + offset].toInt() xor 1).toByte()
+            f.writeBytes(changed)
+            assertThrows(IllegalArgumentException::class.java) { validateGp(f) }
+        }
+    }
 }

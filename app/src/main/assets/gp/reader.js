@@ -11,6 +11,7 @@
     let resizeTimer, generation = 0, animation = 0, renderAnchor, fingerAnchor;
     let profileMode = 0, tickTime = 0, width = innerWidth, height = innerHeight;
     const lane = el('lane');
+    const originalNotation = new WeakMap();
     const send = data => { if (port) port.postMessage(JSON.stringify(data)); };
     function fail(reason) {
         clearTimeout(timer);
@@ -155,6 +156,17 @@
         display.layoutMode = asRibbon ? alphaTab.LayoutMode.Horizontal : alphaTab.LayoutMode.Page;
         display.scale = zoom / 100 * pageScale();
         display.barCountPerPartial = asRibbon ? 2 : 4;
+        // A saved tab/dual view must work even if the file initially hides
+        // that staff. The alphaTab profile alone only filters visible staves.
+        if (track.canTab) {
+            const staff = score.tracks[selected].staves[0];
+            if (!originalNotation.has(staff)) originalNotation.set(staff, {
+                tab:staff.showTablature, standard:staff.showStandardNotation
+            });
+            const original = originalNotation.get(staff);
+            staff.showTablature = profileMode === 1 || profileMode === 2 || original.tab;
+            staff.showStandardNotation = profileMode === 2 || (profileMode !== 1 && original.standard);
+        }
         display.staveProfile = track.canTab && profileMode === 1 ? alphaTab.StaveProfile.Tab
             : track.canTab && profileMode === 2 ? alphaTab.StaveProfile.ScoreTab : alphaTab.StaveProfile.Default;
         api.updateSettings();
@@ -248,6 +260,17 @@
             meta = summary(score, ticks);
             api = new alphaTab.AlphaTabApi(scoreBox,settings);
             order = meta.bars.map((_,i)=>i);
+            // alphaTab 1.9 measures TAB bends during layout, before the HTML5
+            // engine has drawn its first tile. Initialize its text baseline on
+            // a detached 1px canvas once, after the engine receives settings.
+            let primedCanvas;
+            api.renderer.preRender.on(() => {
+                const canvas = api.renderer.instance?.canvas;
+                if (!canvas || canvas === primedCanvas) return;
+                canvas.beginRender(1, 1);
+                canvas.endRender();
+                primedCanvas = canvas;
+            });
             tiles = new GpFlow.Tiles(api);
             api.error.on(fallback);
             api.renderFinished.on(finish);
